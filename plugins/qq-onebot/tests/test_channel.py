@@ -1061,3 +1061,202 @@ async def test_invalid_reply_target_stops_before_transport(tmp_path, change):
         assert [call["action"] for call in protocol.actions] == ["get_login_info"]
     finally:
         await channel.close()
+
+
+def mention_message(*accounts, **changes):
+    return message(
+        message=[{"type": "at", "data": {"qq": account}} for account in accounts],
+        **changes,
+    )
+
+
+def member_info(*, card="fictional-card", nickname="fictional-nickname", **fields):
+    return {
+        "status": "ok",
+        "retcode": 0,
+        "data": {
+            "group_id": "1000000003",
+            "user_id": "1000000002",
+            "card": card,
+            "nickname": nickname,
+            **fields,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "reply,name",
+    [
+        (member_info(), "fictional-card"),
+        (member_info(card=""), "fictional-nickname"),
+        (member_info(card=None, nickname=""), None),
+        ({"status": "failed", "retcode": 1400}, None),
+        (member_info(user_id="1000000007"), None),
+        (member_info(group_id="1000000008"), None),
+        (member_info(card=3, nickname=[]), None),
+    ],
+)
+async def test_group_mentions_use_verified_member_info(tmp_path, reply, name):
+    ctx, channel, wire = make(tmp_path, Protocol(reply=reply))
+    await channel.connect()
+    try:
+        wire.messages.put_nowait(json.dumps(mention_message(1000000002, 1000000002)))
+        event = await anext(channel.events())
+        assert [part.display_name for part in event.message.parts] == [name, name]
+        assert [a["action"] for a in wire.actions[1:]] == ["get_group_member_info"]
+        assert wire.actions[-1]["params"]["user_id"] == "1000000002"
+        assert wire.actions[-1]["params"]["group_id"] == "1000000003"
+        assert any("get_group_member_info" in repr(entry) for entry in ctx.log.entries)
+        assert all(
+            value not in repr(ctx.log.entries)
+            for value in ("1000000002", "1000000003", "fictional-card", "fictional-nickname")
+        )
+    finally:
+        await channel.close()
+
+
+@pytest.mark.parametrize(
+    "kind,account", [("private", 1000000002), ("group", 1000000001), ("group", "all")]
+)
+async def test_private_self_and_all_mentions_skip_member_lookup(tmp_path, kind, account):
+    _, channel, wire = make(tmp_path)
+    await channel.connect()
+    try:
+        wire.messages.put_nowait(json.dumps(mention_message(account, message_type=kind)))
+        part = (await anext(channel.events())).message.parts[0]
+        assert part.display_name is None
+        assert part.everyone is (account == "all")
+        assert [a["action"] for a in wire.actions] == ["get_login_info"]
+    finally:
+        await channel.close()
+
+
+@pytest.mark.parametrize("notice_type", ["group_increase", "group_decrease"])
+async def test_group_mention_cache_is_scoped_expires_and_clears_on_notice(tmp_path, notice_type):
+    ctx, channel, wire = make(tmp_path, heartbeat_timeout_s=1000)
+    stream = channel.events()
+
+    async def read_name(group=1000000003):
+        wire.messages.put_nowait(json.dumps(mention_message(1000000002, group_id=group)))
+        return (await anext(stream)).message.parts[0].display_name
+
+    wire.reply = member_info()
+    await channel.connect()
+    try:
+        assert await read_name() == "fictional-card"
+        wire.reply = member_info(group_id="1000000008", card="fictional-other-group")
+        assert await read_name(1000000008) == "fictional-other-group"
+        await ctx.clock.advance_and_drain(599)
+        assert await read_name() == "fictional-card"
+        assert len(wire.actions) == 3
+        await ctx.clock.advance_and_drain(1)
+        wire.reply = member_info(card="fictional-expired")
+        assert await read_name() == "fictional-expired"
+        wire.messages.put_nowait(
+            json.dumps(
+                dict(
+                    post_type="notice",
+                    notice_type=notice_type,
+                    self_id=1000000001,
+                    group_id=1000000003,
+                    user_id=1000000002,
+                )
+            )
+        )
+        assert (await anext(stream)).type == "conversation.notice"
+        wire.reply = member_info(card="fictional-rejoined")
+        assert await read_name() == "fictional-rejoined"
+        assert len(wire.actions) == 5
+    finally:
+        await stream.aclose()
+        await channel.close()
+
+
+async def test_mention_timeout_delivers_in_order_after_one_second(tmp_path):
+    ctx, channel, wire = make(tmp_path, Protocol(reply="silence"))
+    await channel.connect()
+    stream = channel.events()
+    pending = asyncio.create_task(anext(stream))
+    try:
+        wire.messages.put_nowait(json.dumps(mention_message(1000000002)))
+        wire.messages.put_nowait(json.dumps(message(2)))
+        await ctx.clock.advance_and_drain(0.99)
+        assert not pending.done()
+        await ctx.clock.advance_and_drain(0.01)
+        assert pending.done()
+        event = pending.result()
+        assert event.message.parts[0].display_name is None
+        assert event.message.ref.platform_message_id == "1"
+        assert (await anext(stream)).message.ref.platform_message_id == "2"
+        assert [a["action"] for a in wire.actions[1:]] == ["get_group_member_info"]
+    finally:
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+        await stream.aclose()
+        await channel.close()
+
+
+async def test_history_resolves_group_mentions_and_shares_live_cache(tmp_path):
+    ctx, channel, wire = make(tmp_path, history=True)
+    base = ctx.clock.now()
+    raw = mention_message(1000000002, "all", time=int(base.timestamp()) + 1)
+
+    def reply(request):
+        if request["action"] == "get_group_msg_history":
+            return {"status": "ok", "data": {"messages": [raw]}}
+        return member_info()
+
+    wire.reply = reply
+    await channel.connect()
+    try:
+        events = await channel.history("test_group", after=base, limit=5, cancel=CancelToken())
+        assert events[0].message.parts[0].display_name == "fictional-card"
+        assert events[0].message.parts[1].everyone
+        assert events[0].message.parts[1].display_name is None
+        wire.messages.put_nowait(json.dumps(raw))
+        assert (await anext(channel.events())).message == events[0].message
+        assert [a["action"] for a in wire.actions[1:]] == [
+            "get_group_msg_history",
+            "get_group_member_info",
+        ]
+    finally:
+        await channel.close()
+
+
+async def test_history_cancellation_during_mention_lookup_preserves_rows(tmp_path):
+    ctx, channel, wire = make(tmp_path, history=True)
+    base = ctx.clock.now()
+    rows = [
+        mention_message(1000000002, message_id=i, time=int(base.timestamp()) + i) for i in (1, 2)
+    ]
+    wire.reply = lambda req: (
+        {"status": "ok", "data": {"messages": rows}}
+        if req["action"] == "get_group_msg_history"
+        else "silence"
+    )
+    await channel.connect()
+    token = CancelToken()
+    job = asyncio.create_task(channel.history("test_group", after=base, limit=2, cancel=token))
+    try:
+        await ctx.clock.drain()
+        assert wire.actions[-1]["action"] == "get_group_member_info"
+        token.cancel("timeout")
+        events = await job
+        assert [event.message.ref.platform_message_id for event in events] == ["1", "2"]
+        assert all(event.message.parts[0].display_name is None for event in events)
+    finally:
+        await channel.close()
+
+
+async def test_queued_mention_skips_lookup_while_connection_is_unverified(tmp_path):
+    ctx, channel, wire = make(tmp_path, Protocol(reply=member_info()))
+    await channel.connect()
+    try:
+        wire.messages.put_nowait(json.dumps(mention_message(1000000002)))
+        await ctx.clock.drain()
+        await channel._publish("connecting")
+        event = await anext(channel.events())
+        assert event.message.parts[0].display_name is None
+        assert [a["action"] for a in wire.actions] == ["get_login_info"]
+    finally:
+        await channel.close()

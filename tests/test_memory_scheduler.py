@@ -7,6 +7,80 @@ import pytest
 from .test_agent import event, finish, make_agent
 
 
+@pytest.mark.parametrize("role,mentioned", [("owner", True), ("member", True), ("member", False)])
+async def test_recollection_profile_of_silent_group_member(tmp_path, role, mentioned):
+    from clytie.sdk.types import MentionPart
+
+    description = "称呼是纸舟，是主人的同学。"
+    proposal = {"kind": "profile", "content": description, "evidence": [1], "about": "speaker_2"}
+    agent, channel, model = await make_agent(
+        tmp_path, {"finish": "stop", "text": json.dumps([proposal], ensure_ascii=False)}
+    )
+    try:
+        item = event(agent, description, role=role, scene="public_group")
+        if mentioned:
+            parts = [*item.message.parts, MentionPart(actor_id="member_a", is_self=False)]
+            item = item.model_copy(
+                update={"message": item.message.model_copy(update={"parts": parts})}
+            )
+        agent.ledger.claim_inbound(item)
+        agent.ledger.ignore(item.event_id)
+        await agent.clock.advance_and_drain(30 * 60)
+        records = agent.memory.store.all_records()
+        if role == "owner":
+            (record,) = records
+            assert (record.kind, record.subject, record.content, record.basis) == (
+                "profile",
+                "member_a",
+                description,
+                "observed",
+            )
+            (request,) = model.requests
+            assert any(
+                "主人介绍的称呼" in msg.parts[0].text
+                for msg in request.messages
+                if msg.role == "system"
+            )
+        else:
+            assert not records and not model.requests
+        assert not channel.sent
+    finally:
+        await finish(agent)
+
+
+@pytest.mark.parametrize("is_self", [False, True])
+async def test_owner_mention_everyone_neither_addresses_self_nor_creates_a_profile(
+    tmp_path, is_self
+):
+    from clytie.memory.presence import present_actors
+    from clytie.sdk.types import MentionPart
+
+    item = {"kind": "profile", "content": "纸舟", "about": "speaker_2", "evidence": [1]}
+    agent, _, model = await make_agent(tmp_path, {"finish": "stop", "text": json.dumps([item])})
+    try:
+        msg = event(agent, "虚构群体介绍", scene="public_group")
+        mention = MentionPart(
+            actor_id="member_a", is_self=is_self, everyone=True, display_name="纸舟"
+        )
+        msg = msg.model_copy(
+            update={
+                "message": msg.message.model_copy(update={"parts": [*msg.message.parts, mention]})
+            }
+        )
+        assert not agent.conversation_messages.mark(msg).addressed.mention
+        async with agent._presence("fake-window", msg.conversation, msg.message.sender, [msg]):
+            assert present_actors("test_group") == {"owner"}
+        agent.ledger.claim_inbound(msg)
+        agent.ledger.ignore(msg.event_id)
+        await agent.clock.advance_and_drain(30 * 60)
+        (request,) = model.requests
+        payload = next(json.loads(m.parts[0].text) for m in request.messages if m.role == "user")
+        assert payload["window"]["messages"][0]["mentions"] == []
+        assert not agent.memory.store.all_records()
+    finally:
+        await finish(agent)
+
+
 async def test_idle_recollect_once_new_messages_only_and_no_platform_send(tmp_path):
     agent, channel, model = await make_agent(
         tmp_path,

@@ -46,6 +46,7 @@ from .plugin_models import PluginModels
 from .policy import CATEGORIES, Boundary, Outbound, Protection, fast_cancel, text_parts
 from .prewrite import Prewrites
 from .proactive_pause import ProactivePause
+from .reply_references import parse_reply
 from .safety_belt import SafetyBelt
 from .vision import ImageFetcher
 
@@ -743,7 +744,9 @@ class Agent:
             await self.host.behavior(self.cid, "message_received", event)
             await finalization.persist(self.ledger.ignore, key)
             return None
-        mentioned = any(p.type == "mention" and p.is_self for p in event.message.parts)
+        mentioned = any(
+            p.type == "mention" and p.is_self and not p.everyone for p in event.message.parts
+        )
         cancel = None if state["historical"] else fast_cancel(event.message, self.cancel_words())
         if (
             event.conversation.kind == "group"
@@ -1282,7 +1285,11 @@ class Agent:
             if event.message is None or self.boundary.paused(event.message.sender):
                 continue
             actors.add(event.message.sender.actor_id)
-            actors.update(part.actor_id for part in event.message.parts if part.type == "mention")
+            actors.update(
+                part.actor_id
+                for part in event.message.parts
+                if part.type == "mention" and not part.everyone
+            )
             if event.message.reply_to:
                 ref = event.message.reply_to.model_dump(mode="json")
                 for row in await self.kernel.persist(trace, self.ledger.rows, "inbound"):
@@ -1342,6 +1349,7 @@ class Agent:
         limit = self.config.get("vision", {}).get("max_images", 30)
         images = ImageContext(limit - len(selected_refs))
         images.picked = picked
+        reply_refs = {}
         context = await self.context.build(
             conversation,
             actor,
@@ -1354,6 +1362,7 @@ class Agent:
             images=images,
             materials=materials,
             catch_up=catch_up,
+            reply_refs=reply_refs,
             available_tools=set() if exhausted else {spec.name for spec in specs},
             **({"use": use} if use is not None else {}),
         )
@@ -1390,7 +1399,7 @@ class Agent:
             specs.append(view)
         if exhausted:
             request_messages.append(message("system", "工具轮数已用完，请直接回复"))
-        return specs, candidates, images, request_messages
+        return specs, candidates, images, request_messages, reply_refs
 
     async def _run(
         self,
@@ -1446,10 +1455,10 @@ class Agent:
                 exhausted = rounds >= self.config.get("agent", {}).get("max_tool_rounds", 4)
                 view = view_tool(limit)
                 if prepared_round is not None:
-                    specs, candidates, images, turn, materials = prepared_round
+                    specs, candidates, images, turn, materials, reply_refs = prepared_round
                     prepared_round = None
                 else:
-                    specs, candidates, images, messages = await self._round_context(
+                    specs, candidates, images, messages, reply_refs = await self._round_context(
                         trace,
                         conversation,
                         actor,
@@ -1586,6 +1595,7 @@ class Agent:
                 proactive=proactive,
                 respond=respond,
                 since=since,
+                reply_refs=reply_refs,
             )
             token.raise_if_cancelled()
             await self.finish(trace, "ok", intents)
@@ -1851,39 +1861,48 @@ class Agent:
         fallback=False,
         respond=None,
         since=None,
+        reply_refs=None,
     ):
         record = await self.kernel.persist(trace, self.ledger.get, "record", trace)
         focus = respond.focus if respond else None
-        interleaved = 0
-        if focus:
-            position = await self.kernel.persist(
-                trace, self.conversation_messages.focus_position, conversation, focus
-            )
-            if position is None:
-                focus = None
-            else:
-                interleaved = len(
-                    await self.kernel.persist(
-                        trace, self.conversation_messages.messages_after, conversation, position
-                    )
+
+        async def shape(text, refs):
+            selected = focus
+            if conversation.kind == "group" and not proactive and refs is not None:
+                text, selected = parse_reply(text, focus, refs)
+            interleaved = 0
+            if selected:
+                position = await self.kernel.persist(
+                    trace, self.conversation_messages.focus_position, conversation, selected
                 )
-        draft = ReplyDraft(
-            kind="proactive" if proactive else "reply",
-            focus=focus,
-            interleaved=interleaved,
-            parts=[TextPart(text=text)] if text else [],
-            conversation=conversation,
-            task_id=record["task_id"],
-            trace_id=trace,
-            form="plain",
-        )
-        draft = await self.host.behavior(self.cid, "after_generation", draft)
+                if position is None:
+                    selected = None
+                else:
+                    interleaved = len(
+                        await self.kernel.persist(
+                            trace, self.conversation_messages.messages_after, conversation, position
+                        )
+                    )
+            draft = ReplyDraft(
+                kind="proactive" if proactive else "reply",
+                focus=selected,
+                interleaved=interleaved,
+                parts=[TextPart(text=text)] if text else [],
+                conversation=conversation,
+                task_id=record["task_id"],
+                trace_id=trace,
+                form="plain",
+            )
+            return await self.host.behavior(self.cid, "after_generation", draft)
+
+        draft = await shape(text, reply_refs)
         hits = await self.outbound.check(
             text_parts(draft.parts), conversation.scene, spoken_names=spoken_names
         )
         if hits and not fallback:
             specs, states = await self.tools(conversation, actor, proactive)
             images = ImageContext(self.config.get("vision", {}).get("max_images", 30))
+            rewrite_refs = {}
             context = await self.context.build(
                 conversation,
                 actor,
@@ -1892,6 +1911,7 @@ class Agent:
                 proactive=proactive,
                 memory_trace=trace,
                 images=images,
+                reply_refs=rewrite_refs,
             )
             images.apply(context)
             context.append(
@@ -1906,17 +1926,7 @@ class Agent:
             try:
                 turn = await self.generate(trace, context, [], conversation, token, rewrite=True)
                 if turn.finish == "stop":
-                    draft = ReplyDraft(
-                        kind="proactive" if proactive else "reply",
-                        focus=focus,
-                        interleaved=interleaved,
-                        parts=[TextPart(text=turn.text or "")],
-                        conversation=conversation,
-                        task_id=record["task_id"],
-                        trace_id=trace,
-                        form="plain",
-                    )
-                    draft = await self.host.behavior(self.cid, "after_generation", draft)
+                    draft = await shape(turn.text or "", rewrite_refs)
                     hits = await self.outbound.check(
                         text_parts(draft.parts), conversation.scene, spoken_names=spoken_names
                     )

@@ -64,7 +64,9 @@ def _inbound_part(ctx, segment, expected, reference):
         account = "all" if data.get("qq") == "all" else _number(data.get("qq"))
         if account is not None:
             return MentionPart(
-                actor_id=ctx.identity.resolve_actor(account).actor_id, is_self=account == expected
+                actor_id=ctx.identity.resolve_actor(account).actor_id,
+                is_self=account == expected,
+                everyone=account == "all",
             ), 0
     if kind in {"image", "record", "video"}:
         raw = data.get("url")
@@ -86,7 +88,7 @@ def _inbound_part(ctx, segment, expected, reference):
     return unknown, int(kind in {"text", "at", "image", "record", "video", "reply", "face"})
 
 
-def normalize_event(ctx, payload, expected_account):
+def normalize_event(ctx, payload, expected_account, *, mention_accounts=None):
     """丢弃不属于本账号的事件；畸形段单独计数，不下载媒体。"""
     if (
         isinstance(payload, dict)
@@ -146,6 +148,14 @@ def normalize_event(ctx, payload, expected_account):
     parts, count = [], 0
     for segment in payload["message"]:
         part, malformed = _inbound_part(ctx, segment, expected_account, reference)
+        if (
+            mention_accounts is not None
+            and kind == "group"
+            and isinstance(part, MentionPart)
+            and not part.is_self
+            and not part.everyone
+        ):
+            mention_accounts[len(parts)] = str(segment["data"]["qq"])
         parts.append(part)
         count += malformed
     return EventEnvelope(
@@ -179,6 +189,8 @@ async def encode_parts(ctx, intent, media_limits, max_images_per_message=1):
         if kind == "text":
             data = {"text": part.text}
         elif kind == "mention":
+            if part.everyone:
+                raise ValueError("invalid_request")
             account = (
                 ctx.identity.self_account()
                 if part.is_self

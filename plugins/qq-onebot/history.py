@@ -2,7 +2,7 @@
 
 import asyncio
 
-from clytie.sdk import ChannelUnavailable
+from clytie.sdk import Cancelled, ChannelUnavailable
 
 from .mapping import _number, normalize_event
 
@@ -88,8 +88,12 @@ async def read_history(channel, conversation_id, after, limit, cancel):
             positions.append((timestamp, identifier))
             if str(row.get("user_id")) == channel._expected:
                 continue
+            accounts = {}
             event, count = normalize_event(
-                ctx, {"self_id": channel._expected, **row}, channel._expected
+                ctx,
+                {"self_id": channel._expected, **row},
+                channel._expected,
+                mention_accounts=accounts,
             )
             if (
                 not event
@@ -100,7 +104,7 @@ async def read_history(channel, conversation_id, after, limit, cancel):
                 continue
             malformed += count
             if event.message.sent_at > after:
-                events.setdefault(event.event_id, event)
+                events.setdefault(event.event_id, (event, accounts))
         if malformed:
             channel._counts["malformed"] += malformed
             await channel._publish()
@@ -109,4 +113,14 @@ async def read_history(channel, conversation_id, after, limit, cancel):
         oldest, cursor = min(positions, key=lambda item: item[0])
         if oldest <= after.timestamp():
             break
-    return sorted(events.values(), key=lambda event: event.message.sent_at)[-limit:]
+    selected = sorted(events.values(), key=lambda item: item[0].message.sent_at)[-limit:]
+    result = []
+    for event, accounts in selected:
+        if connection is channel._ws and not cancel.cancelled:
+            try:
+                event = await channel._with_mention_names(event, peer, accounts, cancel)
+            except Cancelled:
+                # 名称补充可以取消，已选出的历史消息仍要返回。
+                pass
+        result.append(event)
+    return result

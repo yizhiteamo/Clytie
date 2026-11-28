@@ -48,7 +48,7 @@ class ConversationMessages:
         ):
             reply = self._sent_at(ref) is not None
         flags = Addressed(
-            mention=any(p.type == "mention" and p.is_self for p in msg.parts),
+            mention=any(p.type == "mention" and p.is_self and not p.everyone for p in msg.parts),
             name=name,
             reply_to_self=reply,
         )

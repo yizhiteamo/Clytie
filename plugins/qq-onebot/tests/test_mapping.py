@@ -314,6 +314,16 @@ async def test_qq_mapping_all_mention_inbound_only(mapping, ctx):
     part = result.message.parts[0]
     assert part.type == "mention"
     assert part.actor_id == ctx.identity.resolve_actor("all").actor_id
+    assert part.everyone
+    assert part.display_name is None
     assert not part.is_self
+    with pytest.raises(ValueError, match="^invalid_request$"):
+        await mapping.encode_parts(ctx, intent([part]), {})
+
+
+@pytest.mark.parametrize("is_self", [False, True])
+async def test_outbound_everyone_mention_rejects_even_a_mapped_actor(mapping, ctx, is_self):
+    ctx.identity.actors["1000000001"] = Actor(actor_id="owner", role="owner", channel_id="qq_test")
+    part = MentionPart(actor_id="owner", is_self=is_self, everyone=True)
     with pytest.raises(ValueError, match="^invalid_request$"):
         await mapping.encode_parts(ctx, intent([part]), {})

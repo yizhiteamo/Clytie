@@ -10,6 +10,14 @@ from clytie.sdk import types as t
 AT = datetime(2000, 1, 1, tzinfo=timezone.utc)
 
 
+def test_mention_display_name_is_optional_for_existing_plugins():
+    legacy = {"actor_id": "member_a", "is_self": False}
+    assert t.MentionPart.model_validate(legacy).display_name is None
+    assert t.MentionPart.model_validate(legacy).everyone is False
+    named = t.MentionPart(**legacy, display_name="虚构纸船")
+    assert t.MentionPart.model_validate_json(named.model_dump_json()) == named
+
+
 def test_channel_image_limit_is_backward_compatible_and_positive():
     features = t.ChannelFeatures(
         max_text_chars=200,

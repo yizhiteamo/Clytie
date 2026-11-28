@@ -148,6 +148,8 @@ class MentionPart(SDKModel):
     type: Literal["mention"] = "mention"
     actor_id: str
     is_self: bool
+    display_name: str | None = None
+    everyone: bool = False
 
 
 class MediaContent(SDKModel):

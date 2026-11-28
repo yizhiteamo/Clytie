@@ -96,6 +96,27 @@ def test_profile_requires_actual_evidence_speaker(store):
     assert list(record.tags) == ["core:profile"]
 
 
+def test_only_owner_mentions_can_be_evidence_for_another_members_profile(store):
+    evidence = window().model_copy(
+        update={
+            "messages": [
+                RecollectMessage(number=1, role="owner", speaker="speaker_a", text="虚构招呼"),
+                RecollectMessage(
+                    number=2,
+                    role="member",
+                    speaker="speaker_b",
+                    text="虚构介绍",
+                    mentions=["speaker_c"],
+                ),
+            ]
+        }
+    )
+    item = RecollectItem(kind="profile", content="同学", evidence=[2], about="speaker_c")
+    actors = {"speaker_a": "owner", "speaker_b": "member_a", "speaker_c": "member_b"}
+    with pytest.raises(ValueError, match="invalid_profile_evidence"):
+        RecollectionCommit(store).candidate(item, evidence, "group_a", actors, "fake-window")
+
+
 def test_merge_observed_preserves_oldest_and_revisions_but_rejects_owner(store):
     for text in ("第一只纸船", "第二只纸船"):
         commit(store, [RecollectItem(kind="episode", content=text, evidence=[1])])

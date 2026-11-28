@@ -204,18 +204,18 @@ async def test_scene_persona_and_visible_quote_without_duplicate_history(tmp_pat
 
 
 @pytest.mark.parametrize(
-    "turn",
+    "turn,failure",
     [
-        {"finish": "error"},
-        {"finish": "stop", "text": "comment\n```json\n" + json.dumps(ANSWER) + "\n```"},
-        {"finish": "stop", "text": json.dumps(dict(ANSWER, calling_me=1))},
-        {"finish": "stop", "text": "fictional-model-garbage"},
-        {"finish": "stop", "text": json.dumps(dict(ANSWER, join="yes"))},
-        {"finish": "stop", "text": json.dumps(dict(ANSWER, focus=99))},
-        {"finish": "stop", "text": json.dumps(dict(ANSWER, injected="fictional-model-garbage"))},
+        ({"finish": "error"}, "model_error"),
+        ({"finish": "tool_calls"}, "schema"),
+        ({"finish": "stop", "text": json.dumps(dict(ANSWER, calling_me=1))}, "schema"),
+        ({"finish": "stop", "text": "fictional-model-garbage"}, "no_json"),
+        ({"finish": "stop", "text": json.dumps(dict(ANSWER, join="yes"))}, "schema"),
+        ({"finish": "stop", "text": json.dumps(dict(ANSWER, focus=99))}, "focus_range"),
+        ({"finish": "stop", "text": '{"extra":{"x":"}"}} ' + json.dumps(ANSWER)}, "schema"),
     ],
 )
-async def test_judge_invalid_turn_fails_once(tmp_path, turn):
+async def test_judge_invalid_turn_fails_once(tmp_path, turn, failure):
     agent, _, model = await make_agent(tmp_path, turn)
     try:
         msg = group(agent, "fictional input")
@@ -224,14 +224,66 @@ async def test_judge_invalid_turn_fails_once(tmp_path, turn):
         assert result.status == "failed" and len(model.requests) == 1
         (row,) = [r for r in agent.ledger.rows("audit") if r.get("purpose") == "attention"]
         assert row["status"] == "failed" and row["input_tokens"] is None
+        assert (row["kind"], row["failure"]) == ("model.usage", failure)
         assert "fictional-model-garbage" not in json.dumps(row)
     finally:
         await finish(agent)
 
 
-@pytest.mark.parametrize("cancelled", [True, False])
+@pytest.mark.parametrize("recheck", [False, True])
+async def test_attention_extracts_first_object_from_prose_and_fence(tmp_path, recheck):
+    answer = {"send": False} if recheck else dict(ANSWER, focus=1)
+    output = "说明 {非 JSON}。\n```json\n" + json.dumps(answer) + "\n```\n附注 {}"
+    agent, _, _ = await make_agent(tmp_path, {"finish": "stop", "text": output})
+    try:
+        msg = group(agent, "fictional input")
+        judge = AttentionJudgments(agent)
+        if recheck:
+            assert await judge.recheck(msg.conversation, [msg], "draft") is False
+        else:
+            result = await judge.decide(msg.conversation, [msg], FACTS)
+            assert result.status == "ok" and result.focus == msg.message.ref
+    finally:
+        await finish(agent)
+
+
+@pytest.mark.parametrize("recheck", [False, True])
+async def test_attention_timeout_without_turn_audits_failure_without_tokens(tmp_path, recheck):
+    started = asyncio.Event()
+
+    async def timeout(req, token):
+        started.set()
+        await token.wait()
+        token.raise_if_cancelled()
+
+    agent, _, model = await make_agent(tmp_path, timeout)
+    try:
+        msg = group(agent, "fictional input")
+        judge = AttentionJudgments(agent)
+        call = asyncio.create_task(
+            judge.recheck(msg.conversation, [msg], "draft")
+            if recheck
+            else judge.decide(msg.conversation, [msg], FACTS)
+        )
+        await started.wait()
+        await agent.clock.advance_and_drain(20)
+        result = await call
+        if recheck:
+            assert result is True
+        else:
+            assert result.status == "failed"
+        await asyncio.gather(*tuple(agent.kernel.delivery.background))
+        (row,) = [r for r in agent.ledger.rows("audit") if r.get("purpose") == "attention"]
+        assert (row["kind"], row["failure"]) == ("attention.failed", "timeout")
+        assert not any("tokens" in k for k in row)
+        assert len(model.requests) == 1
+    finally:
+        await finish(agent)
+
+
+@pytest.mark.parametrize("cancelled,recheck", [(True, False), (False, False), (False, True)])
 async def test_judge_deadline_or_cancel_counts_late_tokens_once_and_discards_text(
-    tmp_path, cancelled
+    tmp_path, cancelled, recheck
 ):
     started, release = asyncio.Event(), asyncio.Event()
     observed = []
@@ -249,7 +301,11 @@ async def test_judge_deadline_or_cancel_counts_late_tokens_once_and_discards_tex
     try:
         msg, token = group(agent, "fictional-input-secret"), CancelToken()
         judge = AttentionJudgments(agent)
-        call = asyncio.create_task(judge.decide(msg.conversation, [msg], FACTS, token=token))
+        call = asyncio.create_task(
+            judge.recheck(msg.conversation, [msg], "draft", token=token)
+            if recheck
+            else judge.decide(msg.conversation, [msg], FACTS, token=token)
+        )
         await started.wait()
         if cancelled:
             token.cancel("test")
@@ -257,7 +313,11 @@ async def test_judge_deadline_or_cancel_counts_late_tokens_once_and_discards_tex
                 await call
         else:
             await agent.clock.advance_and_drain(20)
-            assert (await call).status == "failed"
+            result = await call
+            if recheck:
+                assert result is True
+            else:
+                assert result.status == "failed"
         assert await judge.status() == {"test_group": {"count": 1, "tokens": 0}}
         await agent.clock.advance_and_drain(agent.kernel.grace)
         release.set()
@@ -267,6 +327,10 @@ async def test_judge_deadline_or_cancel_counts_late_tokens_once_and_discards_tex
         rows = [r for r in audit if r.get("purpose") == "attention" and r["kind"] == "model.usage"]
         (row,) = rows
         assert (row["status"], row["timing"], row["input_tokens"]) == ("failed", "late", 7)
+        if not cancelled:
+            assert row["failure"] == "timeout"
+            (failed,) = [r for r in audit if r["kind"] == "attention.failed"]
+            assert failed["failure"] == "timeout" and "input_tokens" not in failed
         assert "late fictional secret" not in json.dumps(audit)
         assert "fictional-input-secret" not in json.dumps(audit)
         assert await judge.status() == {"test_group": {"count": 1, "tokens": 7}}
@@ -300,6 +364,7 @@ async def test_recheck_only_new_visible_messages_and_draft_fails_open_on_excepti
         rows = [r for r in agent.ledger.rows("audit") if r.get("purpose") == "attention"]
         assert [r["kind"] for r in rows] == ["model.usage", "attention.failed"]
         assert rows[0]["send"] is False
+        assert rows[1]["failure"] == "model_error" and "input_tokens" not in rows[1]
         assert not any(
             s in json.dumps(rows) for s in ("fictional draft", "new group", "exception content")
         )

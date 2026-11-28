@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from collections import OrderedDict
 from urllib.parse import urlsplit
 
 from clytie.sdk import CancelToken, ChannelUnavailable, CredentialUnavailable
@@ -31,6 +32,8 @@ class OneBotChannel:
         self._queue = asyncio.Queue(maxsize=self._config.get("queue_limit", 128))
         self._pending = {}
         self._observed_groups = {}
+        self._mention_names = OrderedDict()
+        self._membership_revision = 0
         self._sequence = 0
         self._ws = self._reader = self._heartbeat = self._manager = None
         self._opening = None
@@ -242,15 +245,22 @@ class OneBotChannel:
                 ):
                     self.capture.feed(payload)
                     continue
-                event, malformed = normalize_event(self.ctx, payload, self._expected)
+                mention_accounts = {}
+                event, malformed = normalize_event(
+                    self.ctx, payload, self._expected, mention_accounts=mention_accounts
+                )
                 self._counts["malformed"] += malformed
                 if event is not None:
+                    group = None
                     if event.conversation.kind == "group":
                         group = _number(payload.get("group_id"))
                         if group is not None:
                             self._observed_groups[event.conversation.conversation_id] = group
+                            if event.notice is not None:
+                                self._membership_revision += 1
+                                self._mention_names.pop((group, _number(payload["user_id"])), None)
                     try:
-                        self._queue.put_nowait(event)
+                        self._queue.put_nowait((event, group, mention_accounts))
                     except asyncio.QueueFull:
                         self._counts["queue_overflow"] += 1
                         self.ctx.log.warning(
@@ -267,7 +277,7 @@ class OneBotChannel:
                 if not future.done():
                     future.set_result(None)
 
-    async def _request(self, action, params, cancel):
+    async def _request(self, action, params, cancel, *, timeout_s=None):
         cancel.raise_if_cancelled()
         ws = self._ws
         if ws is None or ws.closed:
@@ -284,7 +294,10 @@ class OneBotChannel:
             return await future
 
         operation = asyncio.create_task(exchange())
-        timer = asyncio.create_task(self.ctx.clock.sleep(self._config.get("request_timeout_s", 30)))
+        timeout = self._config.get("request_timeout_s", 30)
+        if timeout_s is not None:
+            timeout = min(timeout, timeout_s)
+        timer = asyncio.create_task(self.ctx.clock.sleep(timeout))
         cancelled = asyncio.create_task(cancel.wait())
         try:
             done, _ = await asyncio.wait(
@@ -334,15 +347,21 @@ class OneBotChannel:
             != conversation_id
         ):
             return None
+        data = await self._member_info(group, account, self._cancel)
+        return True if data is not None else None
+
+    async def _member_info(self, group, account, cancel, *, timeout_s=None):
         result = await self._request(
             "get_group_member_info",
             {"group_id": group, "user_id": account, "no_cache": True},
-            self._cancel,
+            cancel,
+            timeout_s=timeout_s,
         )
         if (
             not isinstance(result, dict)
             or result.get("status") != "ok"
-            or result.get("retcode") != 0
+            or type(result.get("retcode")) is not int
+            or result["retcode"] != 0
         ):
             return None
         data = result.get("data")
@@ -350,7 +369,46 @@ class OneBotChannel:
             return None
         if _number(data.get("group_id")) != group or _number(data.get("user_id")) != account:
             return None
-        return True
+        return data
+
+    async def _mention_name(self, group, account, cancel):
+        if self._state.status != "online":
+            return None
+        cache = self._mention_names
+        now = self.ctx.clock.monotonic()
+        while cache and next(iter(cache.values()))[0] <= now:
+            cache.popitem(last=False)
+        key = (group, account)
+        if key in cache:
+            return cache[key][1]
+        revision = self._membership_revision
+        data = await self._member_info(group, account, cancel, timeout_s=1)
+        name = None
+        if data is not None:
+            for field in ("card", "nickname"):
+                value = data.get(field)
+                if isinstance(value, str) and value.strip():
+                    name = value.strip()
+                    break
+        self.ctx.log.info(
+            "qq.action", action="get_group_member_info", result="found" if name else "unavailable"
+        )
+        # 成员通知和重连都可能先于查询回包，旧结果不能重新填回缓存。
+        if self._membership_revision == revision:
+            cache[key] = (self.ctx.clock.monotonic() + 600, name)
+            cache.move_to_end(key)
+        return name
+
+    async def _with_mention_names(self, event, group, accounts, cancel):
+        if not accounts:
+            return event
+        parts = list(event.message.parts)
+        for index, account in accounts.items():
+            name = await self._mention_name(group, account, cancel)
+            if name is not None:
+                parts[index] = parts[index].model_copy(update={"display_name": name})
+        message = event.message.model_copy(update={"parts": parts})
+        return event.model_copy(update={"message": message})
 
     async def history(self, conversation_id, *, after, limit, cancel):
         return await read_history(self, conversation_id, after, limit, cancel)
@@ -480,13 +538,23 @@ class OneBotChannel:
                 await asyncio.wait((read, stopped), return_when=asyncio.FIRST_COMPLETED)
                 if self._stop.is_set():
                     return
-                yield await read
+                event, group, accounts = await read
+                # 在队列的消费端查询；读连接的协程仍能接收动作回包和心跳。
+                try:
+                    event = await self._with_mention_names(event, group, accounts, self._cancel)
+                except asyncio.CancelledError:
+                    if self._stop.is_set():
+                        return
+                    raise
+                yield event
             finally:
                 read.cancel()
                 stopped.cancel()
                 await asyncio.gather(read, stopped, return_exceptions=True)
 
     async def _disconnect(self):
+        self._membership_revision += 1
+        self._mention_names.clear()
         tasks = tuple(task for task in (self._heartbeat, self._reader) if task is not None)
         self._heartbeat = self._reader = None
         for task in tasks:

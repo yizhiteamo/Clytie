@@ -1,5 +1,10 @@
 # 变更记录
 
+## SDK 0.24.0（群聊细节修正）
+
+- 平台插件可以在 `MentionPart.display_name` 中提供被提到的人在本会话的显示名。旧插件省略该字段时默认为空，身份仍由 `actor_id` 决定。
+- `MentionPart.everyone` 表示 @全体成员，默认为假。全体提及不代表任何个人。
+
 ## SDK 0.23.0（群聊接着聊）
 
 - `JudgeFacts.follow_up` 可取 `none`、`partner` 或 `others`，默认为 `none`。已有插件可以省略此字段。
