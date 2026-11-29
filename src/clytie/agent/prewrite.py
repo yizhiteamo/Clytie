@@ -59,7 +59,7 @@ class Prewrites:
             async with agent._presence(trace, conversation, event.message.sender, events):
                 materials = Materials()
                 await agent._wait_for_images(events)
-                specs, candidates, images, messages = await agent._round_context(
+                specs, candidates, images, messages, reply_refs = await agent._round_context(
                     trace,
                     conversation,
                     event.message.sender,
@@ -91,7 +91,7 @@ class Prewrites:
                 )
                 if turn.finish not in {"stop", "tool_calls"}:
                     raise ValueError("prepare_failed")
-                return specs, candidates, images, turn, materials
+                return specs, candidates, images, turn, materials, reply_refs
 
         async def bounded():
             token.raise_if_cancelled()

@@ -47,7 +47,7 @@ def normalized(value, *, compact=False):
 def fast_cancel(message, words):
     seen_quote = False
     for part in message.parts:
-        if part.type == "text" or (part.type == "mention" and part.is_self):
+        if part.type == "text" or (part.type == "mention" and part.is_self and not part.everyone):
             continue
         if part.type == "quote" and not seen_quote and part.message_ref == message.reply_to:
             seen_quote = True

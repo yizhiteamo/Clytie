@@ -2,6 +2,8 @@
 
 import json
 from datetime import datetime, timedelta, timezone
+from functools import partial
+from itertools import chain
 from typing import NamedTuple
 
 from pydantic import TypeAdapter
@@ -14,6 +16,8 @@ from .appearance import RULES as APPEARANCE_RULES
 from .image_context import Slot
 from .materials import Materials
 from .policy import actor_label, text_parts
+from .reply_references import RULE as REPLY_RULE
+from .reply_references import ReplyReferences
 
 PART = TypeAdapter(MessagePart)
 
@@ -37,6 +41,40 @@ class HistoryMessage(NamedTuple):
     ref: dict | None
 
 
+def reply_history(history, events, catch_up, visible_sources, limits, labels):
+    window = history[-limits.get("max_messages", 100) :]
+    single_limit = limits.get("max_single_message_chars", 2000)
+    batch = []
+    for event in events:
+        historical = catch_up and event.event_id in catch_up.historical
+        at = event.message.sent_at if historical else event.received_at
+        batch.append((event.event_id, history_time(at.isoformat())))
+    while True:
+        cutoff = window[0][0].at if window else None
+        preceding = (
+            list(catch_up.prior_context(events, cutoff, visible_sources)) if catch_up else []
+        )
+        labels.select(
+            [
+                *((item.key, item.at) for item, *_ in window if item.ref),
+                *((item.key, item.at) for item, _ in preceding if item.ref),
+                *batch,
+            ]
+        )
+        remaining, kept = limits.get("max_chars", 20_000), []
+        for item, content, _, offsets in reversed(window):
+            line = labels.line(item.key, item.ref, content, limit=single_limit, remaining=remaining)
+            if line is None:
+                break
+            body, shift = line
+            kept.append((item, body, shift, offsets))
+            remaining -= len(body)
+        if len(kept) == len(window):
+            return list(reversed(kept)), preceding
+        # Reconsider the catch-up cutoff and label eligibility after dropping older history.
+        window = window[-len(kept) :] if kept else []
+
+
 class LedgerSnapshot:
     def __init__(self, tables):
         self.tables = tables
@@ -53,7 +91,67 @@ class Context:
     def __init__(self, agent):
         self.agent = agent
 
-    def render_parts(self, parts):
+    def read_mention_names(self, conversation, tables, messages, quotes=()):
+        """Read only sender metadata, including when a judgment omits older chat bodies."""
+        sources = {conversation.conversation_id}
+        sources.update(ref.conversation_id for ref in quotes)
+        sources.update(msg.reply_to.conversation_id for msg in messages if msg.reply_to)
+        targets = {
+            part.actor_id
+            for msg in messages
+            for part in msg.parts
+            if part.type == "mention"
+            and not part.everyone
+            and not part.is_self
+            and not part.display_name
+        }
+        stored_parts = chain(
+            (
+                (row.get("message") or {}).get("parts")
+                for row in tables["inbound"]
+                if row["conversation_id"] in sources
+            ),
+            (row.get("parts") for row in tables["intent"] if row["conversation_id"] in sources),
+        )
+        targets.update(
+            part["actor_id"]
+            for parts in stored_parts
+            for part in parts or []
+            if part["type"] == "mention"
+            and not part.get("everyone")
+            and not part["is_self"]
+            and not part.get("display_name")
+        )
+        if not targets:
+            return {}
+        sql = """SELECT json_extract(data,'$.message.sender.actor_id'),
+                        json_extract(data,'$.message.sender.display_name'),
+                        CASE WHEN json_extract(data,'$.historical')
+                             THEN json_extract(data,'$.message.sent_at')
+                             ELSE json_extract(data,'$.received_at') END
+                 FROM inbound WHERE json_extract(data,'$.conversation_id')=?
+                   AND json_extract(data,'$.channel_id')=?
+                   AND json_extract(data,'$.message.sender.actor_id') IN (SELECT value FROM json_each(?))
+                   AND json_extract(data,'$.reason') IS NOT 'boundary_paused'
+                   AND json_extract(data,'$.message.sender') IS NOT NULL
+                   AND (json_extract(data,'$.state') IN ('processing','ignored','merged')
+                        OR (json_extract(data,'$.state')='received'
+                            AND id IN (SELECT value FROM json_each(?))))"""
+        current_ids = [f"{m.ref.channel_id}:{m.ref.platform_message_id}" for m in messages]
+        params = (
+            conversation.conversation_id,
+            conversation.channel_id,
+            json.dumps(sorted(targets)),
+            json.dumps(current_ids),
+        )
+        latest = {}
+        for actor_id, name, at in self.agent.ledger.db.execute(sql + " ORDER BY rowid", params):
+            instant = history_time(at)
+            if actor_id not in latest or instant >= latest[actor_id][0]:
+                latest[actor_id] = (instant, name)
+        return {actor_id: name for actor_id, (_, name) in latest.items()}
+
+    def render_parts(self, parts, names):
         """Model context only; policy and retrieval retain text_parts semantics."""
         rendered = []
         labels = {
@@ -67,13 +165,15 @@ class Context:
         people = self.agent.instance.get("people", {})
         for part in parts:
             if part.type == "mention":
-                label = (
-                    "你"
-                    if part.is_self
-                    else (
-                        "主人" if people.get(part.actor_id, {}).get("role") == "owner" else "某人"
-                    )
-                )
+                if part.everyone:
+                    label = "全体成员"
+                elif part.is_self:
+                    label = "你"
+                elif people.get(part.actor_id, {}).get("role") == "owner":
+                    label = "主人"
+                else:
+                    name = part.display_name or names.get(part.actor_id) or ""
+                    label = f"{part.actor_id}（昵称：{name}）"
                 rendered.append(f"[@{label}]")
             elif part.type == "sticker":
                 rendered.append(f"[表情：{part.summary}]" if part.summary else "[表情]")
@@ -93,7 +193,7 @@ class Context:
             ),
         )
 
-    def image_offsets(self, parts, media, key, at, rank, prefix, outgoing=False):
+    def image_offsets(self, parts, media, key, at, rank, prefix, outgoing=False, *, render):
         offsets = []
         if not self.agent.features.supports_images:
             return offsets
@@ -122,16 +222,18 @@ class Context:
                         ),
                     )
                 )
-            pos += len(self.render_parts([part])) + 1
+            pos += len(render([part])) + 1
         return offsets
 
     async def quote(
         self, ref, conversation, authors=None, *, ledger=None, image_info=None, render_parts=None
     ):
-        render_parts = render_parts or self.render_parts
         if ledger is None:
-            tables = await run_sync(self.agent.ledger, self._read_tables)
+            tables = await run_sync(self.agent.ledger, self._read_tables, conversation, [], [ref])
             ledger = LedgerSnapshot(tables)
+        render_parts = render_parts or partial(
+            self.render_parts, names=ledger.tables["mention_names"]
+        )
         for row in ledger.rows("inbound"):
             if row.get("message") and row["message"]["ref"] == ref.model_dump(mode="json"):
                 if row.get("reason") != "boundary_paused" and self.visible(row, conversation):
@@ -142,7 +244,13 @@ class Context:
                         offsets, media, prefix = image_info
                         offsets.extend(
                             self.image_offsets(
-                                parts, media, row["event_id"], row["received_at"], 1, prefix
+                                parts,
+                                media,
+                                row["event_id"],
+                                row["received_at"],
+                                1,
+                                prefix,
+                                render=render_parts,
                             )
                         )
                     return render_parts(parts)
@@ -170,6 +278,7 @@ class Context:
                             1,
                             prefix,
                             outgoing=True,
+                            render=render_parts,
                         )
                     )
                 return render_parts(parts)
@@ -218,8 +327,8 @@ class Context:
                 None,
             )
 
-    def _read_tables(self):
-        return {
+    def _read_tables(self, conversation, messages, quotes=()):
+        tables = {
             table: self.agent.ledger.rows(table)
             for table in (
                 "record",
@@ -231,11 +340,13 @@ class Context:
                 "attempt",
             )
         }
+        tables["mention_names"] = self.read_mention_names(conversation, tables, messages, quotes)
+        return tables
 
-    def _snapshot(self, conversation, preparing):
+    def _snapshot(self, conversation, preparing, messages):
         ledger = self.agent.ledger
         with ledger.transaction():
-            tables = self._read_tables()
+            tables = self._read_tables(conversation, messages)
             snapshot = LedgerSnapshot(tables)
             groups = {}
             for row in snapshot.rows("intent"):
@@ -278,14 +389,16 @@ class Context:
         use=None,
         available_tools=(),
         catch_up=None,
+        reply_refs=None,
     ):
         agent = self.agent
         tables, pending = await run_sync(
-            agent.ledger, self._snapshot, conversation, use is not None
+            agent.ledger, self._snapshot, conversation, use is not None, [e.message for e in events]
         )
         if use is not None:
             use.partial_groups.update(pending)
         ledger = LedgerSnapshot(tables)
+        render = partial(self.render_parts, names=tables["mention_names"])
         media = {(row["record_id"], row["part_index"]): row for row in ledger.rows("inbound_media")}
         if not agent.features.supports_images:
             capabilities += "\n当前模型看不到图片"
@@ -298,6 +411,12 @@ class Context:
             message("system", persona),
             message("system", "能力状态：\n" + capabilities),
         ]
+        labels = ReplyReferences(reply_refs if reply_refs is not None else {})
+        if conversation.kind == "group" and events and not proactive:
+            record = ledger.get("record", memory_trace)
+            if record is None or record["kind"] != "task":
+                labels.start(ledger.rows("inbound"), conversation)
+                result.append(message("system", REPLY_RULE))
         cutoff = agent.clock.now() - timedelta(hours=24)
         records = [
             r
@@ -393,23 +512,29 @@ class Context:
         for item in self.history_rows(ledger, conversation, {e.event_id for e in events}):
             parts = [PART.validate_python(p) for p in item.parts]
             if catch_up and item.role == "user":
-                visible_sources[item.key] = (item.sender, item.prefix + self.render_parts(parts))
+                visible_sources[item.key] = (item, item.prefix + render(parts))
             history.append(
                 (
-                    item.at,
-                    item.role,
-                    item.prefix + self.render_parts(parts),
-                    item.sender,
+                    item,
+                    item.prefix + render(parts),
                     item.prefix + text_parts(parts),
                     self.image_offsets(
-                        parts, media, item.key, item.at, 2, item.prefix, item.role == "assistant"
+                        parts,
+                        media,
+                        item.key,
+                        item.at,
+                        2,
+                        item.prefix,
+                        item.role == "assistant",
+                        render=render,
                     ),
                 )
             )
+        history.sort(key=lambda row: row[0].at)
         limits = agent.config.get("context", {})
         memory_query = "\n".join(
             [text_parts(e.message.parts) for e in events if e.message]
-            + [query for _, _, _, _, query, _ in sorted(history, key=lambda r: r[0])[-3:]]
+            + [query for _, _, query, _ in history[-3:]]
         )
         if agent.memory_context:
             memory_messages = await agent.memory_context(conversation, actor)
@@ -421,42 +546,40 @@ class Context:
                 **({"use": use} if use is not None else {}),
             )
         result[memory_position:memory_position] = memory_messages
-        remaining, kept = limits.get("max_chars", 20_000), []
-        for _, role, content, sender, _, offsets in sorted(history, key=lambda r: r[0])[
-            -limits.get("max_messages", 100) :
-        ][::-1]:
-            content = content[: limits.get("max_single_message_chars", 2000)]
-            if len(content) > remaining:
-                break
-            history_msg = message(role, content)
+        kept, preceding = reply_history(history, events, catch_up, visible_sources, limits, labels)
+        single_limit = limits.get("max_single_message_chars", 2000)
+        reminder_position = len(result)
+        authors = []
+        for item, content, shift, offsets in kept:
+            history_msg = message(item.role, content)
+            result.append(history_msg)
+            if item.sender:
+                authors.append(item.sender)
             if images:
                 images.register(
                     history_msg,
-                    [(pos, s) for pos, s in offsets if pos + len("[图片]") <= len(content)],
+                    [
+                        (shift + pos, s)
+                        for pos, s in offsets
+                        if shift + pos + len("[图片]") <= len(content)
+                    ],
                 )
-            kept.append((history_msg, sender))
-            remaining -= len(content)
-        reminder_position = len(result)
-        authors = [sender for _, sender in reversed(kept) if sender is not None]
-        result.extend(msg for msg, _ in reversed(kept))
         if catch_up:
             result.append(message("system", catch_up.instructions))
-            cutoff = sorted(history, key=lambda row: row[0])[-len(kept)][0] if kept else None
-            for sender, earlier in catch_up.prior_context(events, cutoff, visible_sources):
-                authors.append(sender)
-                result.append(
-                    message(
-                        "user",
-                        "当时在聊的：" + earlier[: limits.get("max_single_message_chars", 2000)],
-                    )
+            for item, earlier in preceding:
+                authors.append(item.sender)
+                content, _ = labels.line(
+                    item.key, item.ref, "当时在聊的：" + earlier, limit=single_limit
                 )
+                result.append(message("user", content))
         for event in events:
             msg = event.message
             prefix = f"{msg.sender.role} {actor_label(msg.sender)}："
             if catch_up:
                 local_time = msg.sent_at.astimezone(agent.clock.local_tz)
                 prefix = f"[{local_time:%Y-%m-%d %H:%M:%S}] " + prefix
-            text = prefix + self.render_parts(msg.parts)
+            prefix, _ = labels.line(event.event_id, msg.ref, prefix)
+            text = prefix + render(msg.parts)
             offsets = self.image_offsets(
                 msg.parts,
                 media,
@@ -464,6 +587,7 @@ class Context:
                 event.received_at.isoformat(),
                 0,
                 prefix,
+                render=render,
             )
             if msg.reply_to:
                 text += "\n引用：" + await self.quote(

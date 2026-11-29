@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 from datetime import datetime, timedelta
+from functools import partial
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -54,6 +55,21 @@ class StaleAnswer(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     respond: bool
     calling_me: bool | None = None
+
+
+class AnswerError(ValueError):
+    """A failure code suitable for the audit, independent of model output."""
+
+
+def first_object(text):
+    decoder = json.JSONDecoder()
+    for start in re.finditer(r"\{", text):
+        try:
+            value, _ = decoder.raw_decode(text, start.start())
+        except (json.JSONDecodeError, RecursionError):
+            continue
+        return value
+    raise AnswerError("no_json")
 
 
 class AttentionJudgments:
@@ -118,20 +134,24 @@ class AttentionJudgments:
         records = [
             ledger.get("record", trace) for trace in {r["trace_id"] for r in intents.values()}
         ]
-        return {
+        tables = {
             "inbound": inbound,
             "intent": list(intents.values()),
             "attempt": attempts,
             "record": records,
         }
+        tables["mention_names"] = self.agent.context.read_mention_names(
+            conversation, tables, messages
+        )
+        return tables
 
-    def _render(self, parts):
+    def _render(self, parts, names):
         # Media are identified within their numbered message. Never open an asset or use raw_ref.
         labels = {"image": "图片", "sticker": "表情"}
         return "\n".join(
             f"[{labels[part.type]}{i}]"
             if part.type in labels
-            else self.agent.context.render_parts([part])
+            else self.agent.context.render_parts([part], names)
             for i, part in enumerate(parts, 1)
         )
 
@@ -145,7 +165,10 @@ class AttentionJudgments:
             and m.ref.conversation_id == conversation.conversation_id
         ]
         count = self.config.get("messages", 20) if history else 0
-        if count or any(msg.reply_to for msg in messages):
+        if count or any(
+            msg.reply_to or any(p.type == "mention" and not p.everyone for p in msg.parts)
+            for msg in messages
+        ):
             args = (self._snapshot, conversation, messages, count)
             tables = (
                 await finalization.read(*args)
@@ -153,9 +176,10 @@ class AttentionJudgments:
                 else await run_sync(self.agent.ledger, *args)
             )
         else:
-            tables = {"inbound": [], "intent": [], "record": [], "attempt": []}
+            tables = {"inbound": [], "intent": [], "record": [], "attempt": [], "mention_names": {}}
         ledger = LedgerSnapshot(tables)
         context = self.agent.context
+        render = partial(self._render, names=tables["mention_names"])
         current_ids = {f"{m.ref.channel_id}:{m.ref.platform_message_id}" for m in messages}
         recent = sorted(
             context.history_rows(ledger, conversation, current_ids),
@@ -177,7 +201,7 @@ class AttentionJudgments:
             body = (
                 ("本批之后 " if later else "")
                 + item.prefix
-                + self._render([PART.validate_python(p) for p in item.parts])
+                + render([PART.validate_python(p) for p in item.parts])
             )[:room]
             ref = MessageRef.model_validate(item.ref) if item.ref else None
             if item.role == "assistant" and item.key in receipts:
@@ -192,11 +216,11 @@ class AttentionJudgments:
         rows = list(reversed(kept))
         for msg in messages:
             body = ("本批消息 " if history else "") + (
-                f"{msg.sender.role} {actor_label(msg.sender)}：" + self._render(msg.parts)
+                f"{msg.sender.role} {actor_label(msg.sender)}：" + render(msg.parts)
             )
             if msg.reply_to:
                 body += "\n引用：" + await context.quote(
-                    msg.reply_to, conversation, ledger=ledger, render_parts=self._render
+                    msg.reply_to, conversation, ledger=ledger, render_parts=render
                 )
             rows.append(("user", body, msg.ref))
         refs = {}
@@ -243,15 +267,14 @@ class AttentionJudgments:
             )
         )
 
-        def parse(text):
-            fenced = re.fullmatch(r"`{3}json[ \t]*\r?\n(.*?)\r?\n`{3}", text.strip(), re.DOTALL)
-            answer = JoinAnswer.model_validate_json(fenced[1] if fenced else text)
+        def parse(value):
+            answer = JoinAnswer.model_validate(value)
             if not facts.name_hit:
                 answer.calling_me = None
             elif answer.calling_me is None:
                 raise ValueError("calling_me")
             if answer.focus is not None and not 1 <= answer.focus <= len(chat):
-                raise ValueError("focus")
+                raise AnswerError("focus_range")
             result = answer.model_dump()
             return Judgment(status="ok", **(result | {"focus": refs.get(answer.focus)})), result
 
@@ -279,8 +302,8 @@ class AttentionJudgments:
             : self.config.get("persona_chars", 1500)
         ]
 
-        def parse(text):
-            answer = StaleAnswer.model_validate_json(text)
+        def parse(value):
+            answer = StaleAnswer.model_validate(value)
             if named and answer.calling_me is None:
                 raise ValueError("calling_me")
             return Judgment(
@@ -310,8 +333,8 @@ class AttentionJudgments:
             message("user", "写好的回复\n" + draft_text),
         ]
 
-        def parse(text):
-            answer = SendAnswer.model_validate_json(text)
+        def parse(value):
+            answer = SendAnswer.model_validate(value)
             return answer.send, answer.model_dump()
 
         result = await self._call(
@@ -395,6 +418,7 @@ class AttentionJudgments:
         timer = asyncio.create_task(clock.sleep_until(limit))
         cancelled = asyncio.create_task(token.wait())
         observed = False
+        failure = None
 
         async def late():
             if not model.done():
@@ -410,27 +434,40 @@ class AttentionJudgments:
                 turn = await model
             except (Exception, asyncio.CancelledError):
                 return
-            await usage(turn, "late", {"status": "failed"})
+            await usage(
+                turn, "late", {"status": "failed", **({"failure": failure} if failure else {})}
+            )
 
         try:
             await asyncio.wait((model, timer, cancelled), return_when=asyncio.FIRST_COMPLETED)
             token.raise_if_cancelled()
             if not model.done() or clock.now() >= limit:
+                failure = "timeout"
                 child.cancel("deadline")
                 return None
             try:
                 turn = model.result()
+            except (TimeoutError, asyncio.TimeoutError):
+                failure = "timeout"
+                return None
             except (Exception, asyncio.CancelledError):
+                failure = "model_error"
                 return None
             observed = True
             agent.protection.update(turn.quota)
-            result, fields = None, {"status": "failed"}
+            result, fields = None, {"status": "failed", "failure": "model_error"}
             if turn.finish == "stop" and not turn.tool_calls:
                 try:
-                    result, validated = parse(turn.text or "")
+                    result, validated = parse(first_object(turn.text or ""))
                     fields = {"status": "ok", **validated}
+                except AnswerError as exc:
+                    fields["failure"] = str(exc)
                 except ValueError:
-                    pass
+                    fields["failure"] = "schema"
+            elif turn.finish == "deadline":
+                fields["failure"] = "timeout"
+            elif turn.finish == "tool_calls" or turn.tool_calls:
+                fields["failure"] = "schema"
             await usage(turn, "on_time", fields)
             token.raise_if_cancelled()
             return result
@@ -442,7 +479,11 @@ class AttentionJudgments:
                     child.cancel("cancelled")
                     finalization.track(asyncio.create_task(late()))
                     # No token estimate for a call without an on-time turn.
-                    await audit("attention.failed", status="failed")
+                    await audit(
+                        "attention.failed",
+                        status="failed",
+                        **({"failure": failure} if failure else {}),
+                    )
                 await asyncio.gather(timer, cancelled, return_exceptions=True)
             finally:
                 if own:

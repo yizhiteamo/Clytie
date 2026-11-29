@@ -100,8 +100,11 @@ class RecollectionCommit:
             if (
                 item.about not in actors
                 or item.about in owner_labels
+                or actors[item.about] == "self"
                 or not any(
-                    m.speaker == item.about and m.role not in {"owner", "self"} for m in evidence
+                    (m.speaker == item.about and m.role not in {"owner", "self"})
+                    or (m.role == "owner" and item.about in m.mentions)
+                    for m in evidence
                 )
             ):
                 raise ValueError("invalid_profile_evidence")

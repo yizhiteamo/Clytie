@@ -8,7 +8,8 @@ from clytie.sdk.types import Budget, ChatMessage, ModelRequest, RecollectItem, T
 RULES = """回想刚才的对话，只返回 JSON 数组，每项包含 kind、content、visibility、evidence（消息编号）、可选 about（说话人标签）、merges（记忆标签）、with_owner。
 每条有明确出处；没有值得记的就返回空数组。不补编细节。主人说不用记、别记这个的内容不记。
 群聊只能 episode/profile/jargon，别人的话只记为某人说过，不当作关于主人的事实。
-profile 只写实际说过话的群友的公开无害印象，最多两百字，不给主人建印象；其他内容最多三百字。
+profile 的出处须是群友自己的发言或主人 @ 他的消息。可记主人介绍的称呼和他与主人的关系，只写公开无害的印象，不记具体事件。
+每条印象最多两百字，不给主人或你自己建印象；其他内容最多三百字。
 relationship 是可以在别人面前提的共同经历，private 是不能对外说的秘密，public 是谁都可知道；拿不准用 private。
 不合并主人说的记录，不输出模型工具调用。"""
 

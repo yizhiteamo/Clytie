@@ -1,5 +1,6 @@
 """关系原则和近期提醒只使用脚本模型、临时实例和虚构身份。"""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -275,7 +276,7 @@ async def test_member_quote_or_relay_owner_still_reports_as_member(tmp_path, quo
                 if m.role == "user" and "转述主人同意了" in text_parts(m.parts)
             ).parts
         )
-        assert text.startswith("member member_a（昵称：虚构昵称）：")
+        assert re.match(r"^\[#[0-9]{1,4}\] member member_a（昵称：虚构昵称）：", text)
         if quoted:
             assert "\n引用：虚构主人原话" in text
         assert "core_report_boundary" in {t.name for t in model.requests[0].tools}

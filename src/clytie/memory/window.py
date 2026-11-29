@@ -151,7 +151,7 @@ def build_window(rows, conversation, reader, store, *, ledger=None):
         mentions = [
             label("self" if part.get("is_self") else part["actor_id"])
             for part in parts
-            if part.get("type") == "mention"
+            if part.get("type") == "mention" and not part.get("everyone")
         ]
         messages.append(
             RecollectMessage(
