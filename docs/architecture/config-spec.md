@@ -326,6 +326,8 @@ Issue #41（用户已确认）：conversations 中 channel、kind、platform_id 
 
 轻量判断的 `attention.judge.persona_chars` 默认 1500，`messages` 默认 20，分别控制场景人设字数和最近记录条数。非负整数可以设为零。`seconds` 默认 20 秒，须为正数，判断同时受批次剩余时间限制。
 
-## B12 听语音配置（草案，2026-11-29）
+## B12 听语音配置（2026-11-29）
 
 伴侣配置新增 `audio`，字段、默认值和校验见 voice-spec §6。`audio.transcriber` 指向的插件必须已启用并实现 `transcriber`，否则配置无效。
+
+B12a 新增 `audio.hints`（字符串列表，默认为空）。它和伴侣的全部名字合在一起，去重后超过 20 个、某个超过 32 个字、或合计超过 200 个字时，配置无效，报告字段 `audio.hints`（voice-spec §4.1）。
