@@ -15,7 +15,7 @@ from types import ModuleType, SimpleNamespace
 from zoneinfo import ZoneInfo
 
 from clytie.config import _default_config, _Reader, deep_merge, thaw
-from clytie.sdk import CancelToken
+from clytie.sdk import AudioTooLong, CancelToken
 from clytie.sdk.behavior import (
     Judge,
     ReactOnly,
@@ -43,6 +43,7 @@ from .locking import MetadataLockTimeout, OperationBusy, Operations, file_lock, 
 from .manifests import discover
 from .memory import bind_scene, current_consolidator, current_scene
 from .migration import MigrationMixin
+from .processes import ProcessPool
 from .registry import assemble, validate_result
 from .snapshots import UpgradeSnapshots, atomic_write, canonical, contained, identifier
 from .support import FileStorage, HostLog, finish_cleanup, json_copy, timed
@@ -115,6 +116,7 @@ class Runtime:
     model_lifetime: CancelToken = field(default_factory=CancelToken)
     owned_http: object = None
     owned_websocket: object = None
+    processes: ProcessPool = field(default_factory=ProcessPool)
 
 
 class PluginHost(MigrationMixin):
@@ -669,6 +671,7 @@ class PluginHost(MigrationMixin):
                 layouts = [{"role": None, "config": self._config(companion_id, manifest, override)}]
             for index, layout in enumerate(layouts):
                 unit = runtime if index == 0 else Runtime(companion_id, manifest, storage, priority)
+                unit.processes = runtime.processes
                 runtime.units.append(unit)
                 unit.unit_role, unit.account_ref = layout["role"], layout.get("account")
                 backends = dict(self.backends(*key))
@@ -735,6 +738,12 @@ class PluginHost(MigrationMixin):
             runtime.model_lifetime.cancel("start_failed")
 
             async def cleanup_start():
+                try:
+                    await cleanup_units()
+                finally:
+                    await runtime.processes.close()
+
+            async def cleanup_units():
                 for unit in reversed(runtime.units or [runtime]):
                     if unit.plugin is None:
                         if unit.owned_http is not None:
@@ -861,6 +870,7 @@ class PluginHost(MigrationMixin):
             runtime.stop_errors.append(type(exc).__name__)
             self._failure(runtime, "stop", exc)
         finally:
+            await runtime.processes.close()
             for unit in reversed(runtime.units or [runtime]):
                 if unit.owned_http is not None:
                     await unit.owned_http.close()
@@ -986,7 +996,7 @@ class PluginHost(MigrationMixin):
     async def _invoke(
         self, runtime, registration, point, args, method, scene, conversation_id=None
     ):
-        if point in {"schedule", "event_subscriber"} or (
+        if point in {"schedule", "event_subscriber", "transcriber"} or (
             point == "service" and not registration.declaration.get("context")
         ):
             scene = "public_group"
@@ -1003,7 +1013,13 @@ class PluginHost(MigrationMixin):
                     if method
                     else registration.implementation
                 )
-                result = function(*args)
+                if point == "transcriber":
+                    audio, language, max_seconds, cancel = args
+                    result = function(
+                        audio, language=language, max_seconds=max_seconds, cancel=cancel
+                    )
+                else:
+                    result = function(*args)
                 if (
                     point == "memory.importer"
                     and method == "detect"
@@ -1060,6 +1076,8 @@ class PluginHost(MigrationMixin):
                     raise TypeError("reranker shape does not match request")
                 return result
         except Exception as exc:
+            if point == "transcriber" and isinstance(exc, AudioTooLong):
+                raise
             self._failure(runtime, point, exc)
             if point.startswith("behavior."):
                 phase = point.split(".", 1)[1]

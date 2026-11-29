@@ -423,6 +423,12 @@ def _default_config(
                         value[key] = default
         if "default" in node:
             own_default = copy.deepcopy(node["default"])
+            if (
+                node.get("type") == "integer"
+                and isinstance(own_default, float)
+                and own_default.is_integer()
+            ):
+                own_default = int(own_default)
             value = (
                 thaw(deep_merge(value, own_default))
                 if isinstance(value, dict) and isinstance(own_default, dict)
@@ -773,6 +779,7 @@ def load_home(
             "protection",
             "boundary",
             "context",
+            "audio",
             "memory",
             "delivery",
             "tasks",
@@ -986,6 +993,14 @@ def load_home(
                 if isinstance(channel, dict)
             )
         plugin_settings = _entries(data.get("plugins"))
+        transcriber = _entries(data.get("audio")).get("transcriber")
+        if isinstance(transcriber, str):
+            position = ("audio", "transcriber")
+            if _entries(plugin_settings.get(transcriber)).get("enabled") is not True:
+                reader.issue(file, position, "transcriber plugin explicitly enabled", transcriber)
+            plugin, _, state = manifest(transcriber, file, position)
+            if state == "found" and "transcriber" not in plugin["contributes"]:
+                reader.issue(file, position, "plugin implements transcriber", transcriber)
         for key, point in (
             ("embedder", "embedder"),
             ("reranker", "memory.reranker"),

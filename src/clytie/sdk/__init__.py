@@ -2,13 +2,14 @@
 
 from .backup import BackupEntry, BackupProvider, BackupRequest, BackupSink, BackupTicket, BackupView
 from .cancellation import Cancelled, CancelToken
-from .channel import ChannelUnavailable
+from .channel import ChannelUnavailable, MediaTooLarge
 from .clock import Clock
-from .context import CredentialUnavailable, PluginContext, WebSocketClosed
+from .context import CredentialUnavailable, PluginContext, ProcessHandle, WebSocketClosed
 from .plugin import PluginUnavailable
-from .types import QUOTA_UNKNOWN, ChannelState, ProactiveOutcome, ProactiveSubmission
+from .transcriber import AudioTooLong, Transcriber
+from .types import QUOTA_UNKNOWN, ChannelState, ProactiveOutcome, ProactiveSubmission, Transcript
 
-__version__ = "0.24.0"
+__version__ = "0.25.0"
 __all__ = [
     "BackupEntry",
     "BackupProvider",
@@ -19,6 +20,11 @@ __all__ = [
     "PluginUnavailable",
     "ChannelUnavailable",
     "ChannelState",
+    "Transcriber",
+    "AudioTooLong",
+    "MediaTooLarge",
+    "ProcessHandle",
+    "Transcript",
     "QUOTA_UNKNOWN",
     "CancelToken",
     "Cancelled",

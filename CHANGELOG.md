@@ -1,5 +1,12 @@
 # 变更记录
 
+## SDK 0.25.0（听语音）
+
+- 平台插件可通过 `ChannelFeatures.supports_audio_fetch` 声明能用 `fetch_media` 取回语音。旧插件省略该字段时默认为假。
+- 新增 `transcriber` 扩展点，输入音频内容、语言选项和取消令牌，返回 `Transcript`。伴侣可以通过 `audio.transcriber` 选择已启用的转写插件。
+- 取语音时本体传入 `max_bytes`，转写时传入 `max_seconds`。超过上限的插件分别抛出 `MediaTooLarge` 和 `AudioTooLong`。
+- 声明 `subprocess` 权限的伴侣插件可通过 `ctx.subprocess.start` 启动常驻工作进程。宿主在插件停止时回收进程树。
+
 ## SDK 0.24.0（群聊细节修正）
 
 - 平台插件可以在 `MentionPart.display_name` 中提供被提到的人在本会话的显示名。旧插件省略该字段时默认为空，身份仍由 `actor_id` 决定。

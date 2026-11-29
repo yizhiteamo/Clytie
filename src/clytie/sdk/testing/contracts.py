@@ -35,6 +35,7 @@ from clytie.sdk.behavior import (
 )
 from clytie.sdk.cancellation import Cancelled, CancelToken
 from clytie.sdk.clock import Clock
+from clytie.sdk.transcriber import Transcriber
 from clytie.sdk.types import (
     QUOTA_UNKNOWN,
     BusEvent,
@@ -47,6 +48,7 @@ from clytie.sdk.types import (
     EventEnvelope,
     ImportCandidate,
     Invocation,
+    MediaContent,
     MemoryHit,
     MemoryQuery,
     MemoryRecord,
@@ -64,6 +66,7 @@ from clytie.sdk.types import (
     Tick,
     ToolCall,
     ToolResult,
+    Transcript,
 )
 
 from .helpers import assert_task_cancellation, assert_token_cancellation, checkpoint
@@ -219,6 +222,19 @@ async def assert_model_contract(model: Any, request: ModelRequest) -> None:
     await assert_token_cancellation(lambda cancel: model.generate(request, cancel))
     await assert_task_cancellation(lambda: model.generate(request, CancelToken()))
     await assert_task_cancellation(model.quota)
+
+
+async def assert_transcriber_contract(
+    transcriber: Transcriber, audio: MediaContent, *, language: str | None = None
+) -> None:
+    async def run(cancel):
+        return await transcriber.transcribe(audio, language=language, max_seconds=60, cancel=cancel)
+
+    result = await run(CancelToken())
+    assert isinstance(result, Transcript)
+    assert_roundtrip(result)
+    await assert_token_cancellation(run)
+    await assert_task_cancellation(lambda: run(CancelToken()))
 
 
 async def assert_embedder_contract(embedder: Any, texts: list[str]) -> None:

@@ -31,6 +31,13 @@ from .ledger import MEDIA_INDEX, SCHEMA_VERSION, Ledger, LedgerError
 PROTECTED = {".lock", ".migration.json"}
 
 
+async def migrate_transcripts(db, cancel):
+    cancel.raise_if_cancelled()
+    db.execute(
+        "UPDATE inbound_media SET data=json_set(data,'$.transcript',NULL,'$.duration_s',NULL)"
+    )
+
+
 async def migrate_inbound_media(db, cancel):
     cancel.raise_if_cancelled()
     db.execute('CREATE TABLE "inbound_media" (id TEXT PRIMARY KEY, data TEXT NOT NULL)')
@@ -232,7 +239,12 @@ class LedgerRuntime:
         self.home, self.cid, self.clock = Path(home).resolve(), identifier(cid), clock
         self.log, self.migrations, self.retention_days = (
             log or HostLog(),
-            {2: migrate_dialogue, 3: migrate_inbound_media, **(migrations or {})},
+            {
+                2: migrate_dialogue,
+                3: migrate_inbound_media,
+                4: migrate_transcripts,
+                **(migrations or {}),
+            },
             retention_days,
         )
         self.snapshots = LedgerSnapshots(self.home, cid, clock, self.log)

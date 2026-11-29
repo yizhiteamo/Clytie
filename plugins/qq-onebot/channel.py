@@ -9,6 +9,7 @@ from clytie.sdk import Cancelled, CancelToken, ChannelUnavailable, CredentialUna
 from clytie.sdk.immutable import thaw
 from clytie.sdk.types import ChannelFeatures, ChannelState, ErrorInfo, MediaContent, Receipt
 
+from .audio import RecordFetcher
 from .capture import Capture
 from .history import read_history
 from .mapping import _number, encode_parts, normalize_event
@@ -21,6 +22,7 @@ class OneBotChannel:
         self.ctx = ctx
         self._config = ctx.config
         self.capture = Capture(ctx.identity, ctx.clock)
+        self._audio = RecordFetcher(ctx)
         self._expected = ctx.identity.self_account()
         self._channel_id = (
             ctx.identity.resolve_actor(self._expected).channel_id
@@ -70,14 +72,19 @@ class OneBotChannel:
             supports_react_remove=self._reaction_enabled and self._remove_enabled,
             supports_quote=True,
             supports_media_fetch=True,
+            supports_audio_fetch=self._config.get("inbound_audio", False),
             supports_membership=True,
             supports_card=False,
             media_limits=thaw(self._config.get("media_limits", {})),
         )
 
-    async def fetch_media(self, part, cancel):
+    async def fetch_media(self, part, cancel, *, max_bytes=10 * 1024 * 1024):
         cancel.raise_if_cancelled()
         raw = part.raw_ref
+        if part.type == "audio":
+            if not self._config.get("inbound_audio", False) or self._stop.is_set():
+                raise ValueError("unsupported")
+            return await self._audio.fetch(raw, cancel, max_bytes)
         if part.type != "image" or not raw or "://" not in raw:
             raise ValueError("unsupported")
         if "\\" in raw or any(ord(ch) < 33 or ord(ch) == 127 for ch in raw):
@@ -578,6 +585,7 @@ class OneBotChannel:
         await self.ctx.clock.sleep(0)
         self._stop.set()
         self._cancel.cancel()
+        await self._audio.close()
         if self._opening is not None and self._opening is not asyncio.current_task():
             self._opening.cancel()
             await asyncio.gather(self._opening, return_exceptions=True)

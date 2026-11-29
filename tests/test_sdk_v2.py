@@ -317,6 +317,7 @@ def test_context_protocol_inventory_is_covered():
         "Http": "http",
         "Proactive": "proactive",
         "Subprocess": "subprocess",
+        "ProcessHandle": "process_handle",
         "Identity": "identity",
     }
     found = {

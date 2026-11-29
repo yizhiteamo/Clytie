@@ -2,6 +2,7 @@
 
 import json
 
+from clytie.kernel.transcripts import media_row, transcript
 from clytie.sdk.types import Addressed, EventEnvelope
 
 
@@ -30,6 +31,11 @@ class ConversationMessages:
         if msg is None:
             return event
         texts = [p.text.casefold() for p in msg.parts if p.type == "text"]
+        texts.extend(
+            transcript(media_row(self.ledger, event.event_id, index)).casefold()
+            for index, part in enumerate(msg.parts)
+            if event.dedupable and part.type == "audio"
+        )
 
         def contains(name):
             return bool(name) and any(name.casefold() in t for t in texts)

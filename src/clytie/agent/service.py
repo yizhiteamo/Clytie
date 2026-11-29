@@ -37,6 +37,7 @@ from clytie.storage.owner import StorageBusy, StorageCancelled, StorageFailed
 
 from .addressed import ConversationMessages
 from .appearance import VIEW, Appearance, load_appearance, reference_message, self_check
+from .audio import VoiceIntake
 from .context import Context, message
 from .image_context import ImageContext, view_tool
 from .judgment import AttentionJudgments
@@ -213,6 +214,8 @@ class Agent:
         self.image_fetcher = ImageFetcher(
             self.clock, config.get("vision", {}).get("max_image_bytes", 20 * 1024 * 1024)
         )
+        self.voice = VoiceIntake(host, self.cid, self.clock, config.get("audio", {}))
+        self.voice_tails = {}
         self.media_jobs = {}
         self.image_publication = asyncio.Lock()
         from clytie.memory.context import MemoryContext
@@ -562,21 +565,22 @@ class Agent:
             lines
         )
 
-    async def receive(self, event, *, holding=None, historical=False):
+    async def receive(self, event, *, holding=None, historical=False, feed_error=None):
         if event.companion_id != self.cid:
             raise ValueError("wrong companion")
         if not await self.admission.accept_checked(event):
             return None
         if event.addressed is not None:
             event = event.model_copy(update={"addressed": None})
-        images = {}
+        images, audio = {}, {}
         if event.message:
             parts = list(event.message.parts)
             for i, part in enumerate(parts):
-                if part.type == "image":
-                    images[i] = part
+                if part.type in {"image", "audio"}:
+                    originals = images if part.type == "image" else audio
+                    originals[i] = part
                     parts[i] = part.model_copy(update={"asset": None, "raw_ref": None})
-            if images:
+            if images or audio:
                 event = event.model_copy(
                     update={"message": event.message.model_copy(update={"parts": parts})}
                 )
@@ -586,7 +590,8 @@ class Agent:
             else OwnedFinalization(self.kernel.delivery)
         )
         state = {"accepted": False, "handed": False, "images": images}
-        state.update(holding=holding, historical=historical)
+        feed_ready = asyncio.get_running_loop().create_future() if feed_error is not None else None
+        state.update(holding=holding, historical=historical, audio=audio, feed_ready=feed_ready)
 
         async def receive_owned():
             try:
@@ -608,20 +613,34 @@ class Agent:
                     finalization.release()
 
         # 断线不遗弃已进入接受流程的本体任务；它仍由责任对象跟踪。
-        return await self._intake(receive_owned(), finalization)
+        return await self._intake(receive_owned(), finalization, feed_ready, feed_error)
 
-    async def _intake(self, coroutine, finalization):
+    async def _intake(self, coroutine, finalization, feed_ready=None, feed_error=None):
         task = finalization.track(asyncio.create_task(coroutine))
         self.intake_tasks.add(task)
         task.add_done_callback(self.intake_tasks.discard)
+        if feed_ready is not None:
+            done, _ = await asyncio.wait((task, feed_ready), return_when=asyncio.FIRST_COMPLETED)
+            if task not in done:
+
+                def report_failure(finished):
+                    if not finished.cancelled() and (exc := finished.exception()) is not None:
+                        feed_error(exc)
+
+                task.add_done_callback(report_failure)
+                return None
         return await asyncio.shield(task)
 
-    async def _claim_inbound(self, event, finalization, state):
+    async def _claim_inbound(self, event, finalization, state, *, audio_indices=()):
         # 接受点仍使用普通容量，满时明确抛出 storage_busy，不能借收尾槽假接收。
         command = finalization.track(
             asyncio.create_task(
                 run_sync(
-                    self.ledger, self.ledger.claim_inbound, event, historical=state["historical"]
+                    self.ledger,
+                    self.ledger.claim_inbound,
+                    event,
+                    historical=state["historical"],
+                    audio_indices=audio_indices,
                 )
             )
         )
@@ -665,11 +684,8 @@ class Agent:
         finally:
             finalization.release()
 
-    async def _receive(self, event, finalization, state):
-        if event.companion_id == self.cid and event.message:
-            actor = event.message.sender
-            self.actor_names[actor.actor_id] = actor.display_name
-        reason = (
+    def _inbound_blocked(self):
+        return (
             "silenced"
             if self.kernel.delivery.silenced
             else "shutting_down"
@@ -678,6 +694,12 @@ class Agent:
             if self.model_health == "auth_invalid"
             else None
         )
+
+    async def _receive(self, event, finalization, state):
+        if event.companion_id == self.cid and event.message:
+            actor = event.message.sender
+            self.actor_names[actor.actor_id] = actor.display_name
+        reason = self._inbound_blocked()
         if reason:
             if event.companion_id != self.cid:
                 raise ValueError("wrong companion")
@@ -705,10 +727,58 @@ class Agent:
             event = await self._mark_addressed(event, finalization)
             await self.host.behavior(self.cid, "message_received", event)
             return None
-        key, new = await self._claim_inbound(event, finalization, state)
+        channel = self.kernel.delivery.channels.get(event.channel_id)
+        audio = state.pop("audio")
+        if audio and not self.voice.supported(channel):
+            audio = {}
+        key, new = await self._claim_inbound(event, finalization, state, audio_indices=tuple(audio))
         if not new:
             self.kernel.duplicates += 1
             return None
+        conversation = event.conversation.conversation_id
+        previous = self.voice_tails.get(conversation)
+        if not audio and previous is None:
+            return await self._after_voice(event, finalization, state)
+
+        # Claim and reserve the position before allowing the feed to pull again.
+        ticket = asyncio.get_running_loop().create_future()
+        self.voice_tails[conversation] = ticket
+
+        def release_position(_=None):
+            ticket.set_result(None)
+            if self.voice_tails.get(conversation) is ticket:
+                del self.voice_tails[conversation]
+
+        try:
+            if state["feed_ready"] is not None:
+                state["feed_ready"].set_result(None)
+            if audio:
+                results = await asyncio.gather(
+                    *(
+                        self.voice.process(channel, part, key, index, self.ledger, finalization)
+                        for index, part in audio.items()
+                    ),
+                    return_exceptions=True,
+                )
+                for result in results:
+                    if isinstance(result, BaseException):
+                        raise result
+            if previous is not None:
+                await asyncio.shield(previous)
+            reason = self._inbound_blocked()
+            if event.message and self.boundary.paused(event.message.sender):
+                reason = "boundary_paused"
+            if reason:
+                await finalization.persist(self.ledger.ignore, key, reason)
+                return None
+            return await self._after_voice(event, finalization, state)
+        finally:
+            if previous is not None and not previous.done():
+                previous.add_done_callback(release_position)
+            else:
+                release_position()
+
+    async def _after_voice(self, event, finalization, state):
         event = await self._mark_addressed(event, finalization)
         holding = state["holding"]
         if holding is not None and holding.stage(event, finalization, state):
@@ -2204,5 +2274,7 @@ class Agent:
         await self.kernel.reactions.drain()
         if self.media_jobs:
             await asyncio.gather(*tuple(self.media_jobs.values()), return_exceptions=True)
+        if self.voice.workers:
+            await asyncio.gather(*tuple(self.voice.workers), return_exceptions=True)
         if self.image_fetcher.workers:
             await asyncio.gather(*tuple(self.image_fetcher.workers), return_exceptions=True)

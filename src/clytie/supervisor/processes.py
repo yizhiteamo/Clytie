@@ -250,6 +250,16 @@ class ProcessBackend:
         self.clock = clock
 
     async def run(self, args, *, timeout_s, env=None, max_output_bytes=10 * 1024 * 1024):
+        return await self.run_in_directory(
+            args,
+            timeout_s=timeout_s,
+            env=env,
+            max_output_bytes=max_output_bytes,
+            cwd=None,
+            shell=False,
+        )
+
+    async def run_in_directory(self, args, *, timeout_s, env, max_output_bytes, cwd, shell):
         from clytie.plugin_host.support import timed
         from clytie.sdk.types import ProcessResult
 
@@ -257,6 +267,8 @@ class ProcessBackend:
             raise ValueError("args must be a nonempty string list")
         if timeout_s <= 0 or max_output_bytes < 0:
             raise ValueError("invalid subprocess budget")
+        if shell:
+            raise ValueError("subprocess requires an argument list without a shell")
         kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
         process = await asyncio.create_subprocess_exec(
             *args,
@@ -264,6 +276,7 @@ class ProcessBackend:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env={**os.environ, **(env or {})},
+            cwd=cwd,
             **kwargs,
         )
         budget = [max_output_bytes]

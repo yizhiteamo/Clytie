@@ -13,7 +13,9 @@ from .types import ChannelFeatures, DeliveryIntent, EventEnvelope, Receipt
 class Channel(Protocol):
     """supports_membership 为真时，另提供 async is_member(conversation_id, actor_id) -> bool | None。
 
-    supports_media_fetch 为真时，另提供 async fetch_media(part: MediaPart, cancel) -> MediaContent。
+    async fetch_media(part: MediaPart, cancel) -> MediaContent 可取回媒体内容。
+    supports_media_fetch 表示支持取图，supports_audio_fetch 表示支持取语音。
+    取语音时传入关键字 max_bytes，超过上限时抛 MediaTooLarge。
     supports_history 为真时，另提供 async history(conversation_id, *, after, limit, cancel)
     返回按发送时间排列的 EventEnvelope 列表。以上方法均为可选扩展。
     """
@@ -33,6 +35,10 @@ class Channel(Protocol):
 
 class ChannelUnavailable(PluginUnavailable):
     """平台连接阶段的结构化失败。"""
+
+
+class MediaTooLarge(Exception):
+    """平台返回的媒体内容超过本次请求的字节上限。"""
 
 
 class HistoryChannel(Channel, Protocol):

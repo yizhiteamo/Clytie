@@ -157,6 +157,13 @@ class MediaContent(SDKModel):
     media_type: str
 
 
+class Transcript(SDKModel):
+    text: str
+    language: str | None = None
+    duration_s: float | None = Field(default=None, ge=0)
+    no_speech: bool = False
+
+
 class MediaPart(SDKModel):
     asset: AssetRef | None = None
     raw_ref: str | None = None
@@ -560,6 +567,7 @@ class Tick(SDKModel):
 class ChannelFeatures(SDKModel):
     supports_history: bool = False
     supports_media_fetch: bool = False
+    supports_audio_fetch: bool = False
     max_text_chars: int
     max_images_per_message: int = Field(default=1, ge=1, strict=True)
     supports_react: bool

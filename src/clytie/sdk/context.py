@@ -210,7 +210,23 @@ def validate_proactive(*, topic=None, material=None, parts=None, tools=False):
         raise ValueError("text requires topic mode")
 
 
+class ProcessHandle(Protocol):
+    async def write(self, data: bytes) -> None: ...
+    async def read_line(self, cancel: CancelToken) -> bytes | None: ...
+    @property
+    def returncode(self) -> int | None: ...
+    async def stop(self, timeout_s: float = 5) -> None: ...
+
+
 class Subprocess(Protocol):
+    async def start(
+        self,
+        args: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        max_line_bytes: int = 16 * 1024 * 1024,
+    ) -> ProcessHandle: ...
+
     async def run(
         self,
         args: list[str],

@@ -44,8 +44,10 @@ def _inbound_part(ctx, segment, expected, reference):
     if not isinstance(segment, dict) or not isinstance(segment.get("type"), str):
         return UnknownPart(raw_type="unknown"), 1
     kind, data = segment["type"], segment.get("data")
-    if kind in {"file", "mface"}:
+    if kind in {"file", "mface", "record"}:
         raw = _raw(data)
+        if kind == "record":
+            return AudioPart(raw_ref=raw), int(raw is None)
         if kind == "file":
             return FilePart(raw_ref=raw), int(raw is None)
         summary = data.get("summary") if isinstance(data, dict) else None
@@ -68,12 +70,12 @@ def _inbound_part(ctx, segment, expected, reference):
                 is_self=account == expected,
                 everyone=account == "all",
             ), 0
-    if kind in {"image", "record", "video"}:
+    if kind in {"image", "video"}:
         raw = data.get("url")
         if not isinstance(raw, str) or not raw:
             raw = data.get("file")
         if isinstance(raw, str) and raw:
-            cls = {"image": ImagePart, "record": AudioPart, "video": VideoPart}[kind]
+            cls = ImagePart if kind == "image" else VideoPart
             return cls(raw_ref=raw), 0
     if kind == "reply":
         identifier = _number(data.get("id"), signed=True)
@@ -85,7 +87,7 @@ def _inbound_part(ctx, segment, expected, reference):
         identifier = _number(data.get("id"))
         if identifier is not None:
             return StickerPart(sticker_id=f"face:{identifier}"), 0
-    return unknown, int(kind in {"text", "at", "image", "record", "video", "reply", "face"})
+    return unknown, int(kind in {"text", "at", "image", "video", "reply", "face"})
 
 
 def normalize_event(ctx, payload, expected_account, *, mention_accounts=None):

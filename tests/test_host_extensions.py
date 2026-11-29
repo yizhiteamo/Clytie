@@ -1,10 +1,12 @@
 """测试里新定义的插件不改宿主即可装配及调用全部扩展点。"""
 
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 from clytie.sdk import CancelToken
+from clytie.sdk.testing import assert_transcriber_contract
 from clytie.sdk.testing.context_fakes import FakeApiClient, FakeCandidateReader, FakeIdentity
 from clytie.sdk.testing.samples import (
     sample_actor,
@@ -18,7 +20,7 @@ from clytie.sdk.testing.samples import (
     sample_request,
     sample_task_summary,
 )
-from clytie.sdk.types import ContextRequest, Notice, ReplyDraft, Tick
+from clytie.sdk.types import ContextRequest, MediaContent, Notice, ReplyDraft, Tick, Transcript
 
 from .host_helpers import SOURCE, enable, host, plugin
 
@@ -35,6 +37,12 @@ SOURCE_ALL = (
     def create_embedder(self):
         from clytie.sdk.testing import FakeEmbedder
         return FakeEmbedder(self.ctx)
+    def create_transcriber(self):
+        return self
+    async def transcribe(self, audio, *, language, max_seconds, cancel):
+        from clytie.sdk import Transcript
+        cancel.raise_if_cancelled()
+        return Transcript(text="fictional audio", language=language, duration_s=0.5)
     def create_tool(self):
         from clytie.sdk.testing import FakeCapability
         return FakeCapability(self.ctx)
@@ -87,6 +95,7 @@ async def test_new_plugin_all_points_and_dispatch_without_core_modification(tmp_
         "model": {"factory": "create_model"},
         "channel": {"factory": "create_channel", "platform": "fictional"},
         "embedder": {"factory": "create_embedder", "dimension": 3},
+        "transcriber": {"factory": "create_transcriber"},
         "tools": [tool],
         "memory": {
             "retriever": {"factory": "create_retriever"},
@@ -139,6 +148,7 @@ async def test_new_plugin_all_points_and_dispatch_without_core_modification(tmp_
         "channel",
         "model",
         "embedder",
+        "transcriber",
         "tool",
         "memory.retriever",
         "memory.importer",
@@ -170,6 +180,11 @@ async def test_new_plugin_all_points_and_dispatch_without_core_modification(tmp_
     feed = await call("channel", "channel", method="events")
     assert len([event async for event in feed]) == 1
     assert await call("channel", "channel", method="close") is None
+    audio = MediaContent(data=b"fictional sound", media_type="audio/wav")
+    assert await call(
+        "transcriber", "transcriber", audio, "en", 60, CancelToken(), method="transcribe"
+    ) == Transcript(text="fictional audio", language="en", duration_s=0.5)
+    await assert_transcriber_contract(runtime.plugin, audio)
     assert (
         len(await call("embedder", "embedder", ["fictional"], CancelToken(), method="embed")) == 1
     )
@@ -238,6 +253,23 @@ async def test_new_plugin_all_points_and_dispatch_without_core_modification(tmp_
     assert await call("api_route", "/plugins/new-plugin/status", {}) == {}
     assert runtime.plugin.seen
     await h.close()
+
+
+async def test_companion_subprocess_permission_uses_plugin_directory(tmp_path):
+    from clytie.sdk.testing import MockClock
+    from clytie.supervisor.companion import Companion
+
+    plugin(tmp_path, "worker-example", permissions=["subprocess"])
+    companion = Companion(tmp_path, "companion_a", MockClock(), repo_root=Path(__file__).parents[1])
+    runtime = await enable(companion.host, "worker-example")
+    try:
+        outcome = await runtime.ctx.subprocess.run(
+            [sys.executable, "-c", "from pathlib import Path; print(Path.cwd())"], timeout_s=5
+        )
+        assert outcome.returncode == 0
+        assert Path(outcome.stdout.decode().strip()) == runtime.storage.path
+    finally:
+        await companion.host.close()
 
 
 async def test_context_section_only_runs_for_its_available_tool(tmp_path):

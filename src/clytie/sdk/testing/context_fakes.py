@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
@@ -404,12 +405,63 @@ class FakeProactive:
         return self.outcomes.get(trace_id, ProactiveOutcome(status="not_found"))
 
 
+class FakeProcessHandle:
+    """离线回显进程，用于检查按行收发、取消和停止。"""
+
+    def __init__(self, limit):
+        self.returncode = None
+        self._limit = limit
+        self._stdout = asyncio.StreamReader(limit=limit)
+
+    async def write(self, data):
+        if self.returncode is not None:
+            raise BrokenPipeError
+        self._stdout.feed_data(data)
+
+    async def read_line(self, cancel):
+        cancel.raise_if_cancelled()
+        read = asyncio.create_task(self._stdout.readline())
+        cancelled = asyncio.create_task(cancel.wait())
+        try:
+            await asyncio.wait((read, cancelled), return_when=asyncio.FIRST_COMPLETED)
+            cancel.raise_if_cancelled()
+            line = await read
+            if len(line) > self._limit:
+                raise ValueError("oversized subprocess line")
+            return line or None
+        except ValueError:
+            await self.stop()
+            raise
+        finally:
+            read.cancel()
+            cancelled.cancel()
+            await asyncio.gather(read, cancelled, return_exceptions=True)
+
+    async def stop(self, timeout_s=5):
+        if self.returncode is None:
+            self.returncode = 0
+            self._stdout.feed_eof()
+
+
 class FakeSubprocess:
     def __init__(self, path, clock, result=None):
         self.path, self.clock, self.calls = Path(path), clock, []
+        self.handles = []
         self.result = result or ProcessResult(
             returncode=0, stdout=b"fictional", stderr=b"", truncated=False
         )
+
+    async def start(self, args, *, env=None, max_line_bytes=16 * 1024 * 1024):
+        if not isinstance(args, list) or not args or not all(isinstance(x, str) for x in args):
+            raise ValueError("args must be a nonempty list of strings")
+        if type(max_line_bytes) is not int or max_line_bytes <= 0:
+            raise ValueError("invalid subprocess line limit")
+        self.handles = [h for h in self.handles if h.returncode is None]
+        if len(self.handles) >= 2:
+            raise RuntimeError("subprocess limit reached")
+        handle = FakeProcessHandle(max_line_bytes)
+        self.handles.append(handle)
+        return handle
 
     async def run(self, args, *, timeout_s, env=None, max_output_bytes=10 * 1024 * 1024):
         if not isinstance(args, list) or not all(isinstance(x, str) for x in args):

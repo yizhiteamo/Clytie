@@ -19,6 +19,7 @@ from clytie.sdk.types import Budget, EventEnvelope, MessageRef, ModelRequest
 from .context import PART, LedgerSnapshot, message
 from .policy import actor_label
 from .safety_belt import UNREGISTERED_USAGE
+from .voice_context import VOICE_REMINDER, VoiceProjection
 
 JOIN_FORMAT = (
     "只返回 JSON 对象。join 和 new_topic 是布尔值，"
@@ -85,7 +86,8 @@ class AttentionJudgments:
         ledger = self.agent.ledger
         db = ledger.db
         cid = conversation.conversation_id
-        current = json.dumps([f"{m.ref.channel_id}:{m.ref.platform_message_id}" for m in messages])
+        current_ids = [f"{m.ref.channel_id}:{m.ref.platform_message_id}" for m in messages]
+        current = json.dumps(current_ids)
         inbound = [
             json.loads(row[0])
             for row in db.execute(
@@ -136,6 +138,14 @@ class AttentionJudgments:
         ]
         tables = {
             "inbound": inbound,
+            "inbound_media": [
+                json.loads(data)
+                for (data,) in db.execute(
+                    """SELECT data FROM inbound_media WHERE json_extract(data,'$.record_id')
+                       IN (SELECT value FROM json_each(?))""",
+                    (json.dumps([*known, *current_ids]),),
+                )
+            ],
             "intent": list(intents.values()),
             "attempt": attempts,
             "record": records,
@@ -166,7 +176,8 @@ class AttentionJudgments:
         ]
         count = self.config.get("messages", 20) if history else 0
         if count or any(
-            msg.reply_to or any(p.type == "mention" and not p.everyone for p in msg.parts)
+            msg.reply_to
+            or any(p.type == "audio" or (p.type == "mention" and not p.everyone) for p in msg.parts)
             for msg in messages
         ):
             args = (self._snapshot, conversation, messages, count)
@@ -178,6 +189,7 @@ class AttentionJudgments:
         else:
             tables = {"inbound": [], "intent": [], "record": [], "attempt": [], "mention_names": {}}
         ledger = LedgerSnapshot(tables)
+        voice = VoiceProjection(ledger.media)
         context = self.agent.context
         render = partial(self._render, names=tables["mention_names"])
         current_ids = {f"{m.ref.channel_id}:{m.ref.platform_message_id}" for m in messages}
@@ -198,11 +210,10 @@ class AttentionJudgments:
             if room <= 0:
                 break
             later = after_batch is not None and datetime.fromisoformat(item.at) > after_batch
-            body = (
-                ("本批之后 " if later else "")
-                + item.prefix
-                + render([PART.validate_python(p) for p in item.parts])
-            )[:room]
+            parts = [PART.validate_python(p) for p in item.parts]
+            if item.role == "user":
+                parts = voice.parts(item.key, parts)
+            body = (("本批之后 " if later else "") + item.prefix + render(parts))[:room]
             ref = MessageRef.model_validate(item.ref) if item.ref else None
             if item.role == "assistant" and item.key in receipts:
                 row = ledger.get("intent", item.key)
@@ -215,12 +226,14 @@ class AttentionJudgments:
             remaining = room - len(body)
         rows = list(reversed(kept))
         for msg in messages:
+            record_id = f"{msg.ref.channel_id}:{msg.ref.platform_message_id}"
             body = ("本批消息 " if history else "") + (
-                f"{msg.sender.role} {actor_label(msg.sender)}：" + render(msg.parts)
+                f"{msg.sender.role} {actor_label(msg.sender)}："
+                + render(voice.parts(record_id, msg.parts))
             )
             if msg.reply_to:
                 body += "\n引用：" + await context.quote(
-                    msg.reply_to, conversation, ledger=ledger, render_parts=render
+                    msg.reply_to, conversation, ledger=ledger, render_parts=render, voice=voice
                 )
             rows.append(("user", body, msg.ref))
         refs = {}
@@ -233,20 +246,22 @@ class AttentionJudgments:
             ):
                 refs[number] = ref
             chat.append(message(role, f"[{number}] {body}"))
-        return chat, refs
+        return chat, refs, "\n" + VOICE_REMINDER if voice.needs_reminder(chat) else ""
 
     async def decide(
         self, conversation, events, facts, *, deadline=None, token=None, finalization=None
     ):
         facts = JudgeFacts.model_validate(facts)
-        chat, refs = await self._chat(conversation, events, history=True, finalization=finalization)
+        chat, refs, reminder = await self._chat(
+            conversation, events, history=True, finalization=finalization
+        )
         prompt = JOIN_PROMPT if facts.follow_up == "none" else FOLLOW_UP_PROMPT
         if facts.name_hit:
             prompt += "calling_me 表示这些消息是不是在叫你。"
         persona = self.agent.persona.scene_text(conversation.scene)[
             : self.config.get("persona_chars", 1500)
         ]
-        messages = [message("system", prompt), message("system", persona), *chat]
+        messages = [message("system", prompt + reminder), message("system", persona), *chat]
         yn = {True: "是", False: "否"}
         relationship = {
             "partner": ["这批消息来自你刚回应过的人。"],
@@ -284,7 +299,7 @@ class AttentionJudgments:
         return result if result is not None else Judgment(status="failed")
 
     async def stale(self, conversation, events, age, finalization):
-        chat, _ = await self._chat(
+        chat, _, reminder = await self._chat(
             conversation,
             events,
             history=True,
@@ -312,7 +327,7 @@ class AttentionJudgments:
 
         result = await self._call(
             conversation,
-            [message("system", prompt), message("system", persona), *chat],
+            [message("system", prompt + reminder), message("system", persona), *chat],
             parse,
             deadline=None,
             token=None,
@@ -324,11 +339,11 @@ class AttentionJudgments:
         self, conversation, new_events, draft_text, *, trace=None, token=None, deadline=None
     ):
         finalization = self.agent.kernel.finalizations.get(trace)
-        chat, _ = await self._chat(
+        chat, _, reminder = await self._chat(
             conversation, new_events, history=False, finalization=finalization
         )
         messages = [
-            message("system", RECHECK_PROMPT),
+            message("system", RECHECK_PROMPT + reminder),
             *chat,
             message("user", "写好的回复\n" + draft_text),
         ]

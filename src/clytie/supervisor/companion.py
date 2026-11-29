@@ -3,6 +3,8 @@
 import asyncio
 import re
 from copy import deepcopy
+from functools import partial
+from types import SimpleNamespace
 
 from clytie.agent import Agent
 from clytie.backup.coordination import run_sync
@@ -13,6 +15,7 @@ from clytie.kernel.service import Kernel
 from clytie.memory.errors import MemoryStartupError
 from clytie.plugin_host import PluginHost
 from clytie.plugin_host.locking import OperationBusy
+from clytie.plugin_host.processes import ManagedProcess
 from clytie.plugin_host.support import HostLog, timed
 from clytie.sdk import CancelToken, PluginUnavailable
 from clytie.sdk.channel import channel_state
@@ -21,6 +24,7 @@ from clytie.storage.owner import StorageBusy
 
 from .catch_up import PlatformCatchUp
 from .common import finish_shutdown, read
+from .processes import ProcessBackend
 
 
 class StartupBlocked(Exception):
@@ -40,7 +44,13 @@ class Companion:
         self.home, self.cid, self.clock = home, cid, clock
         self.root = repo_root or repository_root()
         self.log = HostLog()
-        self.host = host or PluginHost(self.root, home, clock=clock)
+        process = SimpleNamespace(
+            run=ProcessBackend(clock).run_in_directory,
+            start=partial(ManagedProcess.start, clock=clock, log=self.log),
+        )
+        self.host = host or PluginHost(
+            self.root, home, clock=clock, backends=lambda cid, pid: {"subprocess": process}
+        )
         self.host.proactive_backends[cid] = (self._proactive_submit, self._proactive_result)
         self.runtime = LedgerRuntime(home, cid, clock, log=self.log)
         self.runtime.owner_managed = True
@@ -241,10 +251,15 @@ class Companion:
                         recovery = self.catch_up.get(event.channel_id)
                         if recovery:
                             current = await recovery.holding_for(event.conversation.conversation_id)
+                    options = {}
+                    if not historical and self.agent.voice.plugin:
+                        options["feed_error"] = self._inbound_error
                     if current is not None and (historical or current.waiting):
-                        await self.agent.receive(event, holding=current, historical=historical)
+                        await self.agent.receive(
+                            event, holding=current, historical=historical, **options
+                        )
                     else:
-                        await self.agent.receive(event)
+                        await self.agent.receive(event, **options)
                     return
                 except StorageBusy:
                     if self._closing or self.stop_requested():
@@ -256,17 +271,18 @@ class Companion:
                     if self._closing or self.stop_requested():
                         return
                 except Exception as exc:
-                    self._inbound_failed += 1
-                    code = getattr(exc, "code", None)
-                    if not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code):
-                        code = "inbound_error"
-                    self.log.warning(
-                        "inbound.receive_failed", error_type=type(exc).__name__, code=code
-                    )
+                    self._inbound_error(exc)
                     return
         finally:
             if delay:
                 self._inbound_retrying -= 1
+
+    def _inbound_error(self, exc):
+        self._inbound_failed += 1
+        code = getattr(exc, "code", None)
+        if not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code):
+            code = "inbound_error"
+        self.log.warning("inbound.receive_failed", error_type=type(exc).__name__, code=code)
 
     def health(self):
         if not self.kernel:
@@ -429,6 +445,7 @@ class Companion:
                 escalation.cancel()
                 await asyncio.gather(escalation, return_exceptions=True)
         if mode == "cancel" or self.escalated.is_set():
+            agent.voice.stop()
             # The host owns this path; do not apply conversation visibility to shutdown.
             for record in await self._stop_persist(kernel.ledger.rows, "record"):
                 if record["exec_status"] in EXEC_TERMINAL:
