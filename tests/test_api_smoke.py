@@ -4,6 +4,7 @@ import shutil
 import socket
 from pathlib import Path
 
+import pytest
 import yaml
 
 from clytie.api.client import Client, detached_start
@@ -70,6 +71,7 @@ async def test_real_detach_explicit_port_failure_leaves_no_daemon(tmp_path):
     assert not status(home)["running"]
 
 
+@pytest.mark.xdist_group("daemon_races")
 async def test_real_two_companion_enable_uninstall_race(tmp_path):
     import asyncio
 
@@ -77,14 +79,16 @@ async def test_real_two_companion_enable_uninstall_race(tmp_path):
 
     home = tmp_path / "fictional-home"
     shutil.copytree(ROOT / "examples/home", home)
-    shutil.copytree(home / "companions/companion_a", home / "companions/companion_b")
-    b = home / "companions/companion_b/companion.yaml"
-    b.write_text(
-        b.read_text(encoding="utf-8")
-        .replace("companion_a", "companion_b")
-        .replace("example_bot", "second_bot"),
-        encoding="utf-8",
-    )
+    first = home / "companions/companion_a"
+    config = yaml.safe_load((first / "companion.yaml").read_bytes())
+    # Both race participants start with a complete, writable disabled binding.
+    config["plugins"]["echo-tool"] = {"enabled": False, "config": {}}
+    (first / "companion.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+    second = home / "companions/companion_b"
+    shutil.copytree(first, second)
+    config["id"] = config["names"]["internal"] = "companion_b"
+    config["channels"][0]["account"] = "second_bot"
+    (second / "companion.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -187,6 +191,7 @@ def test_launch_scripts_only_start_foreground():
             assert forbidden not in text
 
 
+@pytest.mark.xdist_group("default_api_ports")
 async def test_real_foreground_survives_all_default_ports_occupied(tmp_path):
     import asyncio
     import subprocess

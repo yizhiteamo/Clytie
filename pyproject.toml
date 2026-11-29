@@ -26,8 +26,10 @@ dependencies = [
 dev = [
   "hatchling==1.33.0",
   "pre-commit==4.3.0",
-  "pytest>=8.4,<10",
+  # xdist 3.8 writes group suffixes to _nodeid, which pytest 9.2 no longer reads.
+  "pytest>=8.4,<9.2",
   "pytest-asyncio>=1.2,<2",
+  "pytest-xdist>=3.8,<4",
   "ruff>=0.14,<1",
 ]
 

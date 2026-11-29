@@ -75,6 +75,7 @@ async def test_loopback_auth_host_origin_csrf_audit(tmp_path):
         await server.close()
 
 
+@pytest.mark.xdist_group("default_api_ports")
 async def test_default_port_rollover_and_explicit_no_rollover(tmp_path):
     clock = MockClock()
     blockers = []

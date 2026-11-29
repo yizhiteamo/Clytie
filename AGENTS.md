@@ -121,6 +121,7 @@ Codex 向用户报告进度时固定为四项，每项一两句，总共不超�
 
 - Python（版本以本机实际可用的为准，在 `pyproject.toml` 中固定下限），src 布局，包名 `clytie`。
 - pytest 只扫描 `tests/` 和 `plugins/*/tests/`；代码检查用 ruff。
+- 全量离线测试用 `pytest -n auto --dist loadgroup`。
 - 离线测试使用假模型、假平台和模拟时钟，不访问网络。
 - 文档用中文；代码标识符、文件名、日志字段用英文。
 - 路径一律相对于仓库根目录或 `CLYTIE_HOME`，不写死绝对路径。

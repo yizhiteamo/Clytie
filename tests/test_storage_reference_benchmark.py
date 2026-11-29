@@ -7,7 +7,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 
+
+@pytest.mark.xdist_group("timed_storage")
 def test_reference_process_uses_exact_old_tree_and_keeps_measurements(tmp_path):
     root = Path(__file__).resolve().parents[1]
     output = tmp_path / "reference"
