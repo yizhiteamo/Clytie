@@ -633,3 +633,9 @@ backup.snapshot 的 capture 不得重入被捕获屏障暂停的本体存储队�
 - `MentionPart` 新增 `display_name: str?`，默认为空：平台给出的被 @ 的人在这个会话中的显示名。本体只用于显示，不作为身份依据（chat-behavior-spec §11.2）。
 - `MentionPart` 新增 `everyone: bool`，默认为假：@全体成员。为真时本体不把它当成某个人（chat-behavior-spec §11.2）。
 - 新增字段有默认值，已有插件不用修改。决策记录见 ADR 0045。
+
+### SDK 0.25 听语音（B12，草案 2026-11-29）
+
+- `ChannelFeatures` 新增 `supports_audio_fetch: bool = False`。为真时 `fetch_media` 也接受语音段，返回普通音频格式（WAV、MP3、OGG）的 `MediaContent`。`supports_media_fetch` 仍只表示图片（voice-spec §3.1）。
+- 新增扩展点 `transcriber`：`async transcribe(audio: MediaContent, *, language: str | None, cancel) -> Transcript`。`Transcript`：`text: str`、`language: str?`、`duration_s: float?`、`no_speech: bool = False`。每个插件最多一个，清单编码为 `"transcriber": {"factory": "create_transcriber"}`（voice-spec §4）。
+- 新增字段有默认值，已有插件不用修改。决策记录见 ADR 0046。

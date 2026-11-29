@@ -325,3 +325,7 @@ Issue #41（用户已确认）：conversations 中 channel、kind、platform_id 
 伴侣配置可设 `appearance.self_check`（布尔值，默认 `true`）。伴侣在启动时读取此项；没有形象资料时调用次数为零。关闭时仍可在对话中使用形象资料。触发、结果和用量审计见 appearance-spec §6。
 
 轻量判断的 `attention.judge.persona_chars` 默认 1500，`messages` 默认 20，分别控制场景人设字数和最近记录条数。非负整数可以设为零。`seconds` 默认 20 秒，须为正数，判断同时受批次剩余时间限制。
+
+## B12 听语音配置（草案，2026-11-29）
+
+伴侣配置新增 `audio`，字段、默认值和校验见 voice-spec §6。`audio.transcriber` 指向的插件必须已启用并实现 `transcriber`，否则配置无效。

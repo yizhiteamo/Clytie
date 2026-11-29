@@ -26,6 +26,7 @@ plugins/<id>/
 | `channel` | 接入一个平台 |
 | `model` | 提供一个生成模型 |
 | `embedder` | 提供文本向量（记忆检索用） |
+| `transcriber` | 把语音转成文字（voice-spec §4，SDK 0.25） |
 | `tool` | 提供一个给模型调用的能力 |
 | `behavior.<环节>` | 在消息流程的某个环节施加影响（见第 3 节） |
 | `context_section` | 向上下文贡献一段内容（有预算） |
