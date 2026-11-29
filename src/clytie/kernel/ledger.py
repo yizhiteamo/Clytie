@@ -11,7 +11,7 @@ from clytie.storage.owner import before_storage_commit
 
 from .projection import redact, visible
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 EXEC_TERMINAL = {"ok", "error", "denied", "cancelled", "interrupted"}
 INTENT_TERMINAL = {"sent", "failed", "unknown"}
 TABLES = {"inbound", "inbound_media", "record", "invocation", "intent", "attempt", "dedupe"}
@@ -170,7 +170,7 @@ class Ledger:
             (encode(dict(kind=kind, trace_id=trace_id, at=self.now(), **data)),),
         )
 
-    def claim_inbound(self, event, *, historical=False):
+    def claim_inbound(self, event, *, historical=False, audio_indices=()):
         if event.companion_id != self.companion_id or not event.dedupable:
             raise ValueError("wrong companion or non-dedupable event")
         key = encode(
@@ -191,6 +191,8 @@ class Ledger:
                 conversation_id=event.conversation.conversation_id,
             )
             self.put("inbound", event.event_id, data)
+            for index in audio_indices:
+                self._store_media(event.event_id, index, "pending")
             if event.message and event.message.sender.role == "owner":
                 self._supersede_proactive(event.conversation.conversation_id)
         return event.event_id, True
@@ -245,25 +247,67 @@ class Ledger:
             return ProactiveOutcome(status="pending")
         return ProactiveOutcome(status="failed")
 
-    def update_media(self, record_id, part_index, status, asset=None, *, first_frame=False):
+    def _store_media(
+        self,
+        record_id,
+        part_index,
+        status,
+        asset=None,
+        *,
+        first_frame=False,
+        transcript=None,
+        duration_s=None,
+    ):
+        key = encode([record_id, part_index])
+        self.put(
+            "inbound_media",
+            key,
+            dict(
+                record_id=record_id,
+                part_index=part_index,
+                asset_id=asset.asset_id if asset else None,
+                asset=dump(asset) if asset else None,
+                status=status,
+                fetched_at=self.now() if status != "pending" else None,
+                first_frame=first_frame,
+                transcript=transcript[:1000] if transcript is not None else None,
+                duration_s=duration_s,
+            ),
+        )
+
+    def update_media(
+        self,
+        record_id,
+        part_index,
+        status,
+        asset=None,
+        *,
+        first_frame=False,
+        transcript=None,
+        duration_s=None,
+        audio_metrics=None,
+    ):
         with self.transaction():
             event = self.get("inbound", record_id)
             if not event or not (event.get("message") or {}).get("parts"):
                 return False
-            key = encode([record_id, part_index])
-            self.put(
-                "inbound_media",
-                key,
-                dict(
-                    record_id=record_id,
-                    part_index=part_index,
-                    asset_id=asset.asset_id if asset else None,
-                    asset=dump(asset) if asset else None,
-                    status=status,
-                    fetched_at=self.now() if status != "pending" else None,
-                    first_frame=first_frame,
-                ),
+            self._store_media(
+                record_id,
+                part_index,
+                status,
+                asset,
+                first_frame=first_frame,
+                transcript=transcript,
+                duration_s=duration_s,
             )
+            if audio_metrics is not None:
+                self.audit(
+                    "audio.transcribed",
+                    status=status,
+                    duration_s=duration_s,
+                    size_bytes=audio_metrics["size_bytes"],
+                    elapsed_ms=audio_metrics["elapsed_ms"],
+                )
             return True
 
     def record_opened_since(self, conversation_id, watermark):

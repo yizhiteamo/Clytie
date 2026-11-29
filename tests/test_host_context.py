@@ -41,6 +41,10 @@ async def test_host_context_contracts_with_injected_backends_only(tmp_path):
         assert kwargs.pop("cwd").is_relative_to(tmp_path)
         return await fake.subprocess.run(args, **kwargs)
 
+    async def start(args, **kwargs):
+        assert kwargs.pop("cwd").is_relative_to(tmp_path)
+        return await fake.subprocess.start(args, **kwargs)
+
     injected = {
         name: getattr(fake, name)
         for name in (
@@ -55,7 +59,7 @@ async def test_host_context_contracts_with_injected_backends_only(tmp_path):
             "identity",
         )
     }
-    injected["subprocess"] = SimpleNamespace(run=run)
+    injected["subprocess"] = SimpleNamespace(run=run, start=start)
     provider_source = (
         SOURCE + '\n    async def service(self, method, args):\n        return {"ready": True}\n'
     )

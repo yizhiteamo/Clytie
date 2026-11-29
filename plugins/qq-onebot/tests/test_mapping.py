@@ -104,6 +104,7 @@ def test_qq_mapping_all_inbound_parts(mapping, ctx):
     ]
     assert actual[1].is_self
     assert actual[2].asset is None and actual[2].raw_ref == "https://example.invalid/a"
+    assert actual[3].raw_ref == '{"file": "audio"}'
     assert actual[5].raw_ref == json.dumps(
         {"name": "fictional"}, sort_keys=True, ensure_ascii=False
     )
@@ -113,6 +114,25 @@ def test_qq_mapping_all_inbound_parts(mapping, ctx):
     assert actual[9].raw_type == "future"
     again, _ = mapping.normalize_event(ctx, event(parts), "1000000000")
     assert again.message.parts[8].sticker_id == actual[8].sticker_id
+
+
+@pytest.mark.parametrize("kind", ["group", "private"])
+def test_qq_record_reference_is_bounded_sorted_utf8_json(mapping, ctx, kind):
+    data = {"url": "https://example.invalid/record", "file": "虚构文件"}
+    payload = event(
+        [
+            {"type": "record", "data": data},
+            {"type": "record", "data": {"file": "字" * 1400}},
+            {"type": "record", "data": None},
+        ]
+    )
+    payload["message_type"] = kind
+    result, malformed = mapping.normalize_event(ctx, payload, "1000000000")
+    assert malformed == 2
+    good, large, invalid = result.message.parts
+    assert good.raw_ref == json.dumps(data, ensure_ascii=False, sort_keys=True)
+    assert large.type == invalid.type == "audio"
+    assert large.raw_ref is invalid.raw_ref is None
 
 
 def test_qq_mapping_uses_first_valid_reply_as_target(mapping, ctx):

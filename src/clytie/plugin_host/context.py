@@ -202,19 +202,37 @@ class Services:
 
 
 class Subprocess:
-    def __init__(self, backend, path, clock):
+    def __init__(self, backend, path, clock, pool):
         self._backend, self._path, self._clock = backend, path, clock
+        self._pool = pool
 
-    async def run(self, args, *, timeout_s, env=None, max_output_bytes=10 * 1024 * 1024):
+    @staticmethod
+    def _validate(args, env):
         if not isinstance(args, list) or not args or not all(isinstance(a, str) for a in args):
             raise ValueError("subprocess args must be a nonempty string list")
-        if timeout_s <= 0 or max_output_bytes < 0:
-            raise ValueError("invalid subprocess budget")
         if env is not None and (
             not isinstance(env, dict)
             or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items())
         ):
             raise ValueError("subprocess environment must contain strings")
+
+    async def start(self, args, *, env=None, max_line_bytes=16 * 1024 * 1024):
+        self._validate(args, env)
+        if type(max_line_bytes) is not int or max_line_bytes < 1:
+            raise ValueError("invalid subprocess line limit")
+        handle = await self._pool.start(
+            self._backend.start,
+            list(args),
+            cwd=self._path,
+            env=dict(env) if env is not None else None,
+            max_line_bytes=max_line_bytes,
+        )
+        return surface(handle, ("write", "read_line", "stop"), properties=("returncode",))
+
+    async def run(self, args, *, timeout_s, env=None, max_output_bytes=10 * 1024 * 1024):
+        self._validate(args, env)
+        if timeout_s <= 0 or max_output_bytes < 0:
+            raise ValueError("invalid subprocess budget")
         result = ProcessResult.model_validate(
             await timed(
                 self._backend.run(
@@ -383,7 +401,7 @@ def build_context(host, runtime, config, backends, *, permissions=None, migratio
             raise BackendUnavailable(permission)
         backend = backends[name]
         if name == "subprocess":
-            backend = Subprocess(backend, runtime.storage.path, host.clock)
+            backend = Subprocess(backend, runtime.storage.path, host.clock, runtime.processes)
         elif name == "http":
             backend = Http(backend, host.clock)
         elif name == "model":
@@ -433,7 +451,7 @@ def build_context(host, runtime, config, backends, *, permissions=None, migratio
         "appearance": ("current",),
         "uploads": ("read", "release"),
         "services": ("get",),
-        "subprocess": ("run",),
+        "subprocess": ("run", "start"),
         "http": ("request",),
         "credentials": ("read", "account_secret") if channel else ("read",),
         "websocket": ("connect",),

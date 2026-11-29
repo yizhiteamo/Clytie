@@ -2,7 +2,7 @@
 
 import json
 from datetime import datetime, timedelta, timezone
-from functools import partial
+from functools import cached_property, partial
 from itertools import chain
 from typing import NamedTuple
 
@@ -18,6 +18,7 @@ from .materials import Materials
 from .policy import actor_label, text_parts
 from .reply_references import RULE as REPLY_RULE
 from .reply_references import ReplyReferences
+from .voice_context import VOICE_REMINDER, VoiceProjection
 
 PART = TypeAdapter(MessagePart)
 
@@ -78,6 +79,13 @@ def reply_history(history, events, catch_up, visible_sources, limits, labels):
 class LedgerSnapshot:
     def __init__(self, tables):
         self.tables = tables
+
+    @cached_property
+    def media(self):
+        return {
+            (row["record_id"], row["part_index"]): row
+            for row in self.tables.get("inbound_media", [])
+        }
 
     def rows(self, table):
         return self.tables[table]
@@ -226,7 +234,15 @@ class Context:
         return offsets
 
     async def quote(
-        self, ref, conversation, authors=None, *, ledger=None, image_info=None, render_parts=None
+        self,
+        ref,
+        conversation,
+        authors=None,
+        *,
+        ledger=None,
+        image_info=None,
+        render_parts=None,
+        voice=None,
     ):
         if ledger is None:
             tables = await run_sync(self.agent.ledger, self._read_tables, conversation, [], [ref])
@@ -240,6 +256,9 @@ class Context:
                     if authors is not None:
                         authors.append(Actor.model_validate(row["message"]["sender"]))
                     parts = [PART.validate_python(p) for p in row["message"]["parts"] or []]
+                    if voice is None:
+                        voice = VoiceProjection(ledger.media)
+                    parts = voice.parts(row["event_id"], parts)
                     if image_info:
                         offsets, media, prefix = image_info
                         offsets.extend(
@@ -399,7 +418,8 @@ class Context:
             use.partial_groups.update(pending)
         ledger = LedgerSnapshot(tables)
         render = partial(self.render_parts, names=tables["mention_names"])
-        media = {(row["record_id"], row["part_index"]): row for row in ledger.rows("inbound_media")}
+        media = ledger.media
+        voice = VoiceProjection(media)
         if not agent.features.supports_images:
             capabilities += "\n当前模型看不到图片"
         persona = agent.persona.render(conversation.scene)
@@ -511,13 +531,18 @@ class Context:
         visible_sources = {}
         for item in self.history_rows(ledger, conversation, {e.event_id for e in events}):
             parts = [PART.validate_python(p) for p in item.parts]
+            query_parts = parts
+            if item.role == "user":
+                query_parts = voice.parts(item.key, parts, for_query=True)
+                parts = voice.parts(item.key, parts)
+            body = item.prefix + render(parts)
             if catch_up and item.role == "user":
-                visible_sources[item.key] = (item, item.prefix + render(parts))
+                visible_sources[item.key] = (item, body)
             history.append(
                 (
                     item,
-                    item.prefix + render(parts),
-                    item.prefix + text_parts(parts),
+                    body,
+                    item.prefix + text_parts(query_parts),
                     self.image_offsets(
                         parts,
                         media,
@@ -533,7 +558,11 @@ class Context:
         history.sort(key=lambda row: row[0].at)
         limits = agent.config.get("context", {})
         memory_query = "\n".join(
-            [text_parts(e.message.parts) for e in events if e.message]
+            [
+                text_parts(voice.parts(e.event_id, e.message.parts, for_query=True))
+                for e in events
+                if e.message
+            ]
             + [query for _, _, query, _ in history[-3:]]
         )
         if agent.memory_context:
@@ -579,9 +608,10 @@ class Context:
                 local_time = msg.sent_at.astimezone(agent.clock.local_tz)
                 prefix = f"[{local_time:%Y-%m-%d %H:%M:%S}] " + prefix
             prefix, _ = labels.line(event.event_id, msg.ref, prefix)
-            text = prefix + render(msg.parts)
+            parts = voice.parts(event.event_id, msg.parts)
+            text = prefix + render(parts)
             offsets = self.image_offsets(
-                msg.parts,
+                parts,
                 media,
                 event.event_id,
                 event.received_at.isoformat(),
@@ -596,11 +626,14 @@ class Context:
                     authors,
                     ledger=ledger,
                     image_info=(offsets, media, text + "\n引用："),
+                    voice=voice,
                 )
             authors.append(msg.sender)
             result.append(message("user", text))
             if images:
                 images.register(result[-1], offsets)
+        if voice.needs_reminder(result[reminder_position:]):
+            result.insert(reminder_position, message("system", VOICE_REMINDER))
         reminder = agent.boundary.reminder(authors)
         if reminder:
             result.insert(reminder_position, message("system", reminder))

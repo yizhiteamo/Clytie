@@ -25,6 +25,7 @@ from clytie.sdk.types import (
     Receipt,
     ReplyDraft,
     ToolResult,
+    Transcript,
 )
 
 
@@ -50,6 +51,7 @@ FACTORIES = {
     },
     "model": {"generate": True, "features": False, "quota": True},
     "embedder": {"embed": True},
+    "transcriber": {"transcribe": True},
     "tool": {"idempotency_key": False, "prepare": True, "execute": True},
     "memory.retriever": {"search": True},
     "memory.reranker": {"rerank": True},
@@ -96,6 +98,10 @@ def assemble(runtime, *, role=None, primary=True, scope="companion"):
                     raise TypeError("features must return its SDK type")
             if point == "embedder" and implementation.dimension != declaration["dimension"]:
                 raise ValueError("embedder dimension does not match manifest")
+            if point == "transcriber":
+                inspect.signature(implementation.transcribe).bind(
+                    None, language=None, max_seconds=60, cancel=None
+                )
         else:
             if not inspect.iscoroutinefunction(member):
                 raise TypeError("plugin handlers must be asynchronous")
@@ -104,7 +110,7 @@ def assemble(runtime, *, role=None, primary=True, scope="companion"):
             Registration(point, key, declaration, implementation, runtime.priority, manifest.id)
         )
 
-    for point in ("channel", "model", "embedder", "notifier"):
+    for point in ("channel", "model", "embedder", "transcriber", "notifier"):
         if point not in contributions or (scope == "instance" and point != "notifier"):
             continue
         if point in {"channel", "model"} and role is not None and role != point:
@@ -177,6 +183,7 @@ def validate_result(point, method, result):
         ("backup.snapshot", "prepare"): BackupTicket,
         ("backup.snapshot", "capture"): BackupView,
         ("model", "generate"): ModelTurn,
+        ("transcriber", "transcribe"): Transcript,
         ("channel", "send"): Receipt,
         ("channel", "react"): Receipt,
         ("notifier", "notify"): Receipt,

@@ -206,6 +206,9 @@ async def test_instance_context_and_desktop_fake_backend(tmp_path):
     h = host(tmp_path)
 
     class Backend:
+        async def start(self, args, **kwargs):
+            raise AssertionError("instance notifier cannot start a persistent process")
+
         async def run(self, args, **kwargs):
             assert kwargs["env"]["CLYTIE_NOTICE_BODY"] == "companion_a auth_invalid"
             return ProcessResult(returncode=0, stdout=b"", stderr=b"", truncated=False)
@@ -215,6 +218,8 @@ async def test_instance_context_and_desktop_fake_backend(tmp_path):
     assert len(assembly.notifiers) == 1
     assert assembly.by_id["desktop-notifier"] == assembly.notifiers[0]
     ctx = assembly.runtimes[0].ctx
+    assert set(dir(ctx.subprocess)) == {"run"}
+    assert not hasattr(ctx.subprocess, "start")
     assert set(dir(ctx)) == {"config", "clock", "log", "subprocess"}
     for forbidden in ("companion_id", "memory", "ledger", "storage", "random"):
         assert not hasattr(ctx, forbidden)

@@ -272,6 +272,19 @@ async def assert_subprocess_contract(process):
     assert len(result.stdout) + len(result.stderr) <= 2
     assert_roundtrip(result)
     await assert_task_cancellation(lambda: process.run(["fictional-command"], timeout_s=5))
+    handle = await process.start(["fictional-echo"])
+    await assert_process_handle_contract(handle)
+
+
+async def assert_process_handle_contract(handle):
+    """检查一个回显虚构输入的工作进程。"""
+    assert handle.returncode is None
+    await handle.write(b"fictional\n")
+    assert await handle.read_line(CancelToken()) == b"fictional\n"
+    await assert_token_cancellation(handle.read_line)
+    await handle.stop()
+    assert handle.returncode is not None
+    assert await handle.read_line(CancelToken()) is None
 
 
 def assert_identity_contract(identity, account, actor, platform_id, conversation):

@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "id": "local-whisper",
+  "name": "本机语音转写",
+  "summary": "使用本地模型将语音转成文字。",
+  "category": "model",
+  "version": "0.1.0",
+  "requires": {"sdk": ">=0.25,<0.26"},
+  "dependencies": {},
+  "conflicts": [],
+  "entry": "plugin:Plugin",
+  "priority": 100,
+  "contributes": {"transcriber": {"factory": "create_transcriber"}},
+  "permissions": ["subprocess", "gpu"],
+  "config": {
+    "type": "object",
+    "properties": {
+      "model": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^(?!\\.{1,2}(?![\\s\\S]))[^/\\\\:\\u0000-\\u001f]+(?![\\s\\S])",
+        "default": "large-v3-turbo"
+      },
+      "device": {"enum": ["auto", "cuda", "cpu"], "default": "auto"},
+      "compute_type": {"type": "string", "minLength": 1},
+      "preload": {"type": "boolean", "default": true}
+    },
+    "additionalProperties": false
+  },
+  "data": {"version": 1, "on_uninstall": "keep"},
+  "failure_default": {}
+}

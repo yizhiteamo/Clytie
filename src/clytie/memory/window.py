@@ -3,6 +3,7 @@
 import json
 from datetime import datetime
 
+from clytie.kernel.transcripts import media_row, transcript
 from clytie.sdk.types import RecollectMessage, RecollectRemembered, RecollectWindow
 
 
@@ -48,6 +49,15 @@ def fresh_rows(ledger, progress, cid, *, skipping=False):
                     or row.get("state") == "dropped_on_restart"
                 ):
                     continue
+                # Project into the in-memory window only, before sizing it or citing a speaker.
+                for index, part in enumerate(msg.get("parts") or []):
+                    if part["type"] == "audio":
+                        media = media_row(ledger, row["event_id"], index)
+                        if not skipping and media and media["status"] == "pending":
+                            return [], dict(progress)
+                        words = transcript(media)
+                        if words:
+                            msg["parts"][index] = {"type": "text", "text": words}
                 at = row.get("content_written_at") or msg["sent_at"]
             else:
                 if (

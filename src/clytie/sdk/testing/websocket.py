@@ -35,6 +35,8 @@ class FakeWebSocketConnection:
                 raise WebSocketClosed(self.close_code)
             if not isinstance(value, str) or len(value.encode()) > self.max_message_bytes:
                 await self.close()
+                if isinstance(value, str):
+                    self.close_code = 1009
                 raise WebSocketClosed(self.close_code)
             return value
         except BaseException:

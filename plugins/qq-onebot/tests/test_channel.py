@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import importlib.util
 import json
 import sys
@@ -7,7 +8,7 @@ from pathlib import Path
 import pytest
 from jsonschema import Draft202012Validator
 
-from clytie.sdk import CancelToken, ChannelUnavailable, CredentialUnavailable
+from clytie.sdk import CancelToken, ChannelUnavailable, CredentialUnavailable, MediaTooLarge
 from clytie.sdk.testing import (
     FakeAssetWriter,
     FakeContext,
@@ -17,7 +18,7 @@ from clytie.sdk.testing import (
     assert_channel_contract,
 )
 from clytie.sdk.testing.samples import sample_intent
-from clytie.sdk.types import Conversation, ImagePart
+from clytie.sdk.types import AudioPart, Conversation, ImagePart
 
 
 def load_channel():
@@ -93,6 +94,120 @@ def make(tmp_path, protocol=None, **config):
     protocol = protocol or Protocol()
     ctx.websocket = FakeWebSocket([protocol])
     return ctx, load_channel()(ctx), protocol
+
+
+def record():
+    return AudioPart(
+        raw_ref=json.dumps({"file": "fictional-record", "url": "https://example.invalid/inbound"})
+    )
+
+
+@pytest.mark.parametrize(
+    "enabled,part",
+    [
+        (False, record()),
+        (True, AudioPart(raw_ref="https://example.invalid/legacy")),
+    ],
+)
+async def test_record_disabled_and_legacy_reference_never_open_connection(tmp_path, enabled, part):
+    ctx, channel, _ = make(tmp_path, inbound_audio=enabled)
+    assert channel.features().supports_audio_fetch is enabled
+    with pytest.raises(ValueError, match="^unsupported$"):
+        await channel.fetch_media(part, CancelToken(), max_bytes=1024)
+    assert not ctx.websocket.opened
+
+
+async def test_record_short_connection_discards_push_and_preserves_main_connection(tmp_path):
+    data = b"\xff\xfb\x90\x00fictional-audio"
+    details = {
+        "base64": base64.b64encode(data).decode(),
+        "file": "fictional-path",
+        "url": "https://example.invalid/result",
+    }
+    extra = Protocol(reply={"status": "ok", "data": details})
+    for pushed in [message(), {"post_type": "message", "echo": "get_record"}, "broken", message(2)]:
+        extra.messages.put_nowait(json.dumps(pushed))
+    ctx, channel, primary = make(tmp_path, inbound_audio=True, max_message_bytes=100_000)
+    ctx.websocket.connections.append(extra)
+    await channel.connect()
+    try:
+        before = channel._counts.copy()
+        result = await channel.fetch_media(record(), CancelToken(), max_bytes=len(data))
+        assert result.data == data and result.media_type == "audio/mpeg"
+        assert [(a["action"], a["params"]) for a in extra.actions] == [
+            ("get_login_info", {}),
+            ("get_record", {"file": "fictional-record", "out_format": "mp3"}),
+        ]
+        assert extra.closed and not primary.closed and primary.max_message_bytes == 100_000
+        assert 4 * ((len(data) + 2) // 3) < extra.max_message_bytes < primary.max_message_bytes
+        assert channel._counts == before and channel._queue.empty()
+        assert not ctx.http.requests
+        for marker in (
+            "fictional-record",
+            "fictional-path",
+            "example.invalid",
+            "fictional-audio",
+            details["base64"],
+        ):
+            assert marker not in repr(ctx.log.entries)
+    finally:
+        await channel.close()
+
+
+@pytest.mark.parametrize("failure", ["account", "frame", "decoded", "response"])
+async def test_record_failure_closes_only_transfer_connection(tmp_path, failure):
+    extra = Protocol(
+        account="1000000009" if failure == "account" else "1000000001",
+        reply={"status": "ok", "data": {"base64": "SUQz" * (3000 if failure == "frame" else 6)}},
+    )
+    if failure == "response":
+        extra.reply = {"status": "failed"}
+    ctx, channel, primary = make(tmp_path, inbound_audio=True)
+    ctx.websocket.connections.append(extra)
+    await channel.connect()
+    try:
+        error = MediaTooLarge if failure in ("frame", "decoded") else ValueError
+        with pytest.raises(error):
+            await channel.fetch_media(record(), CancelToken(), max_bytes=16)
+        assert extra.closed and not primary.closed and channel.state().status == "online"
+        assert [a["action"] for a in extra.actions] == (
+            ["get_login_info"] if failure == "account" else ["get_login_info", "get_record"]
+        )
+    finally:
+        await channel.close()
+
+
+async def test_record_short_connections_share_ten_second_budget_and_cap_at_two(tmp_path):
+    ctx, channel, primary = make(tmp_path, inbound_audio=True)
+    await channel.connect()
+
+    class SlowHandshake(Protocol):
+        async def send_text(self, text):
+            if json.loads(text)["action"] == "get_login_info":
+                await ctx.clock.sleep(7)
+            await super().send_text(text)
+
+    extra = [SlowHandshake(reply="silence") for _ in range(3)]
+    ctx.websocket.connections.extend(extra)
+    tasks = [
+        asyncio.create_task(channel.fetch_media(record(), CancelToken(), max_bytes=24))
+        for _ in extra
+    ]
+    try:
+        await ctx.clock.advance_and_drain(7)
+        assert ctx.websocket.opened == [primary, *extra[:2]]
+        assert all(
+            [a["action"] for a in ws.actions] == ["get_login_info", "get_record"]
+            for ws in extra[:2]
+        )
+        await ctx.clock.advance_and_drain(2.99)
+        assert not any(task.done() for task in tasks)
+        await ctx.clock.advance_and_drain(0.01)
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        assert all(isinstance(result, ValueError) for result in results)
+        assert all(ws.closed for ws in ctx.websocket.opened[1:]) and not primary.closed
+    finally:
+        await channel.close()
 
 
 def intent(*, react=False):

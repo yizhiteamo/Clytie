@@ -6,7 +6,7 @@
 import inspect
 
 
-def surface(target, names):
+def surface(target, names, *, properties=()):
     values = {}
     for name in names:
         member = getattr(target, name)
@@ -35,6 +35,8 @@ def surface(target, names):
         __slots__ = ()
 
         def __getattribute__(self, name):
+            if name in properties:
+                return getattr(target, name)
             if name not in values:
                 raise AttributeError(name)
             return values[name]
@@ -43,6 +45,6 @@ def surface(target, names):
             raise AttributeError("SDK surface is read-only")
 
         def __dir__(self):
-            return sorted(values)
+            return sorted((*values, *properties))
 
     return Surface()

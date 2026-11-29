@@ -26,6 +26,7 @@ from .context_contracts import (
     assert_model_invoker_contract,
     assert_peer_contract,
     assert_proactive_contract,
+    assert_process_handle_contract,
     assert_service_proxy_contract,
     assert_services_contract,
     assert_state_contract,
@@ -77,6 +78,7 @@ from .contracts import (
     assert_scheduled_handler_contract,
     assert_service_contract,
     assert_task_completed_contract,
+    assert_transcriber_contract,
 )
 from .fakes import (
     FakeApiClient,
@@ -149,6 +151,7 @@ __all__ = [
     "assert_consolidator_contract",
     "assert_context_contributor_contract",
     "assert_embedder_contract",
+    "assert_transcriber_contract",
     "assert_event_subscriber_contract",
     "assert_importer_contract",
     "assert_reranker_contract",
@@ -179,6 +182,7 @@ __all__ = [
     "assert_model_invoker_contract",
     "assert_peer_contract",
     "assert_proactive_contract",
+    "assert_process_handle_contract",
     "assert_service_proxy_contract",
     "assert_services_contract",
     "assert_state_contract",

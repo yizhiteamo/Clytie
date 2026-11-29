@@ -27,10 +27,22 @@ def test_channel_image_limit_is_backward_compatible_and_positive():
         media_limits={},
     )
     assert features.max_images_per_message == 1
+    assert features.supports_audio_fetch is False
+    assert features.model_copy(update={"supports_media_fetch": True}).supports_audio_fetch is False
     assert features.model_copy(update={"max_images_per_message": 12}).max_images_per_message == 12
     for invalid in (0, -1, 1.5, True):
         with pytest.raises(ValidationError):
             features.model_copy(update={"max_images_per_message": invalid})
+
+
+def test_audio_too_long_exposes_only_measured_duration():
+    from clytie.sdk import AudioTooLong
+
+    assert AudioTooLong().duration_s is None
+    assert AudioTooLong(75.5).duration_s == 75.5
+    for invalid in (-1, float("nan"), True, "fictional text"):
+        with pytest.raises(ValueError):
+            AudioTooLong(invalid)
 
 
 def samples():
@@ -187,6 +199,7 @@ def samples():
         asset,
         t.CurrentAppearance(description="fictional appearance", references=[asset]),
         t.MediaPart(),
+        t.Transcript(text="fictional", language="en", duration_s=1.5),
         t.MediaContent(data=b"\x89PNG\xff", media_type="image/png"),
         *parts,
         message,
