@@ -448,7 +448,7 @@ async request(method: str, path: str, *, json: JsonObject | None = None,
 | `credentials` | 实例配置 `credentials.<ref>.plugins` 列出本插件 | `async read(ref) -> str`；失败抛 `CredentialUnavailable(code)`。平台插件另有 `account_secret()`。见 runtime-services-spec §1 和 ADR 0031 |
 | `websocket` | `network` | 只有客户端：`async connect(url, *, headers=None, timeout_s=10, max_message_bytes=16 MB) -> WebSocketConnection`（`send_text`、`receive(cancel)`、`close`、`closed`、`close_code`）。只收发文本帧，插件停止时宿主关闭全部连接。详见 ADR 0030（阶段二 B2，用户已确认） |
 | `proactive` | `message.proactive` | `async submit(conversation_id, *, topic: str \| None = None, material: JsonObject \| None = None, parts: list[MessagePart] \| None = None, reason: str, tools: bool = False) -> ProactiveSubmission`；`async result(trace_id) -> ProactiveOutcome`（话题与直接发送二选一，仍经过边界和出站检查，见下） |
-| `subprocess` | `subprocess` | `async run(args: list[str], *, timeout_s, env=None, max_output_bytes=10 MB) -> ProcessResult`（`returncode: int`、`stdout: bytes`、`stderr: bytes`、`truncated: bool`）；不经过 shell，工作目录固定为插件私有目录；输出超过上限时截断并置 `truncated` |
+| `subprocess` | `subprocess` | `async run(args: list[str], *, timeout_s, env=None, max_output_bytes=10 MB) -> ProcessResult`（`returncode: int`、`stdout: bytes`、`stderr: bytes`、`truncated: bool`）；不经过 shell，工作目录固定为插件私有目录；输出超过上限时截断并置 `truncated`。SDK 0.25 起另有常驻子进程 `start(...) -> ProcessHandle`，见 voice-spec §7.1 |
 | `identity` | 实现了 `channel` 扩展点的插件自动获得 | `resolve_actor(account) -> Actor`、`resolve_conversation(kind, platform_id) -> Conversation`、`account_for(actor_id) -> str \| None`、`platform_id_for(conversation_id) -> str \| None`、`self_account() -> str \| None`（本单元绑定的平台账号，未绑定为 `None`，见 ADR 0032）；映射来自实例配置 |
 
 - `bytes` 类型的字段（`HttpResponse.body`、`ProcessResult.stdout/stderr` 等）序列化为 JSON 时使用标准 Base64 字符串，反序列化时还原为 `bytes`。解码为文本由插件自己负责（子进程和网页的编码不一定是 UTF-8，也可能是二进制）。
@@ -636,6 +636,7 @@ backup.snapshot 的 capture 不得重入被捕获屏障暂停的本体存储队�
 
 ### SDK 0.25 听语音（B12，草案 2026-11-29）
 
-- `ChannelFeatures` 新增 `supports_audio_fetch: bool = False`。为真时 `fetch_media` 也接受语音段，返回普通音频格式（WAV、MP3、OGG）的 `MediaContent`。`supports_media_fetch` 仍只表示图片（voice-spec §3.1）。
+- `ChannelFeatures` 新增 `supports_audio_fetch: bool = False`。为真时 `fetch_media` 也接受语音段，返回普通音频格式（WAV、MP3、OGG）的 `MediaContent`。`supports_media_fetch` 仍只表示图片（voice-spec §3.1）。本体对语音段调用时带关键字参数 `max_bytes`，超过时平台插件抛新增的 `MediaTooLarge`；取图片和旧插件沿用原调用。
+- `ctx.subprocess` 新增 `start(args, *, env=None, max_line_bytes=16 MB) -> ProcessHandle`，由宿主管理常驻子进程：`write`、`read_line`、`returncode`、`stop`；插件停止时宿主结束它的全部子进程（voice-spec §7.1）。
 - 新增扩展点 `transcriber`：`async transcribe(audio: MediaContent, *, language: str | None, cancel) -> Transcript`。`Transcript`：`text: str`、`language: str?`、`duration_s: float?`、`no_speech: bool = False`。每个插件最多一个，清单编码为 `"transcriber": {"factory": "create_transcriber"}`（voice-spec §4）。
 - 新增字段有默认值，已有插件不用修改。决策记录见 ADR 0046。

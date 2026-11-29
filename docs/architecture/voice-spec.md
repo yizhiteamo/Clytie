@@ -44,6 +44,7 @@
 ### 3.1 SDK 0.25
 
 - `ChannelFeatures` 新增 `supports_audio_fetch: bool = False`。为真时，`fetch_media` 也接受语音段，返回 `MediaContent`（`data`、`media_type`）。
+- 本体对语音段调用时带关键字参数 `max_bytes`（取 `audio.max_bytes`）：`fetch_media(part, cancel, max_bytes=...)`。平台插件按它拦截过大的内容，超过时抛 `MediaTooLarge`，本体记为 `too_large`。取图片和旧插件沿用原来的调用，不带这个参数（实现时补充，2026-11-29）。
 - `supports_media_fetch` 仍只表示图片。旧平台插件不实现时默认为假，语音照旧显示为 `[语音]`。
 - 平台插件负责把平台的语音格式转成普通音频格式。本体只接受 WAV、MP3、OGG，按文件头判断，声明的 `media_type` 与文件头不一致时以文件头为准。
 
@@ -135,9 +136,9 @@ async transcribe(audio: MediaContent, *, language: str | None, cancel) -> Transc
   - 推荐 `large-v3-turbo`（约 1.6 GB，中文效果好）。没有显卡的环境可以换成小一些的模型。
   - 启动时检查模型目录；不存在或不完整时插件不可用，写明原因。
 - **运行方式**：
-  - 在单独的工作子进程中加载模型和转写。显卡出错或内存不够时只影响这个子进程，不拖垮伴侣进程；子进程退出后，下一次转写前重新启动。
-  - 插件启动时预先加载模型（配置 `preload`，默认 `true`），第一条语音不用等加载。
-  - 一次只转写一条。伴侣停止时子进程随之退出，释放显存。
+  - 在单独的工作子进程中加载模型和转写，通过宿主的常驻子进程接口 `ctx.subprocess.start` 启动和收发（第 7.1 节）。显卡出错或内存不够时只影响这个子进程，不拖垮伴侣进程；子进程退出后，下一次转写前重新启动。
+  - 插件 `start` 只启动子进程、不等模型加载完（宿主的 `start` 有 10 秒上限）。模型在后台预先加载（配置 `preload`，默认 `true`）；加载期间 `transcribe` 立即抛 `PluginUnavailable("loading")`，本体按这条语音转写失败处理，不等待（实现时补充，2026-11-29）。
+  - 一次只转写一条。伴侣停止时宿主回收子进程，释放显存。
 - **配置**：`model`（模型目录名）、`device`（`auto`、`cuda`、`cpu`，默认 `auto`）、`compute_type`（默认显卡 `float16`、CPU `int8`）、`preload`。
 - **减少编造**：
   - 打开静音过滤（VAD），去掉没有说话的片段；
@@ -145,6 +146,20 @@ async transcribe(audio: MediaContent, *, language: str | None, cancel) -> Transc
   - 某段"没有说话"的概率高，就丢掉这一段；全部丢掉时返回 `no_speech`；
   - 中文用简体输出：给模型一句固定的简体中文提示，不包含任何会话内容。
 - **日志**：只记模型名、设备、耗时、时长和结果类别，不记转写文字。
+
+### 7.1 常驻子进程接口（SDK 0.25，实现时补充，2026-11-29）
+
+`ctx.subprocess.run` 只能跑一次性命令。常驻的工作进程改由宿主管理，插件不自己创建进程：
+
+- `ctx.subprocess.start(args: list[str], *, env=None, max_line_bytes=16 MB) -> ProcessHandle`，需要 `subprocess` 权限。和 `run` 一样不经过 shell，工作目录固定为插件私有目录。
+- `ProcessHandle`：
+  - `async write(data: bytes)`：写到子进程的标准输入；
+  - `async read_line(cancel) -> bytes | None`：从标准输出读一行，子进程退出后返回 `None`；一行超过 `max_line_bytes` 时宿主结束这个子进程，抛错；
+  - `returncode: int | None`；
+  - `async stop(timeout_s=5)`：关闭标准输入，等它退出，超时就强制结束。
+- 标准错误由宿主读走并丢弃，只记字节数，不记内容，避免转写文字等内容进入日志。子进程的错误由插件自己通过标准输出的协议报告。
+- 宿主记录每个插件启动的子进程，每个插件同时最多 2 个。插件停止、伴侣停止或插件出错被停用时，宿主结束它的全部子进程，连同子进程再启动的进程一起结束，保证显存被释放。
+- 测试：参数不经过 shell；工作目录；读写一行；一行超长；子进程退出后 `read_line` 返回 `None`；`stop` 超时后强制结束；插件停止时宿主回收全部子进程，包括子进程再启动的进程；超过 2 个时报错；标准错误不进日志。
 
 ## 8. 隐私与边界
 
@@ -171,7 +186,7 @@ async transcribe(audio: MediaContent, *, language: str | None, cancel) -> Transc
 5. 场景：私聊的转写不进群聊上下文；被引用的不可见消息不显示转写。
 6. 记录：`inbound_media` 迁移；转写文字最多 1000 字；内容保留期清除转写文字；审计和日志中没有转写文字。
 7. 配置：`audio.transcriber` 指向未启用或没有实现 `transcriber` 的插件时配置无效。
-8. `local-whisper`：用假的工作子进程测试：模型目录缺失、依赖缺失时不可用并写明原因；子进程退出后下一次重新启动；一次一条；`no_speech` 的判断；日志中没有转写文字。CI 不装 faster-whisper，不下载模型。
+8. `local-whisper` 与常驻子进程：第 7.1 节的测试；用假的工作子进程测试：模型目录缺失、依赖缺失时不可用并写明原因；模型加载期间立即报告不可用、不阻塞 `start`；子进程退出后下一次重新启动；一次一条；`no_speech` 的判断；日志中没有转写文字。CI 不装 faster-whisper，不下载模型。
 9. qq-onebot：按兼容契约 §9 测试。
 10. SDK 升到 0.25；sdk-spec、plugins.md、agent-spec §4.4、config-spec、兼容契约同步更新。双平台 CI 通过，真实平台连接和模型调用为 0。
 
