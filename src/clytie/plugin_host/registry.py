@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from packaging.specifiers import SpecifierSet
 from pydantic import TypeAdapter
 
 from clytie.sdk.backup import BackupTicket, BackupView
@@ -61,6 +62,14 @@ FACTORIES = {
 }
 
 
+def transcriber_options(manifest, language, max_seconds, cancel, hints=()):
+    options = {"language": language, "max_seconds": max_seconds, "cancel": cancel}
+    declared = SpecifierSet(manifest.data["requires"]["sdk"])
+    if (declared & SpecifierSet("<0.26")).is_unsatisfiable():
+        options["hints"] = list(hints)
+    return options
+
+
 def assemble(runtime, *, role=None, primary=True, scope="companion"):
     manifest, plugin = runtime.manifest, runtime.plugin
     contributions = manifest.data["contributes"]
@@ -100,7 +109,7 @@ def assemble(runtime, *, role=None, primary=True, scope="companion"):
                 raise ValueError("embedder dimension does not match manifest")
             if point == "transcriber":
                 inspect.signature(implementation.transcribe).bind(
-                    None, language=None, max_seconds=60, cancel=None
+                    None, **transcriber_options(manifest, None, 60, None)
                 )
         else:
             if not inspect.iscoroutinefunction(member):

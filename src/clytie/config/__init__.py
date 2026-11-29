@@ -24,6 +24,7 @@ from referencing import Registry
 from referencing.exceptions import NoSuchResource, Unresolvable
 
 from .assets import AssetDeclarationError, resolved_dependencies, validate_asset_schema
+from .audio import transcription_hints
 
 
 def compile_input_pattern(pattern):
@@ -993,6 +994,15 @@ def load_home(
                 if isinstance(channel, dict)
             )
         plugin_settings = _entries(data.get("plugins"))
+        hints = transcription_hints(data)
+        lengths = [len(word) for word in hints]
+        if len(hints) > 20 or any(length > 32 for length in lengths) or sum(lengths) > 200:
+            reader.issue(
+                file,
+                ("audio", "hints"),
+                "at most 20 hints, 32 characters each and 200 total",
+                {"count": len(hints), "longest": max(lengths), "total": sum(lengths)},
+            )
         transcriber = _entries(data.get("audio")).get("transcriber")
         if isinstance(transcriber, str):
             position = ("audio", "transcriber")

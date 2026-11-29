@@ -26,7 +26,7 @@ def load_model(whisper_model, path, device, compute_type):
     return model
 
 
-def transcribe(model, decode_audio, data, language, max_seconds):
+def transcribe(model, decode_audio, data, language, max_seconds, hints=()):
     samples = decode_audio(io.BytesIO(data), sampling_rate=SAMPLE_RATE)
     duration = len(samples) / SAMPLE_RATE
     if duration > max_seconds:
@@ -35,13 +35,19 @@ def transcribe(model, decode_audio, data, language, max_seconds):
         return {"text": "", "duration_s": 0.0, "language": language, "no_speech": True}
     if language is None:
         language = model.detect_language(audio=samples)[0] if model.model.is_multilingual else "en"
+    if language == "zh":
+        prompt = CHINESE_PROMPT
+        if hints:
+            prompt += "可能提到：" + "、".join(hints) + "。"
+    else:
+        prompt = ", ".join(hints) or None
     segments, info = model.transcribe(
         samples,
         language=language,
         vad_filter=True,
         condition_on_previous_text=False,
         no_speech_threshold=NO_SPEECH_THRESHOLD,
-        initial_prompt=CHINESE_PROMPT if language == "zh" else None,
+        initial_prompt=prompt,
     )
     text = "".join(s.text for s in segments if s.no_speech_prob <= NO_SPEECH_THRESHOLD).strip()
     return {
@@ -90,7 +96,12 @@ def serve(source, output, *, model_path, device, compute_type, preload):
                 return
         try:
             result = transcribe(
-                model, decode_audio, audio, request["language"], request["max_seconds"]
+                model,
+                decode_audio,
+                audio,
+                request["language"],
+                request["max_seconds"],
+                request.get("hints", ()),
             )
             reply(output, result=result)
             del result

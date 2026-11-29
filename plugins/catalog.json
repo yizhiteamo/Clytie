@@ -191,7 +191,7 @@
         "url": null
       },
       "summary": "使用本地模型将语音转成文字。",
-      "version": "0.1.0"
+      "version": "0.2.0"
     },
     {
       "category": "tool",

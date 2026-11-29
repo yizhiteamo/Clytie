@@ -190,3 +190,9 @@ async def test_agent_retrieves_memory_from_spoken_history_for_actual_reply(tmp_p
         assert not {"echo", "core_remember", "core_forget"} & {t.name for t in request.tools}
     finally:
         await finish(agent)
+
+
+def test_voice_reminder_describes_hearing_the_sender():
+    assert (
+        VOICE_REMINDER == "[语音：…] 是对方发的语音，你听到的就是这些内容。自动识别可能有听错的字。"
+    )

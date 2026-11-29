@@ -17,6 +17,7 @@ def test_audio_defaults_without_plugin(tmp_path):
         "max_seconds": 60,
         "max_bytes": 10 * 1024 * 1024,
         "timeout_s": 20,
+        "hints": (),
     }
     assert type(audio["max_bytes"]) is int
 
@@ -63,3 +64,25 @@ def test_audio_limits_identify_invalid_field(tmp_path, field, value):
     write_yaml(home / "companions/companion_a/companion.yaml", companion)
     report = load_home(home, repo_root=repo)
     assert any(error.pointer == f"/audio/{field}" for error in report.errors)
+
+
+@pytest.mark.parametrize(
+    ("extra", "valid"),
+    [
+        (["A" * 32] * 21, True),
+        (["A" * 33], False),
+        ([str(i) for i in range(20)], False),
+        ([str(i) for i in range(19)], True),
+        ([str(i) * 32 for i in range(6)] + ["q" * 7], True),
+        ([str(i) * 32 for i in range(6)] + ["q" * 8], False),
+    ],
+)
+def test_audio_hint_limits_apply_after_combining_and_deduplicating(tmp_path, extra, valid):
+    home, repo, _, companion = make_home(tmp_path)
+    companion["names"]["internal"] = "X"
+    companion["names"]["external"] = {"public_group": " x "}
+    companion["audio"] = {"hints": extra}
+    write_yaml(home / "companions/companion_a/companion.yaml", companion)
+    report = load_home(home, repo_root=repo)
+    assert report.valid == valid
+    assert any(e.pointer == "/audio/hints" for e in report.errors) == (not valid)

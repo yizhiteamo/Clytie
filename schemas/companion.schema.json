@@ -472,6 +472,7 @@
     "audio": {
       "type": "object",
       "properties": {
+        "hints": {"type": "array", "items": {"type": "string"}, "default": []},
         "transcriber": {"type": ["string", "null"], "minLength": 1, "default": null},
         "language": {"type": ["string", "null"], "minLength": 1, "default": null},
         "max_seconds": {"type": "integer", "minimum": 5, "maximum": 600, "default": 60},

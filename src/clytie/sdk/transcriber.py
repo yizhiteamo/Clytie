@@ -22,5 +22,11 @@ class AudioTooLong(Exception):
 @runtime_checkable
 class Transcriber(Protocol):
     async def transcribe(
-        self, audio: MediaContent, *, language: str | None, max_seconds: float, cancel: CancelToken
+        self,
+        audio: MediaContent,
+        *,
+        language: str | None,
+        max_seconds: float,
+        hints: list[str] = [],
+        cancel: CancelToken,
     ) -> Transcript: ...

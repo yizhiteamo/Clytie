@@ -8,6 +8,8 @@
 2. 手动下载 CTranslate2 格式的模型。推荐使用约 1.6 GB 的多语言 `large-v3-turbo`。下载以下五个文件并保留原名：`model.bin`、`config.json`、`preprocessor_config.json`、`tokenizer.json`、`vocabulary.json`。这个模型缺少 `preprocessor_config.json` 时会报 `model_unavailable`。将文件复制到 `CLYTIE_HOME` 下的 `companions/<companion-id>/plugin-data/local-whisper/models/large-v3-turbo/`。插件只从这个本地目录加载。CPU 环境也可手动安装较小的多语言模型。[large-v3-turbo 文件列表](https://huggingface.co/dropbox-dash/faster-whisper-large-v3-turbo/tree/main)
 3. 在伴侣中启用此插件，设置 `audio.transcriber: local-whisper`。主要用于中文的伴侣可设置 `audio.language: zh`，留空时由插件识别语言。使用 qq-onebot 时还需打开相应平台单元的 `inbound_audio`。
 
+伴侣可在 `audio.hints` 中添加常用词。插件按识别语言把这些词和伴侣的名字加入转写提示。
+
 ## 插件配置
 
 | 字段 | 用法 |
