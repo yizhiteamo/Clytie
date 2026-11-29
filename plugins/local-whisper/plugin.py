@@ -102,9 +102,9 @@ class Plugin:
         self._startup = None
         await self._close_worker()
 
-    async def transcribe(self, audio, *, language, max_seconds, cancel):
+    async def transcribe(self, audio, *, language, max_seconds, hints: list[str] = [], cancel):
         cancel.raise_if_cancelled()
-        job = asyncio.create_task(self._transcribe(audio, language, max_seconds, cancel))
+        job = asyncio.create_task(self._transcribe(audio, language, max_seconds, cancel, hints))
         self._jobs.add(job)
         cancelled = asyncio.create_task(cancel.wait())
         try:
@@ -117,7 +117,7 @@ class Plugin:
             await asyncio.gather(job, cancelled, return_exceptions=True)
             self._jobs.discard(job)
 
-    async def _transcribe(self, audio, language, max_seconds, cancel):
+    async def _transcribe(self, audio, language, max_seconds, cancel, hints):
         async with self._lock:
             cancel.raise_if_cancelled()
             worker = self._worker
@@ -135,7 +135,12 @@ class Plugin:
             reply = self._reply
             started = self.ctx.clock.monotonic()
             try:
-                header = {"size": len(audio.data), "language": language, "max_seconds": max_seconds}
+                header = {
+                    "size": len(audio.data),
+                    "language": language,
+                    "max_seconds": max_seconds,
+                    "hints": hints,
+                }
                 await worker.write(json.dumps(header, allow_nan=False).encode() + b"\n")
                 await worker.write(audio.data)
                 line = await asyncio.shield(reply)

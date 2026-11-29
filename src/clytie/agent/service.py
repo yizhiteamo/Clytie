@@ -214,7 +214,7 @@ class Agent:
         self.image_fetcher = ImageFetcher(
             self.clock, config.get("vision", {}).get("max_image_bytes", 20 * 1024 * 1024)
         )
-        self.voice = VoiceIntake(host, self.cid, self.clock, config.get("audio", {}))
+        self.voice = VoiceIntake(host, self.cid, self.clock, config)
         self.voice_tails = {}
         self.media_jobs = {}
         self.image_publication = asyncio.Lock()

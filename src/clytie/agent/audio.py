@@ -4,6 +4,7 @@ import asyncio
 from collections import deque
 from dataclasses import dataclass, field
 
+from clytie.config.audio import transcription_hints
 from clytie.sdk import AudioTooLong, CancelToken, MediaTooLarge
 from clytie.sdk.types import MediaContent
 
@@ -27,11 +28,13 @@ class VoiceSlot:
 class VoiceIntake:
     def __init__(self, host, cid, clock, config):
         self.host, self.cid, self.clock = host, cid, clock
-        self.plugin = config.get("transcriber")
-        self.language = config.get("language")
-        self.seconds = config.get("max_seconds", 60)
-        self.max_bytes = config.get("max_bytes", 10 * 1024 * 1024)
-        self.timeout = config.get("timeout_s", 20)
+        self.hints = transcription_hints(config)
+        audio = config.get("audio", {})
+        self.plugin = audio.get("transcriber")
+        self.language = audio.get("language")
+        self.seconds = audio.get("max_seconds", 60)
+        self.max_bytes = audio.get("max_bytes", 10 * 1024 * 1024)
+        self.timeout = audio.get("timeout_s", 20)
         self.turns = deque()
         self.workers = set()
         self.stopping = asyncio.Event()
@@ -136,6 +139,7 @@ class VoiceIntake:
                 self.language,
                 self.seconds,
                 cancel,
+                self.hints,
                 method="transcribe",
             )
             cancel.raise_if_cancelled()

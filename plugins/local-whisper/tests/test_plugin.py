@@ -63,12 +63,13 @@ def instance(tmp_path):
     return ctx, module.Plugin()
 
 
-def listen(plugin, data=b"sample", token=None):
+def listen(plugin, data=b"sample", token=None, **kwargs):
     return plugin.create_transcriber().transcribe(
         MediaContent(data=data, media_type="audio/wav"),
         language="zh",
         max_seconds=3,
         cancel=token or CancelToken(),
+        **kwargs,
     )
 
 
@@ -108,11 +109,16 @@ async def test_one_request_at_a_time_crash_restarts_next_request_and_safe_log(in
     worker.send(ready=True, device="cpu")
     await ctx.clock.drain()
     try:
-        first = asyncio.create_task(listen(plugin, b"first"))
+        first = asyncio.create_task(listen(plugin, b"first", hints=["虚构词甲"]))
         second = asyncio.create_task(listen(plugin, b"second"))
         await ctx.clock.drain()
         assert len(worker.writes) == 2 and worker.writes[1] == b"first"
-        assert json.loads(worker.writes[0]) == {"size": 5, "language": "zh", "max_seconds": 3}
+        assert json.loads(worker.writes[0]) == {
+            "size": 5,
+            "language": "zh",
+            "max_seconds": 3,
+            "hints": ["虚构词甲"],
+        }
         worker.send(result={"text": "fictional-transcript-marker", "duration_s": 2.0})
         assert (await first).text == "fictional-transcript-marker"
         await ctx.clock.drain()
@@ -207,3 +213,12 @@ async def test_ready_worker_exits_while_idle_and_stop_does_not_restart(instance)
     await ctx.clock.drain()
     assert len(ctx.subprocess.handles) == 2
     assert all(worker.returncode is not None for worker in ctx.subprocess.handles)
+
+
+def test_voice_sdk_and_plugin_versions():
+    from clytie.sdk import __version__
+
+    manifest = json.loads((Path(__file__).parents[1] / "plugin.json").read_text(encoding="utf-8"))
+    assert __version__ == "0.26.0"
+    assert manifest["version"] == "0.2.0"
+    assert manifest["requires"]["sdk"] == ">=0.26,<0.27"

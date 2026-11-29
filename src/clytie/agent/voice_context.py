@@ -3,7 +3,7 @@
 from clytie.kernel.transcripts import transcript
 from clytie.sdk.types import TextPart
 
-VOICE_REMINDER = "[语音：…] 是语音转成的文字，可能有听错的字。"
+VOICE_REMINDER = "[语音：…] 是对方发的语音，你听到的就是这些内容。自动识别可能有听错的字。"
 _LABELS = {
     "pending": "还没听完",
     "no_speech": "没有听到说话",

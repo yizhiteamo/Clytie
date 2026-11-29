@@ -340,3 +340,46 @@ async def test_desktop_notification_uses_fixed_script_and_fake_backend_only(tmp_
     }
     assert options["cwd"] == runtime.storage.path and options["shell"] is False
     await h.close()
+
+
+async def test_transcriber_hints_follow_declared_sdk_floor(tmp_path):
+    new_source = SOURCE_ALL.replace(
+        "max_seconds, cancel):", "max_seconds, cancel, hints):"
+    ).replace('text="fictional audio"', 'text="|".join(hints)')
+    for pid, sdk, source in [
+        ("legacy-voice", ">=0.25,<0.27", SOURCE_ALL),
+        ("modern-voice", ">=0.26,<0.27", new_source),
+    ]:
+        plugin(
+            tmp_path,
+            pid,
+            source,
+            requires={"sdk": sdk},
+            contributes={"transcriber": {"factory": "create_transcriber"}},
+        )
+    h = host(tmp_path)
+    for pid, expected in [
+        ("legacy-voice", "fictional audio"),
+        ("modern-voice", "虚构词甲|虚构词乙"),
+    ]:
+        runtime = await enable(h, pid)
+        if pid == "modern-voice":
+            await assert_transcriber_contract(
+                runtime.plugin,
+                MediaContent(data=b"sample", media_type="audio/wav"),
+                hints=["虚构词甲"],
+            )
+        result = await h.invoke(
+            "companion_a",
+            pid,
+            "transcriber",
+            "transcriber",
+            MediaContent(data=b"sample", media_type="audio/wav"),
+            "zh",
+            60,
+            CancelToken(),
+            ["虚构词甲", "虚构词乙"],
+            method="transcribe",
+        )
+        assert result.text == expected
+    await h.close()

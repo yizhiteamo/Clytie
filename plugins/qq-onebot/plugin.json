@@ -6,7 +6,7 @@
   "category": "channel",
   "version": "0.4.0",
   "requires": {
-    "sdk": ">=0.25,<0.26"
+    "sdk": ">=0.25,<0.27"
   },
   "dependencies": {},
   "conflicts": [],

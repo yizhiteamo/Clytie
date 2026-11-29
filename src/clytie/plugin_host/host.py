@@ -44,7 +44,7 @@ from .manifests import discover
 from .memory import bind_scene, current_consolidator, current_scene
 from .migration import MigrationMixin
 from .processes import ProcessPool
-from .registry import assemble, validate_result
+from .registry import assemble, transcriber_options, validate_result
 from .snapshots import UpgradeSnapshots, atomic_write, canonical, contained, identifier
 from .support import FileStorage, HostLog, finish_cleanup, json_copy, timed
 
@@ -1014,10 +1014,8 @@ class PluginHost(MigrationMixin):
                     else registration.implementation
                 )
                 if point == "transcriber":
-                    audio, language, max_seconds, cancel = args
-                    result = function(
-                        audio, language=language, max_seconds=max_seconds, cancel=cancel
-                    )
+                    audio, *options = args
+                    result = function(audio, **transcriber_options(runtime.manifest, *options))
                 else:
                     result = function(*args)
                 if (

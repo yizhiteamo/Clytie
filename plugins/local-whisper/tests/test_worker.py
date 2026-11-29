@@ -57,7 +57,8 @@ def test_model_path_validation_and_local_loading(tmp_path):
 
 @pytest.mark.parametrize("language,detected", [(None, "zh"), (None, "en"), ("zh", "zh")])
 @pytest.mark.parametrize("silence", [False, True])
-def test_worker_filters_noise_preserves_words_and_language(language, detected, silence):
+@pytest.mark.parametrize("hints", [[], ["虚构词甲", "虚构词乙"]])
+def test_worker_filters_noise_preserves_words_and_language(language, detected, silence, hints):
     worker = module("worker")
     marker = "fictional phrase"
 
@@ -73,14 +74,16 @@ def test_worker_filters_noise_preserves_words_and_language(language, detected, s
             assert options["language"] == detected
             assert options["vad_filter"] and not options["condition_on_previous_text"]
             assert options["initial_prompt"] == (
-                worker.CHINESE_PROMPT if detected == "zh" else None
+                (worker.CHINESE_PROMPT + ("可能提到：虚构词甲、虚构词乙。" if hints else ""))
+                if detected == "zh"
+                else ("虚构词甲, 虚构词乙" if hints else None)
             )
-            segments = [SimpleNamespace(text="fictional noise", no_speech_prob=0.99)]
+            segments = [SimpleNamespace(text="虚构词甲", no_speech_prob=0.99)]
             if not silence:
                 segments.append(SimpleNamespace(text=marker, no_speech_prob=0.1))
             return iter(segments), SimpleNamespace(duration=2.5, language=detected)
 
-    result = worker.transcribe(Model(), decode, b"sample", language, 60)
+    result = worker.transcribe(Model(), decode, b"sample", language, 60, hints)
     assert result == {
         "text": "" if silence else marker,
         "duration_s": 2.5,
@@ -117,6 +120,7 @@ def test_offline_worker_stream(
     monkeypatch, tmp_path, gpu_count, expected_device, expected_precision, preload
 ):
     calls = []
+    worker = module("worker")
 
     class FakeModel(ModelShape):
         def __init__(self, path, **options):
@@ -129,6 +133,9 @@ def test_offline_worker_stream(
             calls.append("load")
 
         def transcribe(self, samples, **options):
+            assert options["initial_prompt"] == (
+                "TestFern, ExampleElm" if samples == b"abc" else worker.CHINESE_PROMPT
+            )
             calls.append(samples)
             return [], SimpleNamespace(duration=1.0, language=options["language"])
 
@@ -144,8 +151,8 @@ def test_offline_worker_stream(
                 assert calls == (["load"] if preload else [])
 
     output = Output()
-    requests = b'{"size": 3, "language": "en", "max_seconds": 60}\nabc{"size": 3, "language": "zh", "max_seconds": 60}\ndef'
-    module("worker").serve(
+    requests = b'{"size": 3, "language": "en", "max_seconds": 60, "hints":["TestFern","ExampleElm"]}\nabc{"size": 3, "language": "zh", "max_seconds": 60}\ndef'
+    worker.serve(
         io.BytesIO(requests),
         output,
         model_path=tmp_path,

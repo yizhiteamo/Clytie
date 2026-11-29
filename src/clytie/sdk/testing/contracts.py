@@ -225,10 +225,17 @@ async def assert_model_contract(model: Any, request: ModelRequest) -> None:
 
 
 async def assert_transcriber_contract(
-    transcriber: Transcriber, audio: MediaContent, *, language: str | None = None
+    transcriber: Transcriber,
+    audio: MediaContent,
+    *,
+    language: str | None = None,
+    hints: list[str] | None = None,
 ) -> None:
     async def run(cancel):
-        return await transcriber.transcribe(audio, language=language, max_seconds=60, cancel=cancel)
+        options = {"hints": list(hints)} if hints is not None else {}
+        return await transcriber.transcribe(
+            audio, language=language, max_seconds=60, cancel=cancel, **options
+        )
 
     result = await run(CancelToken())
     assert isinstance(result, Transcript)

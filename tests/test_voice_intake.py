@@ -9,6 +9,7 @@ import pytest
 from clytie.kernel.ledger import encode
 from clytie.kernel.migration import LedgerRuntime
 from clytie.sdk import AudioTooLong, MediaTooLarge, Transcript
+from clytie.sdk.behavior import Skip
 from clytie.sdk.types import AudioPart, MediaContent
 
 from .test_agent import event, finish, make_agent
@@ -97,7 +98,7 @@ async def test_audio_limits_and_failures_continue_attention(
         }.get(case, b"\xff\xfb\x90\x64" + bytes(413))
         return MediaContent(data=data, media_type="application/octet-stream")
 
-    async def transcribe(audio, language, maximum, cancel):
+    async def transcribe(audio, language, maximum, cancel, hints):
         invocations.append(audio.media_type)
         assert maximum == 5 and language is None
         if case == "decoded_too_long":
@@ -182,7 +183,7 @@ async def test_audio_pending_releases_feed_and_preserves_conversation_order(tmp_
     async def fetch(part, cancel, *, max_bytes):
         return MediaContent(data=pcm(1), media_type="audio/ogg")
 
-    async def transcribe(audio, language, maximum, cancel):
+    async def transcribe(audio, language, maximum, cancel, hints):
         assert (audio.media_type, language) == ("audio/wav", "zh")
         await pending.wait()
         return Transcript(text="fictional transcript")
@@ -225,7 +226,7 @@ async def test_audio_deadline_discards_late_text_and_continues_message(tmp_path,
     async def fetch(part, cancel, *, max_bytes):
         return MediaContent(data=pcm(1), media_type="audio/wav")
 
-    async def transcribe(audio, language, maximum, cancel):
+    async def transcribe(audio, language, maximum, cancel, hints):
         recognizing.set()
         try:
             await late.wait()
@@ -265,7 +266,7 @@ async def test_audio_two_downloads_and_single_fifo_transcriber(tmp_path, monkeyp
         active_fetch -= 1
         return MediaContent(data=pcm(1) + r.encode(), media_type="audio/ogg")
 
-    async def transcribe(audio, language, maximum, cancel):
+    async def transcribe(audio, language, maximum, cancel, hints):
         nonlocal active_decode
         r = audio.data[len(pcm(1)) :].decode()
         active_decode += 1
@@ -385,3 +386,44 @@ async def test_voice_shutdown_releases_waiters_without_new_attention(tmp_path, m
     assert [media(agent, incoming, i)["status"] for i in range(3)] == ["failed"] * 3
     assert agent.ledger.get("inbound", incoming.event_id)["reason"] == "shutting_down"
     await finish(agent)
+
+
+async def test_same_ordered_voice_hints_in_private_and_group(tmp_path, monkeypatch):
+    agent, channel, _ = await make_agent(
+        tmp_path,
+        changes={
+            "names": {
+                "internal": " 云杉 ",
+                "external": {"public_group": "EchoFern", "owner_private": "琥珀"},
+            },
+            "audio": {
+                "transcriber": "fictional-transcriber",
+                "hints": ["ECHOFERN", "  星屿 ", "云杉", " "],
+            },
+        },
+    )
+    seen = []
+
+    async def fetch(part, cancel, *, max_bytes):
+        return MediaContent(data=pcm(1), media_type="audio/wav")
+
+    async def recognize(audio, language, maximum, cancel, hints):
+        seen.append(list(hints))
+        return Transcript(text="fictional")
+
+    setup_audio(agent, channel, monkeypatch, fetch, recognize)
+    behavior = agent.host.behavior
+
+    async def skip_reply(cid, phase, arg, **kwargs):
+        if phase == "attention":
+            return Skip()
+        return await behavior(cid, phase, arg, **kwargs)
+
+    monkeypatch.setattr(agent.host, "behavior", skip_reply)
+    try:
+        for scene, role in [("owner_private", "owner"), ("public_group", "member")]:
+            await agent.receive(voice(agent, scene=scene, role=role))
+            await agent.drain()
+        assert seen == [["云杉", "EchoFern", "琥珀", "星屿"]] * 2
+    finally:
+        await finish(agent)
