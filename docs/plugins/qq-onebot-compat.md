@@ -105,14 +105,16 @@ OneBot v11 标准没有规定表情回应、`file` 和 `mface` 消息段，也�
 供本体转写语音（voice-spec §3）。QQ 语音是 SILK 格式，转写插件读不了，所以由协议端转成普通音频格式。下面的动作在 OneBot v11 标准之外，按第 1 节在真实核对中确认；不一致时先改本节，再改代码。
 
 - 插件配置 `inbound_audio`，默认 `false`。为 `false` 时 `supports_audio_fetch = false`，不发送下面的动作。
-- 入站 `record` 段的 `raw_ref` 改为这个段的 `data` 按 JSON 序列化得到的字符串，规则同第 3 节（键排序、UTF-8、不超过 4 KB）。取文件时从中读取 `file`。旧数据中的 `raw_ref` 是普通字符串时，把它当作 `file`。
+- 入站 `record` 段的 `raw_ref` 改为这个段的 `data` 按 JSON 序列化得到的字符串，规则同第 3 节（键排序、UTF-8、不超过 4 KB）。取文件时从中读取 `file`。旧数据中的 `raw_ref` 是普通字符串（下载地址）时按 `unsupported` 处理，不发送请求：地址不能当作 `file`，直接下载得到的也不是可用的音频（2026-11-29 真实核对）。
 - 依据（2026-11-29 查阅）：NapCat 公开接口文档中的 `get_record`。请求：`{"action": "get_record", "params": {"file": "<段中的 file>", "out_format": "<格式>"}, "echo": ...}`。返回的 `data` 中有本机路径 `file`、下载地址 `url`，可能还有 base64 内容。协议端转换格式依赖 ffmpeg。
-- `out_format` 先用 `mp3`，真实核对时确认能转出、文件头正确。
-- 返回的内容按以下顺序取第一种可用的，**实际用哪一种由真实核对确定并写回本节**：
-  1. 返回中直接带的 base64 内容；
-  2. `url`：规则同看图（vision-spec §3.4），只允许 `inbound_media.allowed_hosts` 中的主机，不跟随重定向，不带凭据；
-  3. 本机路径 `file`：只在协议端和伴侣在同一台电脑上时可用，并且只能读插件配置 `inbound_audio_dir` 指定的目录之内的文件（按真实路径判断，不跟随指向目录外的链接）。这个目录由用户确认后写进私有配置，默认为空，即不读本机文件。
+- `out_format` 用 `mp3`。
+- **只用返回中的 base64 内容**，解码后核对文件头。不读返回的本机路径 `file`，不用返回的 `url`，也不从入站段的 `url` 直接下载。
+- 2026-11-29 测试群真实核对：
+  - 入站 `record` 段的 `data` 有 `file`、`file_size`、`path`、`url`，没有 `file_id`；
+  - 用 `data.file` 调用 `get_record`（`mp3`）一次成功，约 140 毫秒，协议端已能转换，没有提示缺少 ffmpeg；返回 `base64`、`file`、`file_name`、`file_size`、`url`，base64 解码后是 MP3，与协议端本机文件字节数相同；
+  - 把下载地址当作 `file` 时返回失败（`retcode = 1200`，找不到文件）；直接下载入站段的 `url` 得到的内容既不是 SILK，也不是 MP3 或 WAV。
+- base64 内容经 WebSocket 传回，体积约为音频的 4/3 倍。连接的单条消息上限要能容纳 `audio.max_bytes` 的 base64，插件配置 `ws_max_message_bytes` 默认 16 MB；不能让超大的回包导致整个连接断开。
 - 大小上限与本体相同（voice-spec §3.2）；单次请求最多等 10 秒。超时、`status` 不是 `ok`、内容为空、文件头不是 WAV、MP3、OGG 之一，都按失败处理，不重试。
 - 只记动作名、结果类别和字节数，不记文件名、路径、地址和内容。
 - 私聊和群的语音都按本节处理。
-- 测试：配置为 `false` 时不请求；请求格式；三种取法各自的成功和失败；`url` 主机不在列表、重定向；本机路径在目录之外、链接指向目录之外；超时；文件头不对；旧数据的 `raw_ref`；日志中没有文件名和路径。
+- 测试：配置为 `false` 时不请求；请求格式（`file` 取自 `raw_ref` 中的 `data.file`，`out_format` 为 `mp3`）；base64 解码成功、缺少 base64、base64 无效、文件头不对、超过大小上限；返回中的本机路径和 `url` 不被使用；超时；旧数据的 `raw_ref` 不发请求；连接的单条消息上限；日志中没有文件名、路径和地址。
