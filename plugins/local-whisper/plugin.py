@@ -14,6 +14,7 @@ class Plugin:
     def __init__(self):
         self._worker = None
         self._startup = None
+        self._reply = None
         self._status = "stopped"
         self._lock = asyncio.Lock()
         self._jobs = set()
@@ -49,6 +50,7 @@ class Plugin:
             value = json.loads(line) if line else {}
             if value.get("ready") is True and value.get("device") in ("cpu", "cuda"):
                 self._status = "ready"
+                self._reply = asyncio.create_task(self._read_reply(worker))
                 self.ctx.log.info("whisper.ready", model=self.model, device=value["device"])
             elif value.get("error") in ("dependency_missing", "model_unavailable"):
                 self._status = value["error"]
@@ -58,22 +60,47 @@ class Plugin:
             self._status = "worker_exited"
         await self.ctx.state.set({"status": self._status})
 
-    async def _release(self):
-        if self._startup is not None:
-            self._startup.cancel()
-            await asyncio.gather(self._startup, return_exceptions=True)
-            self._startup = None
-        worker, self._worker = self._worker, None
-        if worker is not None:
-            await worker.stop(timeout_s=0.1)
+    async def _read_reply(self, worker):
+        # Keep one read pending even between requests, so an idle exit wakes the plugin.
+        try:
+            line = await worker.read_line(CancelToken())
+        except Exception:
+            line = None
+        if not line and self._status == "ready" and self._worker is worker:
+            self._schedule_restart()
+        return line
+
+    def _schedule_restart(self):
+        self._status = "loading"
+        self._startup = asyncio.create_task(self._restart())
+
+    async def _restart(self):
+        try:
+            await self._close_worker()
+            await self._launch()
+        except Exception:
+            self._status = "worker_exited"
+            await self.ctx.state.set({"status": self._status})
+
+    async def _close_worker(self):
+        if self._reply is not None:
+            self._reply.cancel()
+            await asyncio.gather(self._reply, return_exceptions=True)
+            self._reply = None
+        if self._worker is not None:
+            await self._worker.stop(timeout_s=0.1)
+            self._worker = None
 
     async def stop(self):
         self._status = "stopped"
-        jobs = tuple(self._jobs)
+        jobs = list(self._jobs)
+        if self._startup is not None:
+            jobs.append(self._startup)
         for job in jobs:
             job.cancel()
         await asyncio.gather(*jobs, return_exceptions=True)
-        await self._release()
+        self._startup = None
+        await self._close_worker()
 
     async def transcribe(self, audio, *, language, max_seconds, cancel):
         cancel.raise_if_cancelled()
@@ -93,27 +120,28 @@ class Plugin:
     async def _transcribe(self, audio, language, max_seconds, cancel):
         async with self._lock:
             cancel.raise_if_cancelled()
-            if self._status in ("dependency_missing", "model_unavailable", "stopped"):
-                raise PluginUnavailable(self._status)
-            if self._status == "loading":
-                raise PluginUnavailable("loading")
-            if (
-                self._worker is None
-                or self._status == "worker_exited"
-                or self._worker.returncode is not None
+            worker = self._worker
+            if self._status in ("dependency_missing", "model_unavailable"):
+                reason = self._status
+                if worker is not None and worker.returncode is not None:
+                    self._schedule_restart()
+                raise PluginUnavailable(reason)
+            if self._status == "worker_exited" or (
+                self._status == "ready" and worker.returncode is not None
             ):
-                await self._release()
-                await self._launch()
+                self._schedule_restart()
             if self._status != "ready":
                 raise PluginUnavailable(self._status)
-            worker = self._worker
+            reply = self._reply
             started = self.ctx.clock.monotonic()
             try:
                 header = {"size": len(audio.data), "language": language, "max_seconds": max_seconds}
                 await worker.write(json.dumps(header, allow_nan=False).encode() + b"\n")
                 await worker.write(audio.data)
-                line = await worker.read_line(cancel)
+                line = await asyncio.shield(reply)
                 value = json.loads(line) if line else {}
+                if value.get("error") != "model_unavailable" and line:
+                    self._reply = asyncio.create_task(self._read_reply(worker))
                 if value.get("error") == "too_long":
                     raise AudioTooLong(value["duration_s"])
                 if value.get("error") == "model_unavailable":
@@ -125,10 +153,8 @@ class Plugin:
                 raise
             except (Exception, asyncio.CancelledError) as exc:
                 # 只要这一条的协议未完成，就停止进程，防止迟到的转写被下一条误收。
-                if self._status != "stopped":
-                    self._status = "worker_exited"
-                    await self._release()
-                    await self.ctx.state.set({"status": self._status})
+                if self._worker is worker and self._status == "ready":
+                    self._schedule_restart()
                 if isinstance(exc, asyncio.CancelledError):
                     raise
                 raise RuntimeError("transcription_failed") from None

@@ -5,7 +5,7 @@
 ## 安装
 
 1. 在运行伴侣的 Python 环境中，从仓库根目录执行 `python -m pip install -r plugins/local-whisper/requirements.txt`。使用 NVIDIA 显卡时，还需安装与所选 CTranslate2 版本匹配的显卡库。[faster-whisper 安装说明](https://github.com/SYSTRAN/faster-whisper#requirements)
-2. 手动下载 CTranslate2 格式的模型。推荐使用约 1.6 GB 的多语言 `large-v3-turbo`。下载模型文件、词表、分词器和配置，保留原有文件名。复制到 `CLYTIE_HOME` 下的 `companions/<companion-id>/plugin-data/local-whisper/models/large-v3-turbo/`。插件只从这个本地目录加载。CPU 环境也可手动安装较小的多语言模型。[large-v3-turbo 文件列表](https://huggingface.co/dropbox-dash/faster-whisper-large-v3-turbo/tree/main)
+2. 手动下载 CTranslate2 格式的模型。推荐使用约 1.6 GB 的多语言 `large-v3-turbo`。下载以下五个文件并保留原名：`model.bin`、`config.json`、`preprocessor_config.json`、`tokenizer.json`、`vocabulary.json`。这个模型缺少 `preprocessor_config.json` 时会报 `model_unavailable`。将文件复制到 `CLYTIE_HOME` 下的 `companions/<companion-id>/plugin-data/local-whisper/models/large-v3-turbo/`。插件只从这个本地目录加载。CPU 环境也可手动安装较小的多语言模型。[large-v3-turbo 文件列表](https://huggingface.co/dropbox-dash/faster-whisper-large-v3-turbo/tree/main)
 3. 在伴侣中启用此插件，设置 `audio.transcriber: local-whisper`。主要用于中文的伴侣可设置 `audio.language: zh`，留空时由插件识别语言。使用 qq-onebot 时还需打开相应平台单元的 `inbound_audio`。
 
 ## 插件配置
@@ -15,6 +15,6 @@
 | `model` | `models/` 下的子目录名，默认 `large-v3-turbo`。 |
 | `device` | `auto`（默认）优先使用可见的 CUDA 设备，也可指定 `cuda` 或 `cpu`。 |
 | `compute_type` | 默认显卡使用 `float16`，CPU 使用 `int8`。显式设置的精度会传给 CTranslate2。 |
-| `preload` | 默认 `true`，伴侣启动时加载模型。设为 `false` 时，第一条语音需等待模型加载。 |
+| `preload` | 默认 `true`，伴侣启动时加载模型。设为 `false` 时，模型在第一条语音到达时才加载，加载时间计入 `audio.timeout_s`，超时后这条语音按“没听清”处理。建议保持 `true`。 |
 
 缺依赖时状态码为 `dependency_missing`。模型目录缺失或文件不完整时分别为 `model_missing`、`model_incomplete`。修复依赖或文件后重新启用插件。指定设备或精度不可用时，检查显卡库、可用显存及插件配置。

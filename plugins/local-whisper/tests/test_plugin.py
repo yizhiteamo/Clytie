@@ -121,12 +121,13 @@ async def test_one_request_at_a_time_crash_restarts_next_request_and_safe_log(in
         worker.lines.put_nowait(None)
         with pytest.raises(RuntimeError, match="^transcription_failed$"):
             await second
-        with pytest.raises(PluginUnavailable) as restarting:
-            await listen(plugin)
-        assert restarting.value.code == "loading"
+        await ctx.clock.drain()
+        assert len(ctx.subprocess.handles) == 2
         replacement = ctx.subprocess.handles[1]
         replacement.send(ready=True, device="cpu")
         await ctx.clock.drain()
+        replacement.send(result={"text": "fictional replacement", "duration_s": 1.0})
+        assert (await listen(plugin)).text == "fictional replacement"
         replacement.send(error="too_long", duration_s=7.0)
         with pytest.raises(AudioTooLong) as over:
             await listen(plugin)
@@ -152,5 +153,57 @@ async def test_cancelled_request_cannot_contaminate_next_reply(instance):
     token.cancel()
     with pytest.raises(asyncio.CancelledError):
         await running
-    assert worker.returncode is not None
+    await ctx.clock.drain()
+    assert worker.returncode is not None and len(ctx.subprocess.handles) == 2
+    with pytest.raises(PluginUnavailable) as loading:
+        await listen(plugin)
+    assert loading.value.code == "loading"
+    replacement = ctx.subprocess.handles[1]
+    replacement.send(ready=True, device="cpu")
+    await ctx.clock.drain()
+    worker.send(result={"text": "fictional stale result"})
+    replacement.send(result={"text": "fictional new result"})
+    assert (await listen(plugin)).text == "fictional new result"
     await plugin.stop()
+
+
+@pytest.mark.parametrize("error", [None, "dependency_missing", "model_unavailable"])
+async def test_loading_exit_waits_for_request_to_restart(instance, error):
+    ctx, plugin = instance
+    await plugin.start(ctx)
+    try:
+        worker = ctx.subprocess.handles[0]
+        if error:
+            worker.send(error=error)
+        worker.returncode = 1
+        worker.lines.put_nowait(None)
+        await ctx.clock.drain()
+        assert len(ctx.subprocess.handles) == 1
+        assert ctx.state.snapshot.states["local-whisper"]["status"] == (error or "worker_exited")
+        with pytest.raises(PluginUnavailable):
+            await listen(plugin)
+        await ctx.clock.drain()
+        assert len(ctx.subprocess.handles) == 2
+    finally:
+        await plugin.stop()
+
+
+async def test_ready_worker_exits_while_idle_and_stop_does_not_restart(instance):
+    ctx, plugin = instance
+    await plugin.start(ctx)
+    try:
+        first = ctx.subprocess.handles[0]
+        first.send(ready=True, device="cpu")
+        await ctx.clock.drain()
+        first.returncode = 1
+        first.lines.put_nowait(None)
+        await ctx.clock.drain()
+        assert len(ctx.subprocess.handles) == 2
+        second = ctx.subprocess.handles[1]
+        second.send(ready=True, device="cpu")
+        await ctx.clock.drain()
+    finally:
+        await plugin.stop()
+    await ctx.clock.drain()
+    assert len(ctx.subprocess.handles) == 2
+    assert all(worker.returncode is not None for worker in ctx.subprocess.handles)
