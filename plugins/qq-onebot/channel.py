@@ -5,7 +5,7 @@ import json
 from collections import OrderedDict
 from urllib.parse import urlsplit
 
-from clytie.sdk import CancelToken, ChannelUnavailable, CredentialUnavailable
+from clytie.sdk import Cancelled, CancelToken, ChannelUnavailable, CredentialUnavailable
 from clytie.sdk.immutable import thaw
 from clytie.sdk.types import ChannelFeatures, ChannelState, ErrorInfo, MediaContent, Receipt
 
@@ -347,13 +347,13 @@ class OneBotChannel:
             != conversation_id
         ):
             return None
-        data = await self._member_info(group, account, self._cancel)
+        data = await self._member_info(group, account, self._cancel, no_cache=True)
         return True if data is not None else None
 
-    async def _member_info(self, group, account, cancel, *, timeout_s=None):
+    async def _member_info(self, group, account, cancel, *, no_cache, timeout_s=None):
         result = await self._request(
             "get_group_member_info",
-            {"group_id": group, "user_id": account, "no_cache": True},
+            {"group_id": group, "user_id": account, "no_cache": no_cache},
             cancel,
             timeout_s=timeout_s,
         )
@@ -382,7 +382,11 @@ class OneBotChannel:
         if key in cache:
             return cache[key][1]
         revision = self._membership_revision
-        data = await self._member_info(group, account, cancel, timeout_s=1)
+        try:
+            data = await self._member_info(group, account, cancel, no_cache=False, timeout_s=1)
+        except Cancelled:
+            # 由整条消息在全部查询退出后传播 SDK 取消，历史读取仍可返回已取得的行。
+            return None
         name = None
         if data is not None:
             for field in ("card", "nickname"):
@@ -402,9 +406,15 @@ class OneBotChannel:
     async def _with_mention_names(self, event, group, accounts, cancel):
         if not accounts:
             return event
+        unique = list(dict.fromkeys(accounts.values()))
+        names = await asyncio.gather(
+            *(self._mention_name(group, account, cancel) for account in unique)
+        )
+        cancel.raise_if_cancelled()
+        by_account = dict(zip(unique, names))
         parts = list(event.message.parts)
         for index, account in accounts.items():
-            name = await self._mention_name(group, account, cancel)
+            name = by_account[account]
             if name is not None:
                 parts[index] = parts[index].model_copy(update={"display_name": name})
         message = event.message.model_copy(update={"parts": parts})

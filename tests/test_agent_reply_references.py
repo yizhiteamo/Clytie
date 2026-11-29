@@ -154,6 +154,72 @@ async def test_adopted_prewrite_uses_its_own_numbered_projection(tmp_path, selec
         await finish(agent)
 
 
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "[回复#{n}]",
+        "[回复  #{n}]",
+        "【回复 #{n}】",
+        "[回复 ＃{n}]",
+        "[回复：#{n}]",
+        "【　回复 : ＃{n}　】",
+        "[回复 #{n}]",
+    ],
+)
+async def test_group_reply_marker_variants_select_only_at_start_and_stay_out_of_history(
+    tmp_path, marker
+):
+    agent, channel, model = await timing_agent(tmp_path)
+    try:
+        await enable(agent.host, "reply-form")
+        seen = capture_drafts(agent)
+        earlier = group(agent, "fictional earlier", actor="peer")
+        history(agent, earlier)
+        for leading in (True, False):
+
+            async def respond(request, token):
+                mark = marker.format(n=label(request, "fictional earlier"))
+                later = f"[回复 #{label(request, current_text)}]"
+                text = f"{mark} {later} fictional first" if leading else f"fictional{mark} second"
+                return ModelTurn(text=f" \n{text}[#2]", finish="stop", usage={})
+
+            model.turns.append(respond)
+            current_text = f"fictional current {leading}"
+            current = group(agent, current_text, mention=True)
+            await agent.receive(current)
+            await draft(agent, current).task
+            await agent.clock.advance_and_drain(3)
+            await agent.drain()
+            assert seen[-1].focus == (earlier.message.ref if leading else current.message.ref)
+            assert channel.sent[-1].target == (earlier.message.ref if leading else None)
+            assert text_parts(channel.sent[-1].parts) == (
+                "fictional first" if leading else "fictional second"
+            )
+
+        last = group(agent, "fictional last", mention=True)
+        await agent.receive(last)
+        await draft(agent, last).task
+        assert [
+            text_parts(m.parts) for m in model.requests[-1].messages if m.role == "assistant"
+        ] == [
+            "fictional first",
+            "fictional second",
+        ]
+    finally:
+        await finish(agent)
+
+
+def test_reply_markers_alone_produce_empty_text_and_only_first_can_select_focus():
+    assert reply_references.parse_reply("\n【 ＃1 】 [回复：#2]  ", "original", {"2": "other"}) == (
+        "",
+        "original",
+    )
+    assert reply_references.parse_reply(" 【回复：＃2】 [#1]\n", "original", {"2": "other"}) == (
+        "",
+        "other",
+    )
+
+
 async def test_only_history_labels_fitting_both_budgets_can_be_selected(tmp_path):
     agent, _, model = await make_agent(tmp_path)
     try:

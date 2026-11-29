@@ -1115,6 +1115,26 @@ async def test_group_mentions_use_verified_member_info(tmp_path, reply, name):
         await channel.close()
 
 
+async def test_mention_name_allows_cached_info_but_membership_requires_fresh_info(tmp_path):
+    from clytie.sdk.types import Actor
+
+    ctx, channel, wire = make(tmp_path, Protocol(reply=member_info()))
+    ctx.identity.actors["1000000002"] = Actor(
+        actor_id="owner", role="owner", channel_id="qq-onebot"
+    )
+    await channel.connect()
+    try:
+        wire.messages.put_nowait(json.dumps(mention_message(1000000002)))
+        assert (await anext(channel.events())).message.parts[0].display_name == "fictional-card"
+        assert await channel.is_member("test_group", "owner") is True
+        assert [a["params"] for a in wire.actions if a["action"] == "get_group_member_info"] == [
+            {"group_id": "1000000003", "user_id": "1000000002", "no_cache": allow_fresh_only}
+            for allow_fresh_only in (False, True)
+        ]
+    finally:
+        await channel.close()
+
+
 @pytest.mark.parametrize(
     "kind,account", [("private", 1000000002), ("group", 1000000001), ("group", "all")]
 )
@@ -1172,23 +1192,28 @@ async def test_group_mention_cache_is_scoped_expires_and_clears_on_notice(tmp_pa
         await channel.close()
 
 
-async def test_mention_timeout_delivers_in_order_after_one_second(tmp_path):
+async def test_three_uncached_mentions_time_out_together_and_deliver_in_order_after_one_second(
+    tmp_path,
+):
     ctx, channel, wire = make(tmp_path, Protocol(reply="silence"))
     await channel.connect()
     stream = channel.events()
     pending = asyncio.create_task(anext(stream))
     try:
-        wire.messages.put_nowait(json.dumps(mention_message(1000000002)))
+        accounts = [1000000002, 1000000004, 1000000002, 1000000005]
+        wire.messages.put_nowait(json.dumps(mention_message(*accounts)))
         wire.messages.put_nowait(json.dumps(message(2)))
         await ctx.clock.advance_and_drain(0.99)
         assert not pending.done()
         await ctx.clock.advance_and_drain(0.01)
         assert pending.done()
         event = pending.result()
-        assert event.message.parts[0].display_name is None
+        assert [part.display_name for part in event.message.parts] == [None] * len(accounts)
         assert event.message.ref.platform_message_id == "1"
         assert (await anext(stream)).message.ref.platform_message_id == "2"
-        assert [a["action"] for a in wire.actions[1:]] == ["get_group_member_info"]
+        assert sorted(a["params"]["user_id"] for a in wire.actions[1:]) == sorted(
+            {str(account) for account in accounts}
+        )
     finally:
         pending.cancel()
         await asyncio.gather(pending, return_exceptions=True)
