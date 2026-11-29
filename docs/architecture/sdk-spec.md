@@ -641,7 +641,7 @@ backup.snapshot 的 capture 不得重入被捕获屏障暂停的本体存储队�
 - 新增扩展点 `transcriber`：`async transcribe(audio: MediaContent, *, language: str | None, max_seconds: float, cancel) -> Transcript`，时长超过 `max_seconds` 时在识别之前抛新增的 `AudioTooLong`。`Transcript`：`text: str`、`language: str?`、`duration_s: float?`、`no_speech: bool = False`。每个插件最多一个，清单编码为 `"transcriber": {"factory": "create_transcriber"}`（voice-spec §4）。
 - 新增字段有默认值，已有插件不用修改。决策记录见 ADR 0046。
 
-### SDK 0.26 转写提示词（B12a，草案 2026-11-29）
+### SDK 0.26 转写提示词（B12a，2026-11-29）
 
 - `transcribe` 新增关键字参数 `hints: list[str] = []`：这条语音里可能说到的词，转写插件可以用来提高识别率，也可以不用（voice-spec §4.1）。
 - 本体只对声明 SDK 0.26 及以上的转写插件传这个参数，旧插件不用修改。决策记录见 ADR 0046 第 8 项。

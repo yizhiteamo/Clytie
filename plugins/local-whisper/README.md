@@ -5,7 +5,9 @@
 ## 安装
 
 1. 在运行伴侣的 Python 环境中，从仓库根目录执行 `python -m pip install -r plugins/local-whisper/requirements.txt`。使用 NVIDIA 显卡时，还需安装与所选 CTranslate2 版本匹配的显卡库。[faster-whisper 安装说明](https://github.com/SYSTRAN/faster-whisper#requirements)
-2. 手动下载 CTranslate2 格式的模型。推荐使用约 1.6 GB 的多语言 `large-v3-turbo`。下载以下五个文件并保留原名：`model.bin`、`config.json`、`preprocessor_config.json`、`tokenizer.json`、`vocabulary.json`。这个模型缺少 `preprocessor_config.json` 时会报 `model_unavailable`。将文件复制到 `CLYTIE_HOME` 下的 `companions/<companion-id>/plugin-data/local-whisper/models/large-v3-turbo/`。插件只从这个本地目录加载。CPU 环境也可手动安装较小的多语言模型。[large-v3-turbo 文件列表](https://huggingface.co/dropbox-dash/faster-whisper-large-v3-turbo/tree/main)
+2. 手动下载 CTranslate2 格式的模型。默认使用约 1.6 GB 的多语言 `large-v3-turbo`。下载以下五个文件并保留原名：`model.bin`、`config.json`、`preprocessor_config.json`、`tokenizer.json`、`vocabulary.json`。这个模型缺少 `preprocessor_config.json` 时会报 `model_unavailable`。将文件复制到 `CLYTIE_HOME` 下的 `companions/<companion-id>/plugin-data/local-whisper/models/large-v3-turbo/`。插件只从这个本地目录加载。CPU 环境也可手动安装较小的多语言模型。[large-v3-turbo 文件列表](https://huggingface.co/dropbox-dash/faster-whisper-large-v3-turbo/tree/main)
+
+   **中文和手机录的语音推荐 `large-v3`**（约 3 GB）。实测中，手机录音经过聊天平台压缩后，`large-v3-turbo` 会把名字写成读音相近的其他字；`large-v3` 加上名字提示能写对。在显卡上每条约 1–1.5 秒。文件名和上面相同，放到 `models/large-v3/`，再把插件配置的 `model` 设为 `large-v3`。[large-v3 文件列表](https://huggingface.co/Systran/faster-whisper-large-v3/tree/main)
 3. 在伴侣中启用此插件，设置 `audio.transcriber: local-whisper`。主要用于中文的伴侣可设置 `audio.language: zh`，留空时由插件识别语言。使用 qq-onebot 时还需打开相应平台单元的 `inbound_audio`。
 
 伴侣可在 `audio.hints` 中添加常用词。插件按识别语言把这些词和伴侣的名字加入转写提示。
