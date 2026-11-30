@@ -58,7 +58,7 @@ def layout(history, batch, start, preceding, group):
 
 def render_window(history, batch, *, group, number, limits, refs, images, catch_up):
     maximum = limits.get("max_messages", 100)
-    step = limits.get("history_step", 20)
+    step = limits.get("history_step", min(20, maximum))
     single = limits.get("max_single_message_chars", 2000)
     budget = limits.get("max_chars", 20_000)
     start = aligned_drop(len(history) - maximum, step)
@@ -92,10 +92,11 @@ def render_window(history, batch, *, group, number, limits, refs, images, catch_
     positions = {}
     tail_length = 0
     refs.clear()
+    boundary = next((line for line in reversed(ordered) if line.role != "assistant"), None)
     for line in ordered:
         lead = prefix(line)
         text = lead + line.body
-        head = chat(line.role, text[:single])
+        head = chat(line.role, text[:single], breakpoint=line is boundary)
         positions[line.key] = len(messages) + 1
         messages.append(head)
         if line.author:
@@ -134,14 +135,6 @@ def render_window(history, batch, *, group, number, limits, refs, images, catch_
             tails.append(heading + tail)
             tail_length = start_at + len(tail)
     if tails:
-        # Mark the actual stable boundary, even for an interleaved group batch.
-        marked = messages[-1].model_copy(update={"cache_breakpoint": True})
-        if images:
-            images.positions = [
-                (marked if message is messages[-1] else message, offsets)
-                for message, offsets in images.positions
-            ]
-        messages[-1] = marked
         continuation = chat("user", "\n".join(tails))
         messages.append(continuation)
         if images:

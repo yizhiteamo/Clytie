@@ -8,6 +8,7 @@ from clytie.agent.reply_window import Line, render_window
 from clytie.config import load_home
 
 from .test_config import make_home, write_yaml
+from .test_prompt_prefix import assert_prefix
 
 
 @pytest.mark.parametrize("step", [1, 20])
@@ -48,6 +49,44 @@ def test_segmented_history_char_budget_drops_whole_steps(step, expected):
     assert len(window.messages) == expected
 
 
+def test_short_history_uses_max_messages_as_implicit_step(tmp_path):
+    home, root, _, companion = make_home(tmp_path)
+    limits = {"max_messages": 10}
+    companion["context"] = limits
+    write_yaml(home / "companions/companion_a/companion.yaml", companion)
+    assert not load_home(home, repo_root=root).errors
+    rows = [Line(str(i), str(i), i, "user", str(i), None, None, []) for i in range(11)]
+    window = render_window(
+        rows,
+        [],
+        group=False,
+        number=False,
+        limits=limits,
+        refs={},
+        images=None,
+        catch_up=None,
+    )
+    assert [m.parts[0].text for m in window.messages] == ["10"]
+
+
+def test_long_group_continuation_after_assistant_marks_preceding_user():
+    current = Line("incoming", "1", 0, "user", "abcdefghijkl", None, None, [])
+    sent = Line("sent", "2", 1, "assistant", "answer", None, None, [])
+    window = render_window(
+        [sent],
+        [current],
+        group=True,
+        number=False,
+        limits={"max_single_message_chars": 8},
+        refs={},
+        images=None,
+        catch_up=None,
+    )
+    assert [m.role for m in window.messages] == ["user", "assistant", "user"]
+    assert [m.cache_breakpoint for m in window.messages] == [True, False, False]
+    assert "ijkl" in window.messages[-1].parts[0].text
+
+
 def test_history_step_cannot_exceed_max_messages(tmp_path):
     home, root, _, companion = make_home(tmp_path)
     companion["context"] = {"max_messages": 10, "history_step": 11}
@@ -73,9 +112,10 @@ async def test_main_reply_stable_prefix_order_and_breakpoints(tmp_path, scene):
         await agent.drain()
         first, second = model.requests
         boundary = next(i for i, m in enumerate(first.messages) if m.role == "user")
-        assert first.messages[: boundary + 1] == second.messages[: boundary + 1]
+        assert_prefix(first, second)
         assert [i for i, m in enumerate(first.messages) if m.cache_breakpoint] == [
             0,
+            boundary,
             len(first.messages) - 1,
         ]
         assert boundary == 1

@@ -5,6 +5,7 @@ from clytie.sdk.types import ImagePart, MediaContent, TextPart
 
 from .test_agent import event, finish, make_agent
 from .test_agent_placeholders import with_parts
+from .test_prompt_prefix import assert_prefix
 from .test_vision_image import encoded_image
 
 
@@ -120,7 +121,7 @@ async def test_attached_images_stay_at_first_occurrence_when_later_quoted(tmp_pa
                     for p in req.messages[current].parts
                 )
             if number < len(model.requests):
-                assert req.messages[: current + 1] == model.requests[number].messages[: current + 1]
+                assert_prefix(req, model.requests[number])
     finally:
         await finish(agent)
 

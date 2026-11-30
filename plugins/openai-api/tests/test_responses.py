@@ -518,3 +518,21 @@ def test_prompt_cache_off_preserves_original_wire_bytes(create, api):
     legacy_bytes = json.dumps(legacy, ensure_ascii=False).encode("utf-8")
     assert asyncio.run(model._body(original, CancelToken())) == legacy_bytes
     assert asyncio.run(model._body(cached, CancelToken())) == legacy_bytes
+
+
+def test_responses_ignores_assistant_breakpoint(create):
+    ctx, model = create(prompt_cache=True)
+    marked = ChatMessage(
+        role="assistant", parts=[TextPart(text="prior answer")], cache_breakpoint=True
+    )
+    req = sample_request(ctx.clock).model_copy(update={"messages": [marked]})
+    body = json.loads(asyncio.run(model._body(req, CancelToken())))
+    assert body["input"] == [{"role": "assistant", "content": "prior answer"}]
+
+
+@pytest.mark.parametrize("api", ["responses", "chat_completions"])
+def test_cache_enabled_without_tools_omits_tool_choice(create, api):
+    ctx, model = create(api=api, supports_tools=False, prompt_cache=True)
+    req = sample_request(ctx.clock).model_copy(update={"tools": [], "callable_tools": []})
+    body = json.loads(asyncio.run(model._body(req, CancelToken())))
+    assert "tools" not in body and "tool_choice" not in body

@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import pytest
 
+from clytie.agent.materials import NOTICE
 from clytie.agent.policy import text_parts
 from clytie.sdk import CancelToken, Transcript
 from clytie.sdk.behavior import Defer, Mode, Respond, Skip
@@ -29,7 +30,10 @@ def split_request(request):
     assert messages[0].role == "system"
     tail_at = next(i for i, m in enumerate(messages[1:], 1) if m.role == "system")
     assert tail_at > 1
-    assert all(m.role == "system" for m in messages[tail_at:])
+    assert all(
+        m.role == "system" or (m.role == "user" and text_parts(m.parts).startswith(NOTICE))
+        for m in messages[tail_at:]
+    )
     return messages[:tail_at], "\n".join(text_parts(m.parts) for m in messages[tail_at:])
 
 
@@ -48,15 +52,49 @@ def target_numbers(tail):
     return [int(n) for n in re.findall(r"\[#(\d+)\]", target)]
 
 
+def prefix_content(messages):
+    # The conversation breakpoint moves to the newest eligible message each round.
+    return [m.model_dump(exclude={"cache_breakpoint"}) for m in messages]
+
+
 def assert_prefix(first, second):
     prefix, _ = split_request(first)
-    assert list(second.messages[: len(prefix)]) == prefix
+    assert prefix_content(second.messages[: len(prefix)]) == prefix_content(prefix)
 
 
 async def ordinary(agent, incoming):
     await agent.receive(incoming)
     await agent.drain()
     agent.clock.advance(1)
+
+
+async def test_dialogue_breakpoint_precedes_retained_user_material(tmp_path):
+    from .test_agent_materials import ARTICLE, stored, tool_round
+
+    agent, _, model = await make_agent(tmp_path, tool_round("echo", {"text": "fictional"}))
+    try:
+        await stored(agent, ARTICLE)
+        for text in ("fictional first question", "fictional second question"):
+            await ordinary(agent, event(agent, text))
+        first, second = model.requests[-2:]
+        prefix, state = split_request(first)
+        assert ARTICLE["title"] in state
+        assert any(
+            m.role == "user" and ARTICLE["title"] in text_parts(m.parts)
+            for m in first.messages[len(prefix) :]
+        )
+        assert prefix[-1].role == "user" and "fictional first question" in text_parts(
+            prefix[-1].parts
+        )
+        assert prefix[-1].cache_breakpoint
+        assert_prefix(first, second)
+        assert [i for i, m in enumerate(first.messages) if m.cache_breakpoint] == [
+            0,
+            len(prefix) - 1,
+            len(first.messages) - 1,
+        ]
+    finally:
+        await finish(agent)
 
 
 async def test_main_reply_orders_active_state_and_target_after_chat(tmp_path, monkeypatch):
@@ -99,6 +137,7 @@ async def test_main_reply_orders_active_state_and_target_after_chat(tmp_path, mo
         assert offsets == sorted(offsets)
         assert [i for i, m in enumerate(request.messages) if m.cache_breakpoint] == [
             0,
+            len(prefix) - 1,
             len(request.messages) - 1,
         ]
     finally:
@@ -119,6 +158,7 @@ async def test_proactive_history_precedes_trigger_and_state(tmp_path):
         assert "fictional proactive topic" in state and "主动开口" in state
         assert [i for i, m in enumerate(proactive.messages) if m.cache_breakpoint] == [
             0,
+            len(prefix) - 2,
             len(proactive.messages) - 1,
         ]
     finally:
@@ -295,6 +335,7 @@ async def test_long_group_batch_keeps_all_overflow_in_one_user_message(tmp_path,
         ]
         assert [i for i, m in enumerate(second.messages) if m.cache_breakpoint] == [
             0,
+            len(split_request(second)[0]) - 1,
             len(second.messages) - 1,
         ]
         assert [m.model_dump(exclude={"cache_breakpoint"}) for m in second.messages[:3]] == [

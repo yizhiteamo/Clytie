@@ -176,7 +176,7 @@ class OpenAIModel:
             body = self._responses_body(body, req.trace_id, req.messages)
         elif self.effort is not None:
             body["reasoning_effort"] = self.effort
-        if self.prompt_cache and req.callable_tools is not None:
+        if self.prompt_cache and body.get("tools") and req.callable_tools is not None:
             if not req.callable_tools:
                 body["tool_choice"] = "none"
             elif self.api == "responses":
@@ -234,7 +234,9 @@ class OpenAIModel:
                             for p in content
                         ]
                     )
-                if self.prompt_cache and (role == "system" or source.cache_breakpoint):
+                if self.prompt_cache and (
+                    role == "system" or (role == "user" and source.cache_breakpoint)
+                ):
                     if isinstance(content, str):
                         content = [{"type": "input_text", "text": content}]
                     if source.cache_breakpoint and content:
