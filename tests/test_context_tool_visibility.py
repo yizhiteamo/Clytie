@@ -43,7 +43,7 @@ async def test_request_passes_final_capability_names_and_appearance_flag(
             await agent.receive(event(agent))
         await agent.drain()
         (request,) = model.requests
-        assert ("echo" in {tool.name for tool in request.tools}) is visible
+        assert ("echo" in request.callable_tools) is visible
         assert observations == [(visible, bool(description))]
     finally:
         await finish(agent)

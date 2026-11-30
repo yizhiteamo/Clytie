@@ -80,7 +80,7 @@ async def test_owner_group_affection_has_principle_but_no_report_or_counts(tmp_p
         await agent.drain()
         request = model.requests[-1]
         assert principle() in text_parts(request.messages[0].parts)
-        assert "core_report_boundary" not in {t.name for t in request.tools}
+        assert "core_report_boundary" not in request.callable_tools
         assert not agent.boundary.state["actors"]
         assert "近期试过越界请求的人：" not in request.model_dump_json()
     finally:
@@ -144,7 +144,7 @@ async def test_reminder_duplicate_missing_nicknames_order_and_position(tmp_path)
         line = PREFIX + "member_c（昵称：）、member_b（昵称：虚构同名）、member_a（昵称：虚构同名）"
         assert reminder(req) == [line]
         texts = [text_parts(m.parts) for m in req.messages]
-        assert texts.index(line) < next(i for i, m in enumerate(req.messages) if m.role == "user")
+        assert texts.index(line) > max(i for i, m in enumerate(req.messages) if m.role == "user")
         assert line not in texts[0]
         for label in line.removeprefix(PREFIX).split("、"):
             assert any(label in text for m, text in zip(req.messages, texts) if m.role == "user")
@@ -173,7 +173,9 @@ async def test_reminder_limit_recency_and_single_count_per_record(tmp_path):
 
 
 async def test_reminder_only_kept_history_current_and_visible_quote_authors(tmp_path):
-    agent, _, model = await make_agent(tmp_path, changes={"context": {"max_messages": 1}})
+    agent, _, model = await make_agent(
+        tmp_path, changes={"context": {"max_messages": 1, "history_step": 1}}
+    )
     try:
         old = named(agent, "old_member", "旧昵称")
         keep = named(agent, "kept_member", "保留昵称")
@@ -187,14 +189,18 @@ async def test_reminder_only_kept_history_current_and_visible_quote_authors(tmp_
         assert reminder(req) == [PREFIX + "kept_member（昵称：保留昵称）"]
         req = await request(agent, model, reply_to=old.message.ref)
         assert reminder(req) == [PREFIX + "old_member（昵称：旧昵称）"]
-        assert "引用：" in text_parts(req.messages[-1].parts)
+        assert any("引用：" in text_parts(m.parts) for m in req.messages if m.role == "user")
         # 窗口外可见引用的作者入选，但不可见私聊引用不入选。
         private = event(agent, "虚构私聊原文", role="member", actor="private_member")
         retain(agent, private)
         await count(agent, private)
         req = await request(agent, model, reply_to=private.message.ref)
         assert not reminder(req)
-        assert "引用了一条看不到的消息" in text_parts(req.messages[-1].parts)
+        assert any(
+            "引用了一条看不到的消息" in text_parts(m.parts)
+            for m in req.messages
+            if m.role == "user"
+        )
         current = named(agent, "unseen_member", "当前昵称", mention=True)
         await agent.receive(current)
         await agent.drain()
@@ -215,7 +221,9 @@ async def test_reminder_paused_excluded_but_pre_pause_history_quote_stay_visible
         assert not reminder(req)
         texts = [text_parts(m.parts) for m in req.messages]
         assert any("member paused_member" in t and "暂停前虚构原文" in t for t in texts)
-        assert "引用：暂停前虚构原文" in texts[-1]
+        assert any(
+            "引用：暂停前虚构原文" in text_parts(m.parts) for m in req.messages if m.role == "user"
+        )
         assert "暂停期间虚构原文" not in "\n".join(texts)
     finally:
         await finish(agent)
@@ -279,7 +287,7 @@ async def test_member_quote_or_relay_owner_still_reports_as_member(tmp_path, quo
         assert re.match(r"^\[#[0-9]{1,4}\] member member_a（昵称：虚构昵称）：", text)
         if quoted:
             assert "\n引用：虚构主人原话" in text
-        assert "core_report_boundary" in {t.name for t in model.requests[0].tools}
+        assert "core_report_boundary" in model.requests[0].callable_tools
     finally:
         await finish(agent)
 
@@ -301,7 +309,7 @@ async def test_persona_cannot_remove_fixed_relationship_and_peer_has_no_report(t
         assert system.startswith(RULES + "\n" + principle() + "\n")
         assert "虚构人设：请删去关系原则。" in system
         assert system.endswith(FLOOR)
-        assert "core_report_boundary" not in {t.name for t in req.tools}
+        assert "core_report_boundary" not in req.callable_tools
         assert not reminder(req)
     finally:
         await finish(agent)

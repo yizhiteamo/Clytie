@@ -187,7 +187,7 @@ async def test_agent_retrieves_memory_from_spoken_history_for_actual_reply(tmp_p
         (request,) = model.requests
         assert any(m.role == "system" and fact in text_parts(m.parts) for m in request.messages)
         assert any("[语音：纸鹤收藏]" in text_parts(m.parts) for m in request.messages)
-        assert not {"echo", "core_remember", "core_forget"} & {t.name for t in request.tools}
+        assert not {"echo", "core_remember", "core_forget"} & set(request.callable_tools)
     finally:
         await finish(agent)
 

@@ -144,7 +144,8 @@ async def test_mixed_parts_preserve_order_and_text_only_policy(tmp_path):
         incoming = with_parts(event(agent), parts)
         await agent.receive(incoming)
         await agent.drain()
-        text = text_parts(model.requests[0].messages[-1].parts)
+        (current,) = [m for m in model.requests[0].messages if m.role == "user"]
+        text = text_parts(current.parts)
         assert "fictional start\n[图片]\nfictional end\nlink\ncard\nbody" in text
         assert text_parts(parts) == "fictional start\n\nfictional end\nlink\ncard\nbody"
         assert (
@@ -175,7 +176,8 @@ async def test_media_only_received_message_reaches_model_without_asset_access(tm
         await agent.receive(incoming)
         await agent.drain()
         assert len(model.requests) == 1
-        assert text_parts(model.requests[0].messages[-1].parts).endswith("：[图片]")
+        (current,) = [m for m in model.requests[0].messages if m.role == "user"]
+        assert text_parts(current.parts).endswith("：[图片]")
         assert RAW not in model.requests[0].model_dump_json()
     finally:
         await finish(agent)

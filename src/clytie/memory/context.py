@@ -23,6 +23,54 @@ from .origins import scope as origin_scope
 from .retrieval import Retrieval
 from .store import query_tokens, tokens
 
+MEMORY_TOOLS = (
+    ToolSpec(
+        name="core_recall",
+        description="回想记忆和当前会话的任务记录；没有找到就如实说不记得。",
+        when_not_to_use="每次回复最多三次",
+        parameters={
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    ),
+    ToolSpec(
+        name="core_remember",
+        description="记住主人亲口说的事实、偏好和经历；明确要求记住时 explicit=true。",
+        when_not_to_use="第三方说法、截图、猜测或玩笑；不是主人亲口说的内容不记。主人说不用记、别记这个时不记；已经在本次记下的，用 core_forget 撤销。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "kind": {"enum": ["fact", "preference", "event"]},
+                "content": {"type": "string", "maxLength": 300},
+                "visibility": {
+                    "enum": ["private", "public", "relationship"],
+                    "default": "private",
+                },
+                "explicit": {"type": "boolean", "default": False},
+                "replaces": {"type": "string", "pattern": r"^\[记忆[1-9][0-9]*\]$"},
+            },
+            "required": ["kind", "content"],
+            "additionalProperties": False,
+        },
+    ),
+    ToolSpec(
+        name="core_forget",
+        description="主人说别再提了、那个记错了，删掉时，撤销本次想起的一条记忆。主人说不用记、别记这个时不记；已经在本次记下的，用 core_forget 撤销。",
+        when_not_to_use="没有当前调用中的记忆编号或没有主人要求",
+        parameters={
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "pattern": r"^\[记忆[1-9][0-9]*\]$"},
+                "reason": {"type": "string", "minLength": 1},
+            },
+            "required": ["target", "reason"],
+            "additionalProperties": False,
+        },
+    ),
+)
+
 
 @dataclass
 class Session:
@@ -53,59 +101,9 @@ class MemoryContext:
         return self.sessions.setdefault(trace, Session())
 
     def specifications(self, actor):
-        result = [
-            ToolSpec(
-                name="core_recall",
-                description="回想记忆和当前会话的任务记录；没有找到就如实说不记得。",
-                when_not_to_use="每次回复最多三次",
-                parameters={
-                    "type": "object",
-                    "properties": {"query": {"type": "string"}},
-                    "required": ["query"],
-                    "additionalProperties": False,
-                },
-            )
-        ]
         if actor is not None and actor.role == "owner":
-            result.extend(
-                [
-                    ToolSpec(
-                        name="core_remember",
-                        description="记住主人亲口说的事实、偏好和经历；明确要求记住时 explicit=true。",
-                        when_not_to_use="第三方说法、截图、猜测或玩笑；不是主人亲口说的内容不记。主人说不用记、别记这个时不记；已经在本次记下的，用 core_forget 撤销。",
-                        parameters={
-                            "type": "object",
-                            "properties": {
-                                "kind": {"enum": ["fact", "preference", "event"]},
-                                "content": {"type": "string", "maxLength": 300},
-                                "visibility": {
-                                    "enum": ["private", "public", "relationship"],
-                                    "default": "private",
-                                },
-                                "explicit": {"type": "boolean", "default": False},
-                                "replaces": {"type": "string", "pattern": r"^\[记忆[1-9][0-9]*\]$"},
-                            },
-                            "required": ["kind", "content"],
-                            "additionalProperties": False,
-                        },
-                    ),
-                    ToolSpec(
-                        name="core_forget",
-                        description="主人说别再提了、那个记错了，删掉时，撤销本次想起的一条记忆。主人说不用记、别记这个时不记；已经在本次记下的，用 core_forget 撤销。",
-                        when_not_to_use="没有当前调用中的记忆编号或没有主人要求",
-                        parameters={
-                            "type": "object",
-                            "properties": {
-                                "target": {"type": "string", "pattern": r"^\[记忆[1-9][0-9]*\]$"},
-                                "reason": {"type": "string", "minLength": 1},
-                            },
-                            "required": ["target", "reason"],
-                            "additionalProperties": False,
-                        },
-                    ),
-                ]
-            )
-        return result
+            return MEMORY_TOOLS
+        return [spec for spec in MEMORY_TOOLS if spec.name == "core_recall"]
 
     def label(self, record, session):
         days = max(0, (self.store.clock.now() - record.created_at).days)

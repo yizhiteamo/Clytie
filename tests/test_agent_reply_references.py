@@ -73,9 +73,12 @@ async def test_reply_numbers_stay_with_messages_and_only_group_replies_are_numbe
         await agent.drain()
         assert channel.sent[-1].task_id and len(model.requests) == 6
         assert channel.sent[-1].parts[0].text == "fictional result"
-        for request in (model.requests[2], model.requests[3], model.requests[5]):
+        for request in (model.requests[2], model.requests[3]):
             assert all(not LABEL.match(text_parts(m.parts)) for m in request.messages)
             assert all("[回复 #n]" not in text_parts(m.parts) for m in request.messages)
+        first_round, tool_round = model.requests[4:6]
+        assert tool_round.messages[: len(first_round.messages)] == first_round.messages
+        assert label(first_round, "fictional task")
     finally:
         await finish(agent)
 
@@ -231,7 +234,11 @@ async def test_only_history_labels_fitting_both_budgets_can_be_selected(tmp_path
         agent.clock.advance(1)
         for n in range(10):
             history(agent, group(agent, f"fictional line {n} " + "x" * 120))
-        agent.config["context"] = {"max_chars": 1000, "max_single_message_chars": 100}
+        agent.config["context"] = {
+            "max_chars": 1000,
+            "max_single_message_chars": 100,
+            "history_step": 1,
+        }
         seen = capture_drafts(agent)
         model.turns.append({"text": f"[回复 #{omitted}]fictional answer", "finish": "stop"})
         current = group(agent, "fictional current", mention=True)
@@ -246,16 +253,19 @@ async def test_only_history_labels_fitting_both_budgets_can_be_selected(tmp_path
         assert all(
             "fictional omitted" not in text_parts(m.parts) for m in model.requests[-1].messages
         )
+        # The window can reuse a number, but the old target must be unreachable.
         assert seen[0].focus != first.message.ref
     finally:
         await finish(agent)
 
 
-async def test_sparse_wrap_keeps_only_newer_fixed_label_and_quotes_its_message(
+async def test_hidden_rows_do_not_consume_window_numbers_and_reply_quotes_visible_target(
     tmp_path, monkeypatch
 ):
     monkeypatch.setattr(reply_references, "LABEL_COUNT", 4)
-    agent, _, model = await make_agent(tmp_path, changes={"context": {"max_messages": 3}})
+    agent, _, model = await make_agent(
+        tmp_path, changes={"context": {"max_messages": 3, "history_step": 1}}
+    )
     try:
         seen = capture_drafts(agent)
         first = group(agent, "fictional original")
@@ -267,19 +277,15 @@ async def test_sparse_wrap_keeps_only_newer_fixed_label_and_quotes_its_message(
         await agent.drain()
         agent.context = Context(agent)
         agent.clock.advance(1)
-        model.turns.append({"finish": "stop", "text": "[回复 #1]fictional answer"})
+        model.turns.append({"finish": "stop", "text": "[回复 #2]fictional answer"})
         await agent.receive(group(agent, "fictional last", mention=True))
         await agent.drain()
         earlier, later = model.requests
         for request in (earlier, later):
-            (older,) = [
-                text_parts(m.parts)
-                for m in request.messages
-                if "fictional original" in text_parts(m.parts)
-            ]
-            assert not LABEL.match(older)
-            assert label(request, "fictional next") == "1"
-        assert label(later, "fictional last") == "2"
+            assert "fictional hidden" not in str(request.messages)
+            assert label(request, "fictional original") == "1"
+            assert label(request, "fictional next") == "2"
+        assert label(later, "fictional last") == "3"
         assert seen[-1].focus == newer.message.ref and seen[-1].interleaved == 1
     finally:
         await finish(agent)
@@ -311,7 +317,9 @@ def test_wrapped_label_keeps_the_visible_target_when_a_history_line_does_not_fit
     assert refs[LABEL.match(first)[1]].platform_message_id == "shown"
 
 
-async def test_fixed_label_survives_old_target_leaving_and_state_change(tmp_path, monkeypatch):
+async def test_window_labels_realign_when_old_target_leaves_and_exclude_hidden(
+    tmp_path, monkeypatch
+):
     monkeypatch.setattr(reply_references, "LABEL_COUNT", 3)
     agent, _, _ = await make_agent(tmp_path)
     try:
@@ -326,21 +334,18 @@ async def test_fixed_label_survives_old_target_leaving_and_state_change(tmp_path
         async def projection(item):
             refs = {}
             await agent.context.build(
-                item.conversation, item.message.sender, [item], "", reply_refs=refs
+                item.conversation, item.message.sender, [item], "", reply_refs=refs, main_reply=True
             )
             return {ref: number for number, ref in refs.items()}
 
         initial = await projection(later)
-        assert first.message.ref not in initial and initial[later.message.ref] == "1"
+        assert initial == {first.message.ref: "1", later.message.ref: "2"}
         agent.ledger.ignore(hidden.event_id, "boundary_paused")
-        agent.config["context"] = {"max_messages": 1}
+        agent.config["context"] = {"max_messages": 1, "history_step": 1}
         current = group(agent, "fictional latest")
         history(agent, current)
         after = await projection(current)
-        assert (
-            first.message.ref not in after
-            and after[later.message.ref] == initial[later.message.ref]
-        )
+        assert after == {later.message.ref: "1", current.message.ref: "2"}
         agent.context = Context(agent)
         assert await projection(current) == after
     finally:
@@ -361,7 +366,12 @@ async def test_overflow_keeps_old_text_and_only_latest_targets_across_calls(tmp_
         async def projection(current):
             refs = {}
             messages = await agent.context.build(
-                current.conversation, current.message.sender, [current], "", reply_refs=refs
+                current.conversation,
+                current.message.sender,
+                [current],
+                "",
+                reply_refs=refs,
+                main_reply=True,
             )
             lines = [
                 text_parts(m.parts)
@@ -381,12 +391,13 @@ async def test_overflow_keeps_old_text_and_only_latest_targets_across_calls(tmp_
         ) == ("fictional answer", items[-1].message.ref)
         agent.context = Context(agent)
         assert await projection(items[-1]) == (refs, labels)
-        # An older inbound rendered last as the batch is still older than the recent history.
+        # Targeting an earlier group message keeps its place in the visible chronology.
         assert await projection(items[0]) == (refs, labels)
         last = group(agent, "fictional overflow 6")
         history(agent, last)
         later_refs, later = await projection(last)
-        assert later[3] is None and later[4] == labels[4] and later[5] == labels[5]
+        assert later[3] is None
+        assert {later[i] for i in (4, 5, 6)} == {"1", "2", "3"}
         assert set(later_refs.values()) == {
             items[4].message.ref,
             items[5].message.ref,

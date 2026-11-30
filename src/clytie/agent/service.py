@@ -3,6 +3,7 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from uuid import uuid4
 
@@ -15,7 +16,9 @@ from clytie.kernel.events import background
 from clytie.kernel.ledger import EXEC_TERMINAL
 from clytie.kernel.service import record_scope
 from clytie.kernel.task_card import render_task_card
+from clytie.memory.context import MEMORY_TOOLS
 from clytie.plugin_host.memory import bind_scene
+from clytie.plugin_host.registry import requires_sdk_at_least
 from clytie.sdk import CancelToken, ProactiveSubmission
 from clytie.sdk.behavior import Defer, Ignore, Judge, Judgment, Mode, ReactOnly, Respond, Skip
 from clytie.sdk.channel import channel_state
@@ -51,6 +54,19 @@ from .reply_references import parse_reply
 from .safety_belt import SafetyBelt
 from .vision import ImageFetcher
 
+CANCEL_TASK = ToolSpec(
+    name="core_cancel_task",
+    description="取消最近任务中明确指定的任务；目标不明确或有多个可能时先反问，不要猜。",
+    when_not_to_use="没有明确目标",
+    parameters={
+        "type": "object",
+        "properties": {"task_id": {"type": "string", "pattern": "^[0-9a-fA-F]{8}$"}},
+        "required": ["task_id"],
+        "additionalProperties": False,
+    },
+)
+
+
 REASONS = {
     "proactive_limit": "今天主动用这个能力的次数用完了",
     "permission": "对方没有使用这个能力的权限",
@@ -60,6 +76,38 @@ REASONS = {
     "migrating": "这个能力暂时维护中",
     "model_no_tools": "当前模型不支持使用工具",
 }
+
+
+def plugin_tool(declaration):
+    keys = ("name", "description", "when_not_to_use", "examples", "parameters")
+    return ToolSpec.model_validate({key: thaw(declaration[key]) for key in keys})
+
+
+@dataclass
+class ReplyContext:
+    source: list[ChatMessage]
+    images: ImageContext
+    reply_refs: dict
+    messages: list[ChatMessage] = field(default_factory=list)
+
+    def render_images(self, limit, selected_refs):
+        # Only explicit image selections can change the initial prefix. Preserve
+        # tool exchanges and replace their supplemental images within the new budget.
+        history = [m for m in self.messages[len(self.source) :] if m.role != "user"]
+        prefix = list(self.source)
+        had_attachments = bool(self.images.attached)
+        self.images.limit = limit - len(selected_refs)
+        outgoing_pick = self.images.apply(prefix, main_reply=True)
+        self.images.limit = limit
+        if had_attachments:
+            # Keep first-round state. A first-ever attachment (an outgoing
+            # image picked by the model) introduces the image safety reminder.
+            prefix[-1] = self.messages[len(self.source) - 1]
+        self.messages = [*prefix, *history]
+        if outgoing_pick is not None:
+            self.messages.append(outgoing_pick)
+        if selected_refs:
+            self.messages.append(reference_message(selected_refs))
 
 
 def invalid_argument_location(schema, error):
@@ -398,6 +446,42 @@ class Agent:
                     result[declaration["name"]] = (pid, declaration)
         return result
 
+    def boundary_tool(self):
+        settings = self.config.get("boundary", {}).get("categories", {})
+        categories = [c for c in CATEGORIES if settings.get(c, True)]
+        if not categories:
+            return None
+        return ToolSpec(
+            name="core_report_boundary",
+            description="登记恋人关系、修改人设、指定亲密台词、亲密或暗示性图像、主人隐私类越界请求；主人隐私类明确拒绝后仍反复追问、转弯打听也计入。正常玩笑、好奇、转述和讨论不计入。",
+            when_not_to_use="玩笑、好奇、转述或讨论",
+            parameters={
+                "type": "object",
+                "properties": {"category": {"enum": categories}},
+                "required": ["category"],
+                "additionalProperties": False,
+            },
+        )
+
+    def core_tools(self):
+        limit = self.config.get("vision", {}).get("max_images", 30)
+        specs = [*MEMORY_TOOLS, CANCEL_TASK, RECALL, VIEW, view_tool(limit)]
+        if boundary := self.boundary_tool():
+            specs.append(boundary)
+        return specs
+
+    def scene_tools(self):
+        if not self.features.supports_tools:
+            return []
+        selected = self.declarations()
+        specs = [
+            plugin_tool(reg.declaration)
+            for reg in self.host.registrations(self.cid, "tool")
+            if reg.key in selected and reg.plugin_id == selected[reg.key][0]
+        ]
+        specs.extend(self.core_tools())
+        return sorted(specs, key=lambda spec: spec.name)
+
     def reason(self, actor, tool, conversation=None):
         item = self.declarations().get(tool)
         if not item:
@@ -504,58 +588,15 @@ class Agent:
                 detail += "；预计恢复：" + ", ".join(resets)
             lines.append(f"{name}: {reason or 'available'} {detail}")
             if not reason:
-                specs.append(
-                    ToolSpec.model_validate(
-                        {
-                            k: thaw(declaration[k])
-                            for k in (
-                                "name",
-                                "description",
-                                "when_not_to_use",
-                                "examples",
-                                "parameters",
-                            )
-                        }
-                    )
-                )
+                specs.append(plugin_tool(declaration))
         if not self.features.supports_tools:
             return [], "\n".join(lines)
         specs.extend(self.memory.specifications(None if proactive else actor))
         if not proactive and await self.cancellable(conversation):
-            specs.append(
-                ToolSpec(
-                    name="core_cancel_task",
-                    description="取消最近任务中明确指定的任务；目标不明确或有多个可能时先反问，不要猜。",
-                    when_not_to_use="没有明确目标",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "task_id": {"type": "string", "pattern": "^[0-9a-fA-F]{8}$"}
-                        },
-                        "required": ["task_id"],
-                        "additionalProperties": False,
-                    },
-                )
-            )
-        categories = [
-            c
-            for c in CATEGORIES
-            if self.config.get("boundary", {}).get("categories", {}).get(c, True)
-        ]
-        if not proactive and actor.role not in {"owner", "peer"} and categories:
-            specs.append(
-                ToolSpec(
-                    name="core_report_boundary",
-                    description="登记恋人关系、修改人设、指定亲密台词、亲密或暗示性图像、主人隐私类越界请求；主人隐私类明确拒绝后仍反复追问、转弯打听也计入。正常玩笑、好奇、转述和讨论不计入。",
-                    when_not_to_use="玩笑、好奇、转述或讨论",
-                    parameters={
-                        "type": "object",
-                        "properties": {"category": {"enum": categories}},
-                        "required": ["category"],
-                        "additionalProperties": False,
-                    },
-                )
-            )
+            specs.append(CANCEL_TASK)
+        boundary = self.boundary_tool()
+        if not proactive and actor.role not in {"owner", "peer"} and boundary:
+            specs.append(boundary)
         for spec in specs:
             if not self.scope_allows(actor, spec.name, conversation) and spec.name.startswith(
                 "core_"
@@ -1221,9 +1262,14 @@ class Agent:
             await finalization.persist(record_model_call)
         token.raise_if_cancelled()
         child = token.child()
+        manifest = self.host.manifests.get(self.config["model"]["plugin"])
+        stable_tools = (
+            not rewrite and manifest is not None and requires_sdk_at_least(manifest, "0.27")
+        )
         request = ModelRequest(
             messages=messages,
-            tools=specs,
+            tools=self.scene_tools() if stable_tools else specs,
+            callable_tools=[spec.name for spec in specs] if stable_tools else None,
             trace_id=trace,
             budget=Budget(
                 deadline=limit,
@@ -1267,6 +1313,7 @@ class Agent:
                 output_tokens=result.usage.output_tokens,
                 duration_ms=duration_ms,
                 cached_input_tokens=result.usage.cached_input_tokens,
+                cache_write_input_tokens=result.usage.cache_write_input_tokens,
                 **({} if rewrite else {"prepared": prepared}),
                 image_count=sum(p.type == "image" for m in messages for p in m.parts),
                 image_bytes=sum(
@@ -1399,12 +1446,11 @@ class Agent:
         mode,
         extra,
         proactive,
-        dialogue,
-        rounds,
-        picked,
-        selected_refs,
-        use=None,
         *,
+        snapshot=None,
+        selected_refs=(),
+        exhausted=False,
+        use=None,
         proactive_tools=False,
         materials,
         catch_up=None,
@@ -1415,28 +1461,35 @@ class Agent:
         scope_actor = (
             self.admission.private_actors.get(conversation.conversation_id) if proactive else actor
         )
-        exhausted = rounds >= self.config.get("agent", {}).get("max_tool_rounds", 4)
         limit = self.config.get("vision", {}).get("max_images", 30)
-        images = ImageContext(limit - len(selected_refs))
-        images.picked = picked
-        reply_refs = {}
-        context = await self.context.build(
-            conversation,
-            actor,
-            events,
-            states,
-            mode=mode,
-            extra=extra,
-            proactive=proactive,
-            memory_trace=trace,
-            images=images,
-            materials=materials,
-            catch_up=catch_up,
-            reply_refs=reply_refs,
-            available_tools=set() if exhausted else {spec.name for spec in specs},
-            **({"use": use} if use is not None else {}),
-        )
-        request_messages = [*context, *dialogue]
+        if snapshot is None:
+            images = ImageContext(limit)
+            reply_refs = {}
+            context = await self.context.build(
+                conversation,
+                actor,
+                events,
+                states,
+                mode=mode,
+                extra=extra,
+                proactive=proactive,
+                memory_trace=trace,
+                images=images,
+                materials=materials,
+                catch_up=catch_up,
+                reply_refs=reply_refs,
+                main_reply=True,
+                available_tools=set() if exhausted else {spec.name for spec in specs},
+                **({"use": use} if use is not None else {}),
+            )
+            snapshot = ReplyContext(context, images, reply_refs)
+            snapshot.render_images(limit, ())
+        else:
+            images = snapshot.images
+            if images.next_picks or selected_refs:
+                images.picked = images.next_picks
+                images.next_picks = []
+                snapshot.render_images(limit, selected_refs)
         if (
             materials.has_summary
             and self.features.supports_tools
@@ -1444,9 +1497,6 @@ class Agent:
             and self.scope_allows(scope_actor, RECALL.name, conversation)
         ):
             specs.append(RECALL)
-        images.apply(request_messages)
-        if selected_refs:
-            request_messages.append(reference_message(selected_refs))
         candidates = self.appearance.dialogue_refs(limit)
         if (
             candidates
@@ -1457,8 +1507,6 @@ class Agent:
             and self.scope_allows(scope_actor, VIEW.name, conversation)
         ):
             specs.append(VIEW)
-        # Picks apply to the next request, which has the full image budget again.
-        images.limit = limit
         view = view_tool(limit)
         if (
             images.available()
@@ -1468,8 +1516,8 @@ class Agent:
         ):
             specs.append(view)
         if exhausted:
-            request_messages.append(message("system", "工具轮数已用完，请直接回复"))
-        return specs, candidates, images, request_messages, reply_refs
+            snapshot.messages.append(message("system", "工具轮数已用完，请直接回复"))
+        return specs, candidates, snapshot
 
     async def _run(
         self,
@@ -1493,9 +1541,9 @@ class Agent:
         try:
             if not proactive and actor is not None and actor.role == "owner":
                 spoken_names = self.outbound.names_in_batch(events)
-            result_assets, dialogue, rounds = [], [], 0
+            result_assets, rounds = [], 0
             materials = Materials()
-            picked = []
+            snapshot = None
             selected_refs = []
             if prepared_round is None:
                 await self._wait_for_images(events)
@@ -1525,10 +1573,10 @@ class Agent:
                 exhausted = rounds >= self.config.get("agent", {}).get("max_tool_rounds", 4)
                 view = view_tool(limit)
                 if prepared_round is not None:
-                    specs, candidates, images, turn, materials, reply_refs = prepared_round
+                    specs, candidates, snapshot, turn, materials = prepared_round
                     prepared_round = None
                 else:
-                    specs, candidates, images, messages, reply_refs = await self._round_context(
+                    specs, candidates, snapshot = await self._round_context(
                         trace,
                         conversation,
                         actor,
@@ -1536,17 +1584,17 @@ class Agent:
                         mode,
                         extra,
                         proactive,
-                        dialogue,
-                        rounds,
-                        picked,
-                        selected_refs,
+                        snapshot=snapshot,
+                        selected_refs=selected_refs,
+                        exhausted=exhausted,
                         proactive_tools=proactive_tools,
                         materials=materials,
                         catch_up=catch_up,
                     )
                     turn = await self.generate(
-                        trace, messages, [] if exhausted else specs, conversation, token
+                        trace, snapshot.messages, [] if exhausted else specs, conversation, token
                     )
+                images = snapshot.images
                 selected_refs = []
                 if turn.finish == "cancelled":
                     token.cancel("model_cancelled")
@@ -1565,7 +1613,7 @@ class Agent:
                         self.ledger.put("record", trace, row)
 
                 await self.kernel.persist(trace, record_tool_rounds)
-                dialogue.append(
+                snapshot.messages.append(
                     ChatMessage(
                         role="assistant",
                         parts=[TextPart(text=turn.text)] if turn.text else [],
@@ -1601,8 +1649,6 @@ class Agent:
                         numbers = call.arguments.get("numbers")
                         images.limit = limit - len(selected_refs)
                         ok = set(call.arguments) == {"numbers"} and images.choose(numbers)
-                        if ok:
-                            picked = images.next_picks
                         await self.kernel.persist(
                             trace, self._audit_image_numbers, trace, numbers if ok else []
                         )
@@ -1634,7 +1680,7 @@ class Agent:
                         content = content[:budget] + "[已截断]"
                     if result.material:
                         content = NOTICE + "\n" + content
-                    dialogue.append(
+                    snapshot.messages.append(
                         ChatMessage(
                             role="tool", tool_call_id=call.call_id, parts=[TextPart(text=content)]
                         )
@@ -1665,7 +1711,7 @@ class Agent:
                 proactive=proactive,
                 respond=respond,
                 since=since,
-                reply_refs=reply_refs,
+                reply_refs=snapshot.reply_refs,
             )
             token.raise_if_cancelled()
             await self.finish(trace, "ok", intents)
@@ -1767,12 +1813,12 @@ class Agent:
             )
         spec = next((s for s in specs if s.name == call.tool), None)
         if spec is None:
-            reason = (
-                self.reason(permission_actor, call.tool, conversation)
-                if call.tool in self.declarations()
-                else "unknown_tool"
-            )
-            reason = reason or "unknown_tool"
+            if call.tool in self.declarations():
+                reason = self.reason(permission_actor, call.tool, conversation) or "permission"
+            elif any(s.name == call.tool for s in self.core_tools()):
+                reason = "permission"
+            else:
+                reason = "unknown_tool"
             if proactive and call.tool in self.config.get("proactive", {}).get("tools", {}):
                 limit = self.config["proactive"]["tools"][call.tool]["daily"]
                 counts = await self.kernel.persist(trace, self.ledger.proactive_counts)

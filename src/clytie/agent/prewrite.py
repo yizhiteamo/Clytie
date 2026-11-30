@@ -10,12 +10,14 @@ from clytie.sdk import CancelToken
 
 from .materials import Materials
 from .policy import fast_cancel
+from .private_order import PrivateWindow
 
 
 @dataclass
 class ContextUse:
     memories: dict = field(default_factory=dict)
     partial_groups: set = field(default_factory=set)
+    private_window: PrivateWindow | None = None
 
 
 @dataclass
@@ -59,7 +61,8 @@ class Prewrites:
             async with agent._presence(trace, conversation, event.message.sender, events):
                 materials = Materials()
                 await agent._wait_for_images(events)
-                specs, candidates, images, messages, reply_refs = await agent._round_context(
+                exhausted = agent.config.get("agent", {}).get("max_tool_rounds", 4) == 0
+                specs, candidates, snapshot = await agent._round_context(
                     trace,
                     conversation,
                     event.message.sender,
@@ -67,21 +70,17 @@ class Prewrites:
                     batch["mode"],
                     "",
                     False,
-                    [],
-                    0,
-                    [],
-                    [],
-                    use,
+                    exhausted=exhausted,
+                    use=use,
                     materials=materials,
                     catch_up=batch.get("catch_up"),
                 )
                 token.raise_if_cancelled()
                 if agent.clock.now() >= deadline:
                     raise TimeoutError
-                exhausted = agent.config.get("agent", {}).get("max_tool_rounds", 4) == 0
                 turn = await agent._generate(
                     trace,
-                    messages,
+                    snapshot.messages,
                     [] if exhausted else specs,
                     conversation,
                     token,
@@ -91,7 +90,7 @@ class Prewrites:
                 )
                 if turn.finish not in {"stop", "tool_calls"}:
                     raise ValueError("prepare_failed")
-                return specs, candidates, images, turn, materials, reply_refs
+                return specs, candidates, snapshot, turn, materials
 
         async def bounded():
             token.raise_if_cancelled()
@@ -124,6 +123,9 @@ class Prewrites:
 
     def adopt(self, batch):
         draft = batch.pop("draft")
+        if draft.use.private_window is not None:
+            cid = batch["events"][-1].conversation.conversation_id
+            self.agent.context.remember_private(cid, draft.use.private_window)
         self.active.pop(draft.trace)
 
     async def discard(self, batch, reason):

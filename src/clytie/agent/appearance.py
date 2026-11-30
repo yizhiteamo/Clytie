@@ -180,6 +180,7 @@ async def check_with_model(agent, refs):
                     plugin=agent.config["model"]["plugin"],
                     input_tokens=turn.usage.input_tokens,
                     cached_input_tokens=turn.usage.cached_input_tokens,
+                    cache_write_input_tokens=turn.usage.cache_write_input_tokens,
                     output_tokens=turn.usage.output_tokens,
                     image_count=len(refs),
                     image_bytes=sum(r.asset.size for r in refs),

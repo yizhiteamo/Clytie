@@ -233,7 +233,7 @@
         "url": null
       },
       "summary": "通过兼容 Chat Completions 的接口调用普通模型",
-      "version": "0.1.0"
+      "version": "0.2.0"
     },
     {
       "category": "behavior",

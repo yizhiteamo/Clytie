@@ -60,7 +60,9 @@ def test_invalid_tool_scope_configuration(tmp_path, scope):
     assert any("tool_scopes" in error.pointer for error in report.errors)
 
 
-async def test_excluded_tool_is_hidden_and_denied_even_if_model_calls_it(tmp_path, monkeypatch):
+async def test_excluded_tool_is_denied_even_if_model_calls_its_visible_definition(
+    tmp_path, monkeypatch
+):
     from clytie.sdk import CancelToken
     from clytie.sdk.types import ToolCall
 
@@ -70,15 +72,25 @@ async def test_excluded_tool_is_hidden_and_denied_even_if_model_calls_it(tmp_pat
     agent, _, model = await make_agent(
         tmp_path, ECHO, {"finish": "stop", "text": "fictional reply"}
     )
-    agent.config["tool_scopes"] = {"echo": {"group": []}}
+    agent.config["tool_scopes"] = {"echo": {"exclude": ["excluded"]}}
+    attempts = []
+
+    async def prepare(*args):
+        attempts.append(args)
+        raise AssertionError("excluded plugin reached prepare")
+
+    capability = agent.host.registrations(agent.cid, "tool")[0].implementation
+    monkeypatch.setattr(capability, "prepare", prepare)
     try:
-        incoming = event(agent, scene="public_group", mention=True)
+        incoming = event(agent, role="member", actor="excluded", scene="public_group", mention=True)
         specs, status = await agent.tools(incoming.conversation, incoming.message.sender)
         assert "echo" not in [spec.name for spec in specs]
         assert "echo: permission" in status
         trace = await agent.receive(incoming)
         await agent.drain()
-        assert "echo" not in [spec.name for spec in model.requests[0].tools]
+        assert "echo" in [spec.name for spec in model.requests[0].tools]
+        assert "echo" not in model.requests[0].callable_tools
+        assert attempts == []
         assert not agent.ledger.rows("invocation")
         result = await agent._execute_tool(
             trace,
@@ -90,6 +102,94 @@ async def test_excluded_tool_is_hidden_and_denied_even_if_model_calls_it(tmp_pat
         )
         assert result.status == "denied" and result.error.code == "permission"
         assert trace not in agent.kernel.reactions.heavy_results
+    finally:
+        await finish(agent)
+
+
+async def test_scene_tool_definitions_stay_sorted_across_actors_and_proactive_reply(tmp_path):
+    from .test_agent import event, finish, make_agent
+
+    agent, _, model = await make_agent(
+        tmp_path, changes={"tool_scopes": {"echo": {"group": ["owner"]}}}
+    )
+    try:
+        for role in ("owner", "member"):
+            await agent.receive(event(agent, role=role, scene="public_group", mention=True))
+            await agent.drain()
+        await agent.submit("test_group", topic="fictional topic", reason="test")
+        await agent.drain()
+        owner, member, proactive = model.requests
+        assert owner.tools == member.tools == proactive.tools
+        names = [s.name for s in owner.tools]
+        assert names == sorted(set(names))
+        assert {
+            "echo",
+            "core_remember",
+            "core_report_boundary",
+            "core_cancel_task",
+            "core_view_image",
+            "core_view_appearance",
+            "core_recall_material",
+        } <= set(names)
+        assert "core_cancel_task" not in owner.callable_tools
+        assert owner.callable_tools == ("echo", "core_recall", "core_remember", "core_forget")
+        assert member.callable_tools == ("core_recall", "core_report_boundary")
+        assert proactive.callable_tools == ()
+    finally:
+        await finish(agent)
+
+
+@pytest.mark.parametrize(
+    ("name", "status", "code"),
+    [("core_remember", "denied", "permission"), ("fictional_unknown", "error", "unknown_tool")],
+)
+async def test_core_tool_outside_callable_list_and_unknown_tool(tmp_path, name, status, code):
+    from clytie.sdk import CancelToken
+    from clytie.sdk.types import ToolCall
+
+    from .test_agent import event, finish, make_agent
+
+    agent, _, _ = await make_agent(tmp_path)
+    try:
+        incoming = event(agent, role="member", scene="public_group", mention=True)
+        actor, conversation = incoming.message.sender, incoming.conversation
+        specs, _ = await agent.tools(conversation, actor)
+        call = ToolCall(call_id="fictional_call", tool=name, arguments={})
+        result = await agent.execute(
+            "fictional_trace", conversation, actor, call, specs, CancelToken()
+        )
+        assert (result.status, result.error.code) == (status, code)
+        assert not agent.memory.store.all_records()
+    finally:
+        await finish(agent)
+
+
+async def test_legacy_model_receives_only_callable_definitions_in_original_order(
+    tmp_path, monkeypatch
+):
+    from dataclasses import replace
+
+    from .test_agent import event, finish, make_agent
+
+    agent, _, model = await make_agent(
+        tmp_path, changes={"tool_scopes": {"echo": {"group": ["owner"]}}}
+    )
+    try:
+        manifest = agent.host.manifests["fake-model"]
+        data = {**manifest.data, "requires": {"sdk": ">=0.26,<0.28"}}
+        monkeypatch.setitem(agent.host.manifests, "fake-model", replace(manifest, data=data))
+        for role in ("owner", "member"):
+            await agent.receive(event(agent, role=role, scene="public_group", mention=True))
+            await agent.drain()
+        owner, member = model.requests
+        assert owner.callable_tools is None and member.callable_tools is None
+        assert [s.name for s in owner.tools] == [
+            "echo",
+            "core_recall",
+            "core_remember",
+            "core_forget",
+        ]
+        assert [s.name for s in member.tools] == ["core_recall", "core_report_boundary"]
     finally:
         await finish(agent)
 

@@ -1,6 +1,7 @@
 """补齐 agent-spec §12 的账本、能力、交付与边界交叉验收。"""
 
 import asyncio
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -182,7 +183,7 @@ async def test_notifications_roll_24_hours_and_owner_peer_exempt(tmp_path):
     await finish(agent)
 
 
-async def test_tools_invalid_arguments_round_limit_and_core_only(tmp_path):
+async def test_tools_invalid_arguments_round_limit_and_core_only(tmp_path, monkeypatch):
     invalid = {
         "finish": "tool_calls",
         "tool_calls": [{"call_id": "bad", "tool": "echo", "arguments": {"text": 4}}],
@@ -190,10 +191,20 @@ async def test_tools_invalid_arguments_round_limit_and_core_only(tmp_path):
     agent, _, model = await make_agent(
         tmp_path, invalid, ECHO, changes={"agent": {"max_tool_rounds": 1}}
     )
+    sections = AsyncMock(wraps=agent.host.context_sections)
+    memory = AsyncMock(wraps=agent.memory.build)
+    monkeypatch.setattr(agent.host, "context_sections", sections)
+    monkeypatch.setattr(agent.memory, "build", memory)
     trace = await agent.receive(event(agent))
     await agent.drain()
     assert not agent.ledger.rows("invocation")
-    assert not model.requests[-1].tools
+    assert model.requests[-1].callable_tools == ()
+    sections.assert_awaited_once()
+    memory.assert_awaited_once()
+    first, last = model.requests
+    assert last.tools == first.tools and last.messages[: len(first.messages)] == first.messages
+    assert [m.role for m in last.messages[len(first.messages) :]] == ["assistant", "tool", "system"]
+    assert last.messages[-1].parts[0].text == "工具轮数已用完，请直接回复"
     assert agent.ledger.get("record", trace)["kind"] == "chat"
     assert any("invalid_arguments" in text_parts(m.parts) for m in model.requests[-1].messages)
     await finish(agent)
@@ -208,5 +219,6 @@ async def test_proactive_outbound_no_fallback_or_abilities(tmp_path):
     await agent.drain()
     assert not channel.sent and len(model.requests) == 2
     assert agent.ledger.get("record", trace)["error"]["code"] == "outbound_blocked"
-    assert all(not r.tools for r in model.requests)
+    assert model.requests[0].callable_tools == ()
+    assert model.requests[1].callable_tools is None and not model.requests[1].tools
     await finish(agent)

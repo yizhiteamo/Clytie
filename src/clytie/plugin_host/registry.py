@@ -62,10 +62,14 @@ FACTORIES = {
 }
 
 
+def requires_sdk_at_least(manifest, version):
+    declared = SpecifierSet(manifest.data["requires"]["sdk"])
+    return (declared & SpecifierSet(f"<{version}")).is_unsatisfiable()
+
+
 def transcriber_options(manifest, language, max_seconds, cancel, hints=()):
     options = {"language": language, "max_seconds": max_seconds, "cancel": cancel}
-    declared = SpecifierSet(manifest.data["requires"]["sdk"])
-    if (declared & SpecifierSet("<0.26")).is_unsatisfiable():
+    if requires_sdk_at_least(manifest, "0.26"):
         options["hints"] = list(hints)
     return options
 

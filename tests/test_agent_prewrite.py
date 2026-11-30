@@ -196,6 +196,9 @@ async def test_named_judge_runs_during_draft_and_decides_tool_adoption(tmp_path,
     assert len(agent.ledger.rows("invocation")) == int(adopted)
     assert len(agent.ledger.rows("record")) == int(adopted)
     if adopted:
+        first, _, followup = model.requests
+        assert followup.messages[: len(first.messages)] == first.messages
+        assert [m.role for m in followup.messages[len(first.messages) :]] == ["assistant", "tool"]
         assert agent.ledger.rows("record")[0]["model_calls"] == 2
         assert not discarded(agent)
     else:

@@ -293,11 +293,11 @@ async def test_proactive_memory_is_projected_to_target_and_has_no_tools(tmp_path
     await agent.submit("owner_private", topic="随便聊聊", reason="fictional")
     await agent.drain()
     assert private_text in model.requests[-1].model_dump_json()
-    assert not model.requests[-1].tools
+    assert model.requests[-1].callable_tools == ()
     await agent.submit("test_group", topic="随便聊聊", reason="fictional")
     await agent.drain()
     assert private_text not in model.requests[-1].model_dump_json()
-    assert not model.requests[-1].tools
+    assert model.requests[-1].callable_tools == ()
     await finish(agent)
 
 
@@ -335,8 +335,11 @@ async def test_recall_reference_survives_agent_round_and_core_reordering(tmp_pat
     result = agent.memory.store.get_raw(recalled.record_id)
     assert result.retracted if operation == "core_forget" else result.content == "修正琥珀"
     context = "\n".join(text_parts(m.parts) for m in model.requests[1].messages)
-    assert "[记忆1] 旧核心" in context and "[记忆3] 新的核心" in context
-    assert "[记忆2] 琥珀" in context
+    first, second = model.requests[:2]
+    assert second.messages[: len(first.messages)] == first.messages
+    assert "[记忆1] 旧核心" in context and "[记忆2] 琥珀" in context
+    assert "[记忆3] 新的核心" not in context
+    assert any(m.role == "tool" and "记下了" in text_parts(m.parts) for m in second.messages)
     assert len(model.requests) == 3
     await finish(agent)
 
@@ -360,7 +363,7 @@ async def test_do_not_remember_rule_in_request_without_granting_non_owner_tools(
     request = model.requests[0]
     rule = "主人说不用记、别记这个时不记；已经在本次记下的，用 core_forget 撤销。"
     assert any(rule in text_parts(m.parts) for m in request.messages if m.role == "system")
-    names = {t.name for t in request.tools}
+    names = set(request.callable_tools)
     if role == "owner":
         assert {"core_remember", "core_forget"} <= names
         for spec in request.tools:
@@ -435,9 +438,8 @@ async def test_recollection_rules_in_owner_and_group_model_requests(tmp_path):
             ):
                 assert rule in text
             if role != "owner":
-                assert not any(
-                    tool.name in {"core_remember", "core_forget"}
-                    for tool in model.requests[-1].tools
+                assert not {"core_remember", "core_forget"}.intersection(
+                    model.requests[-1].callable_tools
                 )
     finally:
         await finish(agent)

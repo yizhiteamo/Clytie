@@ -81,6 +81,7 @@ class Plugin:
             "duration_ms": 0,
             "input_tokens": 9,
             "cached_input_tokens": 2,
+            "cache_write_input_tokens": None,
             "output_tokens": 3,
             "finish": "stop",
             "timing": "on_time",
