@@ -994,6 +994,11 @@ def load_home(
                 if isinstance(channel, dict)
             )
         plugin_settings = _entries(data.get("plugins"))
+        context = _entries(data.get("context"))
+        step = context.get("history_step")
+        maximum = context.get("max_messages", 100)
+        if type(step) is int and type(maximum) is int and step > maximum:
+            reader.issue(file, ("context", "history_step"), "at most context.max_messages", step)
         hints = transcription_hints(data)
         lengths = [len(word) for word in hints]
         if len(hints) > 20 or any(length > 32 for length in lengths) or sum(lengths) > 200:

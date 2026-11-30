@@ -100,7 +100,7 @@ async def test_daily_comic_brief_model_context_and_text_fallback(tmp_path, monke
         assert any(
             "如果能用 draw_comic" in text and "否则照常只发文字" in text for text in messages
         )
-        assert ("draw_comic" in {tool.name for tool in request.tools}) == (
+        assert ("draw_comic" in request.callable_tools) == (
             condition in {"available", "no_appearance"}
         )
         sections = [text for text in messages if text.startswith("漫画角色表")]

@@ -78,7 +78,7 @@ async def test_proactive_tool_offers_only_allowed_owner_private_capabilities(
             agent.protection.active = True
         await agent.submit("owner_private", topic="fictional", reason="contract", tools=True)
         await agent.drain()
-        names = {spec.name for spec in model.requests[0].tools}
+        names = set(model.requests[0].callable_tools)
         assert names == ({"core_recall", "echo"} if condition == "allowed" else {"core_recall"})
     finally:
         await finish(agent)
@@ -110,7 +110,14 @@ async def test_proactive_tool_quota_is_per_local_day_and_ignores_ordinary_invoca
         record = agent.ledger.get("record", trace)
         assert record["requester"] is None and record["exec_status"] == "ok"
         assert record["task_id"] and task_view(agent.ledger, record)["origin"] == "proactive"
-        assert "echo" in {s.name for s in model.requests[2].tools}
+        assert "echo" in model.requests[2].callable_tools
+        proactive, followup = model.requests[2:4]
+        assert followup.messages[: len(proactive.messages)] == proactive.messages
+        assert [m.role for m in followup.messages[len(proactive.messages) :]] == [
+            "assistant",
+            "tool",
+        ]
+        assert followup.tools == proactive.tools and "echo" not in followup.callable_tools
         assert not any(i.trace_id == trace for i in channel.reacts)
         assert all(
             i.kind == "proactive" and record["task_id"] not in text_parts(i.parts)
@@ -123,12 +130,12 @@ async def test_proactive_tool_quota_is_per_local_day_and_ignores_ordinary_invoca
         )
         await agent.submit("owner_private", topic="again", reason="contract", tools=True)
         await agent.drain()
-        assert "echo" not in {s.name for s in model.requests[-1].tools}
+        assert "echo" not in model.requests[-1].callable_tools
         assert any("proactive_limit" in text_parts(m.parts) for m in model.requests[-1].messages)
         agent.clock.advance(61)
         await agent.submit("owner_private", topic="tomorrow", reason="contract", tools=True)
         await agent.drain()
-        assert "echo" in {s.name for s in model.requests[-1].tools}
+        assert "echo" in model.requests[-1].callable_tools
     finally:
         await finish(agent)
 
@@ -224,7 +231,7 @@ async def test_proactive_read_only_core_tools_follow_the_current_image_context(
         await agent.drain()
         await agent.submit("owner_private", topic="fictional", reason="test", tools=True)
         await agent.drain()
-        assert {s.name for s in model.requests[-1].tools} == {
+        assert set(model.requests[-1].callable_tools) == {
             "core_recall",
             "core_view_image",
             "core_view_appearance",
@@ -232,7 +239,7 @@ async def test_proactive_read_only_core_tools_follow_the_current_image_context(
         agent.config["tool_scopes"] = {"core_view_image": {"private": []}}
         await agent.submit("owner_private", topic="fictional", reason="test", tools=True)
         await agent.drain()
-        assert {s.name for s in model.requests[-1].tools} == {"core_recall"}
+        assert set(model.requests[-1].callable_tools) == {"core_recall"}
     finally:
         await finish(agent)
 

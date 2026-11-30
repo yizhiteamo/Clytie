@@ -173,7 +173,7 @@ async def test_natural_language_core_cancel_checks_requester(tmp_path, same_acto
     )
     await agent.receive(incoming)
     await agent.drain()
-    assert "core_cancel_task" in [tool.name for tool in model.requests[0].tools]
+    assert "core_cancel_task" in model.requests[0].callable_tools
     assert [m.parts[0].text for m in model.requests[1].messages if m.role == "tool"] == [expected]
     assert (
         agent.ledger.get("record", target["trace_id"])["exec_status"] == "cancelled"
@@ -258,11 +258,11 @@ async def test_tool_not_offered_stays_denied_after_quota_recovers(tmp_path):
     )
     trace = await agent.receive(event(agent, role="member", scene="public_group", mention=True))
     await agent.drain()
-    assert "echo" not in [tool.name for tool in model.requests[0].tools]
+    assert "echo" not in model.requests[0].callable_tools
     assert not agent.protection.active
     assert not agent.ledger.rows("invocation")
     assert [m.parts[0].text for m in model.requests[1].messages if m.role == "tool"] == [
-        "unknown_tool"
+        "对方没有使用这个能力的权限"
     ]
     assert agent.ledger.get("record", trace)["exec_status"] == "ok"
     assert channel.sent[0].parts[0].text == "fictional refusal"

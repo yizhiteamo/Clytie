@@ -1,23 +1,34 @@
 """从同一本账本装配上下文；不向插件开放账本。"""
 
 import json
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from functools import cached_property, partial
-from itertools import chain
+from itertools import chain, count
 from typing import NamedTuple
 
 from pydantic import TypeAdapter
 
 from clytie.backup.coordination import run_sync
 from clytie.kernel.projection import visible
-from clytie.sdk.types import Actor, AssetRef, ChatMessage, ContextRequest, MessagePart, TextPart
+from clytie.sdk.types import (
+    Actor,
+    AssetRef,
+    ChatMessage,
+    ContextRequest,
+    MessagePart,
+    MessageRef,
+    TextPart,
+)
 
 from .appearance import RULES as APPEARANCE_RULES
 from .image_context import Slot
 from .materials import Materials
 from .policy import actor_label, text_parts
+from .private_order import PrivateOrder
 from .reply_references import RULE as REPLY_RULE
 from .reply_references import ReplyReferences
+from .reply_window import Line, render_window
 from .voice_context import VOICE_REMINDER, VoiceProjection
 
 PART = TypeAdapter(MessagePart)
@@ -87,17 +98,48 @@ class LedgerSnapshot:
             for row in self.tables.get("inbound_media", [])
         }
 
+    @cached_property
+    def inbound_by_ref(self):
+        rows = {}
+        for row in self.rows("inbound"):
+            if message := row.get("message"):
+                ref = message["ref"]
+                key = (ref["channel_id"], ref["conversation_id"], ref["platform_message_id"])
+                rows.setdefault(key, row)
+        return rows
+
+    @cached_property
+    def attempts_by_platform_message(self):
+        rows = defaultdict(list)
+        for attempt in self.rows("attempt"):
+            if platform_id := (attempt.get("receipt") or {}).get("platform_message_id"):
+                rows[platform_id].append(attempt)
+        return rows
+
+    @cached_property
+    def by_id(self):
+        return {
+            table: {row[field]: row for row in self.rows(table)}
+            for table, field in (("record", "trace_id"), ("intent", "intent_id"))
+        }
+
     def rows(self, table):
         return self.tables[table]
 
     def get(self, table, key):
-        field = {"record": "trace_id", "intent": "intent_id"}[table]
-        return next((row for row in self.tables[table] if row[field] == key), None)
+        return self.by_id[table].get(key)
 
 
 class Context:
     def __init__(self, agent):
         self.agent = agent
+        self.private_windows = {}
+        self._snapshot_revisions = count(1)
+
+    def remember_private(self, conversation_id, window):
+        previous = self.private_windows.get(conversation_id)
+        if previous is None or window.revision > previous.revision:
+            self.private_windows[conversation_id] = window
 
     def read_mention_names(self, conversation, tables, messages, quotes=()):
         """Read only sender metadata, including when a judgment omits older chat bodies."""
@@ -241,6 +283,7 @@ class Context:
         *,
         ledger=None,
         image_info=None,
+        image_rank=1,
         render_parts=None,
         voice=None,
     ):
@@ -250,34 +293,31 @@ class Context:
         render_parts = render_parts or partial(
             self.render_parts, names=ledger.tables["mention_names"]
         )
-        for row in ledger.rows("inbound"):
-            if row.get("message") and row["message"]["ref"] == ref.model_dump(mode="json"):
-                if row.get("reason") != "boundary_paused" and self.visible(row, conversation):
-                    if authors is not None:
-                        authors.append(Actor.model_validate(row["message"]["sender"]))
-                    parts = [PART.validate_python(p) for p in row["message"]["parts"] or []]
-                    if voice is None:
-                        voice = VoiceProjection(ledger.media)
-                    parts = voice.parts(row["event_id"], parts)
-                    if image_info:
-                        offsets, media, prefix = image_info
-                        offsets.extend(
-                            self.image_offsets(
-                                parts,
-                                media,
-                                row["event_id"],
-                                row["received_at"],
-                                1,
-                                prefix,
-                                render=render_parts,
-                            )
+        key = (ref.channel_id, ref.conversation_id, ref.platform_message_id)
+        if row := ledger.inbound_by_ref.get(key):
+            if row.get("reason") != "boundary_paused" and self.visible(row, conversation):
+                if authors is not None:
+                    authors.append(Actor.model_validate(row["message"]["sender"]))
+                parts = [PART.validate_python(p) for p in row["message"]["parts"] or []]
+                if voice is None:
+                    voice = VoiceProjection(ledger.media)
+                parts = voice.parts(row["event_id"], parts)
+                if image_info:
+                    offsets, media, prefix = image_info
+                    offsets.extend(
+                        self.image_offsets(
+                            parts,
+                            media,
+                            row["event_id"],
+                            row["received_at"],
+                            image_rank,
+                            prefix,
+                            render=render_parts,
                         )
-                    return render_parts(parts)
-                return "引用了一条看不到的消息"
-        for attempt in ledger.rows("attempt"):
-            receipt = attempt.get("receipt")
-            if not receipt or receipt.get("platform_message_id") != ref.platform_message_id:
-                continue
+                    )
+                return render_parts(parts)
+            return "引用了一条看不到的消息"
+        for attempt in ledger.attempts_by_platform_message.get(ref.platform_message_id, ()):
             row = ledger.get("intent", attempt["intent_id"])
             record = ledger.get("record", row["trace_id"])
             if (
@@ -294,7 +334,7 @@ class Context:
                             media,
                             row["intent_id"],
                             row.get("created_at", record["created_at"]),
-                            1,
+                            image_rank,
                             prefix,
                             outgoing=True,
                             render=render_parts,
@@ -362,10 +402,20 @@ class Context:
         tables["mention_names"] = self.read_mention_names(conversation, tables, messages, quotes)
         return tables
 
-    def _snapshot(self, conversation, preparing, messages):
+    def _snapshot(self, conversation, preparing, messages, main_reply=False):
         ledger = self.agent.ledger
         with ledger.transaction():
             tables = self._read_tables(conversation, messages)
+            if main_reply and conversation.kind == "private":
+                tables["snapshot_at"] = self.agent.clock.now().isoformat()
+                tables["snapshot_revision"] = next(self._snapshot_revisions)
+                cid = conversation.conversation_id
+                previous = self.private_windows.get(cid)
+                tables["receipt_revision"], tables["new_receipts"] = ledger.visible_receipts_since(
+                    cid,
+                    previous.receipt_revision if previous else 0,
+                    self.agent.config.get("context", {}).get("max_messages", 100),
+                )
             snapshot = LedgerSnapshot(tables)
             groups = {}
             for row in snapshot.rows("intent"):
@@ -409,10 +459,16 @@ class Context:
         available_tools=(),
         catch_up=None,
         reply_refs=None,
+        main_reply=False,
     ):
         agent = self.agent
         tables, pending = await run_sync(
-            agent.ledger, self._snapshot, conversation, use is not None, [e.message for e in events]
+            agent.ledger,
+            self._snapshot,
+            conversation,
+            use is not None,
+            [e.message for e in events],
+            main_reply,
         )
         if use is not None:
             use.partial_groups.update(pending)
@@ -432,7 +488,7 @@ class Context:
             message("system", "能力状态：\n" + capabilities),
         ]
         labels = ReplyReferences(reply_refs if reply_refs is not None else {})
-        if conversation.kind == "group" and events and not proactive:
+        if not main_reply and conversation.kind == "group" and events and not proactive:
             record = ledger.get("record", memory_trace)
             if record is None or record["kind"] != "task":
                 labels.start(ledger.rows("inbound"), conversation)
@@ -575,6 +631,54 @@ class Context:
                 **({"use": use} if use is not None else {}),
             )
         result[memory_position:memory_position] = memory_messages
+        if main_reply:
+            record = ledger.get("record", memory_trace)
+            number = (
+                conversation.kind == "group"
+                and not proactive
+                and (not record or record["kind"] != "task")
+            )
+            window = await self._main_window(
+                ledger,
+                conversation,
+                events,
+                history,
+                voice,
+                render,
+                limits,
+                images,
+                catch_up,
+                labels.refs,
+                number=number,
+                use=use,
+            )
+            state = result[1:]
+            reminder = agent.boundary.reminder(window.authors)
+            if reminder:
+                state.append(message("system", reminder))
+            if number:
+                state.append(message("system", REPLY_RULE))
+            if window.targets:
+                state.append(message("system", window.targets))
+            if voice.needs_reminder(window.messages):
+                state.append(message("system", VOICE_REMINDER))
+            if catch_up:
+                state.append(message("system", catch_up.instructions))
+            if extra:
+                state.append(message("system", extra))
+            internal = agent.config.get("names", {}).get("internal_scenes", ["owner_private"])
+            if conversation.scene not in internal and any(
+                event.addressed and event.addressed.name == "internal" for event in events
+            ):
+                state.append(
+                    message("system", "这条消息用你的内部名字叫你。在这里不要说出这个名字。")
+                )
+            state[-1] = state[-1].model_copy(update={"cache_breakpoint": True})
+            return [
+                message("system", persona).model_copy(update={"cache_breakpoint": True}),
+                *window.messages,
+                *state,
+            ]
         kept, preceding = reply_history(history, events, catch_up, visible_sources, limits, labels)
         single_limit = limits.get("max_single_message_chars", 2000)
         reminder_position = len(result)
@@ -645,3 +749,131 @@ class Context:
         ):
             result.append(message("system", "这条消息用你的内部名字叫你。在这里不要说出这个名字。"))
         return result
+
+    async def _main_window(
+        self,
+        ledger,
+        conversation,
+        events,
+        history,
+        voice,
+        render,
+        limits,
+        images,
+        catch_up,
+        refs,
+        *,
+        number,
+        use=None,
+    ):
+        inbound = {r["event_id"]: r for r in ledger.rows("inbound")}
+        order = {key: i * 2 for i, key in enumerate(inbound)}
+        outgoing = {r["intent_id"]: r for r in ledger.rows("intent")}
+        sources = {r["trace_id"]: r.get("source_event_id") for r in ledger.rows("record")}
+        zone = self.agent.clock.local_tz
+
+        current_ids = {event.event_id for event in events}
+
+        async def line(key, at, role, sender, body, ref, offsets):
+            source = inbound.get(key, {})
+            if source.get("historical"):
+                sent = datetime.fromisoformat(source["message"]["sent_at"].replace("Z", "+00:00"))
+                stamp = f"[{sent.astimezone(zone):%Y-%m-%d %H:%M:%S}] "
+                body = stamp + body
+                offsets = [(pos + len(stamp), slot) for pos, slot in offsets]
+            quote_ref = (source.get("message") or {}).get("reply_to")
+            quote_authors = []
+            quote_start = None
+            if quote_ref:
+                body += "\n引用："
+                quote_start = len(body)
+                body += await self.quote(
+                    MessageRef.model_validate(quote_ref),
+                    conversation,
+                    quote_authors,
+                    ledger=ledger,
+                    image_info=(offsets, ledger.media, body) if images else None,
+                    image_rank=1 if key in current_ids else 2,
+                    render_parts=render,
+                    voice=voice,
+                )
+            position = order.get(key)
+            if position is None:
+                source_key = sources.get(outgoing.get(key, {}).get("trace_id"))
+                position = order.get(source_key, len(order) * 2) + 1
+            return Line(
+                key, at, position, role, body, ref, sender, offsets, quote_authors, quote_start
+            )
+
+        rows = []
+        for item, body, _, offsets in history:
+            rows.append(
+                await line(
+                    item.key,
+                    item.at,
+                    item.role,
+                    item.sender,
+                    body,
+                    item.ref,
+                    offsets,
+                )
+            )
+        batch = []
+        for event in events:
+            msg = event.message
+            source = inbound.get(event.event_id, {})
+            at = msg.sent_at if source.get("historical") else event.received_at
+            at = history_time(at.isoformat())
+            prefix = f"{msg.sender.role} {actor_label(msg.sender)}："
+            parts = voice.parts(event.event_id, msg.parts)
+            offsets = self.image_offsets(
+                parts, ledger.media, event.event_id, at, 0, prefix, render=render
+            )
+            batch.append(
+                await line(
+                    event.event_id,
+                    at,
+                    "user",
+                    msg.sender,
+                    prefix + render(parts),
+                    msg.ref.model_dump(mode="json"),
+                    offsets,
+                )
+            )
+        private_order = None
+        if conversation.kind == "private":
+            private_order = PrivateOrder(
+                ledger,
+                rows,
+                batch,
+                self.private_windows.get(conversation.conversation_id),
+                ledger.tables["snapshot_at"],
+                retry=bool(catch_up and catch_up.retry),
+            )
+            rows.sort(key=private_order.sort_key)
+            batch.sort(key=lambda row: row.position)
+        else:
+            rows.sort(key=lambda row: row.position)
+        window = render_window(
+            rows,
+            batch,
+            group=conversation.kind == "group",
+            number=number,
+            limits=limits,
+            refs=refs,
+            images=images,
+            catch_up=catch_up,
+        )
+        if private_order is not None:
+            remembered = private_order.remember(
+                rows,
+                batch,
+                window.shown_keys,
+                limits.get("max_messages", 100),
+                ledger.tables["snapshot_revision"],
+            )
+            if use is None:
+                self.remember_private(conversation.conversation_id, remembered)
+            else:
+                use.private_window = remembered
+        return window

@@ -2,17 +2,28 @@
 
 import asyncio
 import json
+import re
 from datetime import timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
 
 from clytie.agent.policy import text_parts
-from clytie.sdk.types import ChannelState, ImagePart
+from clytie.sdk.types import ChannelState, ImagePart, MediaContent
 from clytie.supervisor.catch_up import PlatformCatchUp
 from clytie.supervisor.companion import Companion
 
 from .test_agent import event, finish, make_agent
+from .test_agent_placeholders import with_parts
+from .test_prompt_prefix import (
+    assert_prefix,
+    label,
+    ordinary,
+    split_request,
+    target_numbers,
+    user_bodies,
+)
+from .test_vision_image import encoded_image
 
 
 class Harness:
@@ -889,9 +900,7 @@ async def test_notice_requires_observed_outage_failure_and_cooldown(h, failure):
         await h.agent.drain()
         assert len(h.audit("catch_up.notice")) == expected
     assert len(h.model.requests) == 2
-    assert all(not req.tools for req in h.model.requests) or all(
-        not any(t.name == "echo" for t in req.tools) for req in h.model.requests
-    )
+    assert all("echo" not in req.callable_tools for req in h.model.requests)
     assert "sensitive" not in str(h.audit("catch_up.failed"))
 
 
@@ -920,11 +929,29 @@ async def test_notice_suppressed_by_runtime_guard_or_success(h, guard):
 
 
 async def test_group_old_addressed_message_uses_earlier_five_and_chat_window(h):
-    h.agent.config["context"] = {"max_messages": 2}
-    h.recovery.settings["group_scan_max"] = 10
-    h.seed(scene="public_group")
+    # The first segment moves past the addressed message. The next two replies fit
+    # in the new segment, so their complete ordinary prefix is comparable.
+    h.agent.config["context"] = {"max_messages": 12, "history_step": 10}
+    h.recovery.settings["group_scan_max"] = 15
+    h.agent.features = h.agent.features.model_copy(update={"supports_images": True})
+    features = h.channel.features().model_copy(update={"supports_media_fetch": True})
+    h.channel.features = lambda: features
+
+    async def fetch(part, cancel):
+        assert part.raw_ref == "fictional old picture"
+        return MediaContent(data=encoded_image("PNG"), media_type="image/png")
+
+    h.channel.fetch_media = fetch
+    source = event(h.agent, "fictional picture source", scene="public_group")
+    source = with_parts(source, [*source.message.parts, ImagePart(raw_ref="fictional known image")])
+    h.agent.ledger.claim_inbound(source)
+    h.agent.ledger.ignore(source.event_id)
+    asset = await h.agent.host.asset_store.put(
+        h.agent.cid, encoded_image("PNG", color="blue"), "image/png", "inbound", inbound_only=True
+    )
+    h.agent.ledger.update_media(source.event_id, 1, "ok", asset)
     group = []
-    for index in range(10):
+    for index in range(15):
         h.clock.advance(1)
         group.append(
             event(
@@ -934,21 +961,105 @@ async def test_group_old_addressed_message_uses_earlier_five_and_chat_window(h):
                 role="member",
                 actor="member",
                 mention=index == 5,
+                reply_to=source.message.ref if index == 0 else None,
             )
         )
+        if index == 5:
+            incoming = group[-1]
+            group[-1] = with_parts(
+                incoming, [*incoming.message.parts, ImagePart(raw_ref="fictional old picture")]
+            )
     h.history["test_group"] = group
     h.switch("online")
     await h.tick(12)
     await h.recovery.cycle
     await h.agent.drain()
     assert len(h.model.requests) == 1
-    messages = h.model.requests[0].messages
-    earlier = [text_parts(m.parts) for m in messages if "当时在聊的" in text_parts(m.parts)]
-    assert len(earlier) == 5 and all(
-        f"fictional-topic-{i}" in line for i, line in enumerate(earlier)
+    recovery = h.model.requests[0]
+    prefix, tail = split_request(recovery)
+    bodies = user_bodies(prefix)
+    topics = [int(re.search(r"fictional-topic-(\d+)", body)[1]) for body in bodies]
+    assert topics[-6:] == list(range(6))
+    assert topics.count(5) == 1 and 14 in topics[:-6]
+    assert any(part.type == "image" for part in prefix[-1].parts)
+    earlier_picture = prefix[-6]
+    assert earlier_picture.role == "user" and "fictional picture source" in text_parts(
+        earlier_picture.parts
     )
-    assert "这之前还有一段没看到" in str(messages)
-    assert "fictional-topic-9" in str(messages)
+    assert [p.asset.asset_id for p in earlier_picture.parts if p.type == "image"] == [
+        asset.asset_id
+    ]
+    assert target_numbers(tail) == [label(bodies[-1])]
+    assert "当时在聊的" in tail and "这之前还有一段没看到" in tail
+    (context_line,) = [line for line in tail.splitlines() if "当时在聊的" in line]
+    assert [int(n) for n in re.findall(r"\[#(\d+)\]", context_line)] == [
+        label(body) for body in bodies[-6:-1]
+    ]
+    assert all("当时在聊的" not in body and "现在才看到" not in body for body in bodies)
+    for text in ("fictional after recovery", "fictional ordinary follow-up"):
+        await ordinary(h.agent, event(h.agent, text, scene="public_group", mention=True))
+    _, first, second = h.model.requests
+    assert first.messages[0] == recovery.messages[0]
+    assert "fictional-topic-5" not in str(first.messages)
+    assert_prefix(first, second)
+
+
+async def test_group_inside_window_catch_up_preserves_complete_prefix(h):
+    h.seed(scene="public_group")
+    for i in range(3):
+        h.clock.advance(1)
+        h.history.setdefault("test_group", []).append(
+            event(
+                h.agent,
+                f"fictional missed {i}",
+                scene="public_group",
+                role="member",
+                mention=i == 1,
+            )
+        )
+    h.switch("online")
+    await h.tick(12)
+    await h.recovery.cycle
+    await h.agent.drain()
+    await ordinary(
+        h.agent, event(h.agent, "fictional after recovery", scene="public_group", mention=True)
+    )
+    recovery, normal = h.model.requests
+    prefix, tail = split_request(recovery)
+    missed = [body for body in user_bodies(prefix) if "fictional missed" in body]
+    assert len(missed) == 3
+    assert all(f"fictional missed {i}" in body for i, body in enumerate(missed))
+    assert target_numbers(tail) == [label(missed[1])]
+    assert "现在才看到" in tail and "现在才看到" not in str(prefix)
+    assert_prefix(recovery, normal)
+
+
+async def test_private_older_failed_reply_keeps_batch_last_then_recovers_stable_prefix(h):
+    _, trace = h.failed_reply(text="fictional failed original")
+    h.clock.advance(1)
+    later = event(h.agent, "fictional later history")
+    # This is an ordinary, already-visible row at the time of the retry.
+    h.agent.ledger.claim_inbound(later)
+    h.agent.ledger.ignore(later.event_id)
+    h.switch("online")
+    await h.tick(12)
+    await h.recovery.cycle
+    await h.agent.drain()
+    assert h.agent.ledger.get("record", trace)["retry_handled_by"]
+    for text in ("fictional first ordinary", "fictional second ordinary"):
+        await ordinary(h.agent, event(h.agent, text))
+    recovery, first, second = h.model.requests
+    prefix, tail = split_request(recovery)
+    later_body, failed_body = user_bodies(prefix)
+    assert "fictional later history" in later_body and "fictional failed original" in failed_body
+    assert "当时没发出去" in tail and "当时没发出去" not in str(prefix)
+    assert first.messages[0] == recovery.messages[0]
+    ordinary_bodies = user_bodies(split_request(first)[0])
+    assert (
+        "fictional failed original" in ordinary_bodies[0]
+        and "fictional later history" in ordinary_bodies[1]
+    )
+    assert_prefix(first, second)
 
 
 async def test_history_other_conversation_is_live_while_group_read_is_pending(h):

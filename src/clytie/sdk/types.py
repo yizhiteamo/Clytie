@@ -341,6 +341,7 @@ class ToolCall(SDKModel):
 
 
 class ChatMessage(SDKModel):
+    cache_breakpoint: bool = False
     role: Literal["system", "user", "assistant", "tool"]
     parts: FrozenList[MessagePart] = Field(default_factory=FrozenList)
     tool_calls: FrozenList[ToolCall] = Field(default_factory=FrozenList)
@@ -376,6 +377,7 @@ class Budget(SDKModel):
 
 
 class ModelRequest(SDKModel):
+    callable_tools: FrozenList[str] | None = None
     messages: FrozenList[ChatMessage] = Field(default_factory=FrozenList)
     tools: FrozenList[ToolSpec] = Field(default_factory=FrozenList)
     budget: Budget
@@ -383,6 +385,7 @@ class ModelRequest(SDKModel):
 
 
 class TokenUsage(SDKModel):
+    cache_write_input_tokens: int | None = Field(default=None, ge=0, strict=True)
     cached_input_tokens: int | None = Field(default=None, ge=0, strict=True)
     input_tokens: int | None = None
     output_tokens: int | None = None

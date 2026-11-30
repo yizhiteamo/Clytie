@@ -219,6 +219,6 @@ def test_voice_sdk_and_plugin_versions():
     from clytie.sdk import __version__
 
     manifest = json.loads((Path(__file__).parents[1] / "plugin.json").read_text(encoding="utf-8"))
-    assert __version__ == "0.26.0"
+    assert __version__ == "0.27.0"
     assert manifest["version"] == "0.2.0"
-    assert manifest["requires"]["sdk"] == ">=0.26,<0.27"
+    assert manifest["requires"]["sdk"] == ">=0.26,<0.28"

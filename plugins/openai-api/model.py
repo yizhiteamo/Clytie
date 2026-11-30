@@ -13,9 +13,9 @@ from clytie.sdk.types import ModelFeatures, ModelTurn, TokenUsage, ToolCall
 MAX_BYTES = 20 * 1024 * 1024
 
 
-def cached_input(usage, details_key):
+def cache_tokens(usage, details_key, field):
     details = usage.get(details_key)
-    value = details.get("cached_tokens") if isinstance(details, dict) else None
+    value = details.get(field) if isinstance(details, dict) else None
     return value if type(value) is int and value >= 0 else None
 
 
@@ -39,6 +39,7 @@ class OpenAIModel:
         ):
             raise ValueError("invalid base_url")
         self.api = config.get("api", "chat_completions")
+        self.prompt_cache = config.get("prompt_cache", False)
         self.image_detail = config.get("image_detail", "high")
         self.effort = config.get("reasoning_effort")
         if self.api not in {"chat_completions", "responses"}:
@@ -124,6 +125,10 @@ class OpenAIModel:
                 if any(p["type"] == "image_url" for p in parts)
                 else "\n".join(p["text"] for p in parts)
             )
+            if self.prompt_cache and self.api == "chat_completions" and message.cache_breakpoint:
+                if isinstance(content, str):
+                    content = [{"type": "text", "text": content}]
+                content[-1]["prompt_cache_breakpoint"] = {"mode": "explicit"}
             item = {"role": message.role, "content": content}
             if message.tool_calls:
                 if not self._features.supports_tools:
@@ -145,7 +150,11 @@ class OpenAIModel:
                 item["tool_call_id"] = message.tool_call_id
             messages.append(item)
         body = {"model": self.model, "messages": messages, "stream": False}
-        if req.tools:
+        tools = req.tools
+        if not self.prompt_cache and req.callable_tools is not None:
+            by_name = {tool.name: tool for tool in tools}
+            tools = [by_name[name] for name in req.callable_tools if name in by_name]
+        if tools:
             if not self._features.supports_tools:
                 raise ValueError("tools disabled")
             body["tools"] = [
@@ -161,12 +170,32 @@ class OpenAIModel:
                         "parameters": t.model_dump(mode="json")["parameters"],
                     },
                 }
-                for t in req.tools
+                for t in tools
             ]
         if self.api == "responses":
-            body = self._responses_body(body, req.trace_id)
+            body = self._responses_body(body, req.trace_id, req.messages)
         elif self.effort is not None:
             body["reasoning_effort"] = self.effort
+        if self.prompt_cache and body.get("tools") and req.callable_tools is not None:
+            if not req.callable_tools:
+                body["tool_choice"] = "none"
+            elif self.api == "responses":
+                body["tool_choice"] = {
+                    "type": "allowed_tools",
+                    "mode": "auto",
+                    "tools": [{"type": "function", "name": name} for name in req.callable_tools],
+                }
+            else:
+                body["tool_choice"] = {
+                    "type": "allowed_tools",
+                    "allowed_tools": {
+                        "mode": "auto",
+                        "tools": [
+                            {"type": "function", "function": {"name": name}}
+                            for name in req.callable_tools
+                        ],
+                    },
+                }
         return json.dumps(body, ensure_ascii=False).encode("utf-8")
 
     def _expire_reasoning(self):
@@ -175,10 +204,10 @@ class OpenAIModel:
             if now - created >= 600:
                 del self._reasoning[key]
 
-    def _responses_body(self, chat, trace_id):
+    def _responses_body(self, chat, trace_id, messages):
         self._expire_reasoning()
         items = []
-        for message in chat["messages"]:
+        for message, source in zip(chat["messages"], messages):
             role, content = message["role"], message["content"]
             if role == "tool":
                 items.append(
@@ -205,6 +234,13 @@ class OpenAIModel:
                             for p in content
                         ]
                     )
+                if self.prompt_cache and (
+                    role == "system" or (role == "user" and source.cache_breakpoint)
+                ):
+                    if isinstance(content, str):
+                        content = [{"type": "input_text", "text": content}]
+                    if source.cache_breakpoint and content:
+                        content[-1]["prompt_cache_breakpoint"] = {"mode": "explicit"}
                 items.append(
                     {"role": "developer" if role == "system" else role, "content": content}
                 )
@@ -306,7 +342,12 @@ class OpenAIModel:
         usage = {}
         raw_usage = data.get("usage")
         if isinstance(raw_usage, dict):
-            usage["cached_input_tokens"] = cached_input(raw_usage, "prompt_tokens_details")
+            usage["cached_input_tokens"] = cache_tokens(
+                raw_usage, "prompt_tokens_details", "cached_tokens"
+            )
+            usage["cache_write_input_tokens"] = cache_tokens(
+                raw_usage, "prompt_tokens_details", "cache_write_tokens"
+            )
             for source, target in (
                 ("prompt_tokens", "input_tokens"),
                 ("completion_tokens", "output_tokens"),
@@ -346,7 +387,12 @@ class OpenAIModel:
                 for key in ("input_tokens", "output_tokens")
                 if type(raw_usage.get(key)) is int and raw_usage[key] >= 0
             }
-            usage["cached_input_tokens"] = cached_input(raw_usage, "input_tokens_details")
+            usage["cached_input_tokens"] = cache_tokens(
+                raw_usage, "input_tokens_details", "cached_tokens"
+            )
+            usage["cache_write_input_tokens"] = cache_tokens(
+                raw_usage, "input_tokens_details", "cache_write_tokens"
+            )
         if data.get("status") != "completed":
             return self._error("incomplete_response", usage=usage)
         try:

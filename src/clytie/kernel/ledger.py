@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+from collections import deque
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from uuid import uuid4
@@ -82,6 +83,8 @@ class Ledger:
     """运行期间由上层持有 ledger/.lock；只读实例不修正或创建任何文件。"""
 
     def __init__(self, path, companion_id, clock, *, readonly=False, coordination=None):
+        self._visible_receipts = {}
+        self._receipt_revision = 0
         self.path, self.companion_id, self.clock = path, companion_id, clock
         self.readonly = readonly
         self.coordination = coordination
@@ -717,7 +720,17 @@ class Ledger:
             self._aggregate(intent["trace_id"])
         return n
 
+    def visible_receipts_since(self, conversation_id, revision, limit):
+        """同一时钟刻度内首次进入历史的收据。只在当前进程记住已订阅会话的新变化。"""
+        recent = self._visible_receipts.get(conversation_id)
+        if recent is None or recent.maxlen != limit:
+            recent = self._visible_receipts[conversation_id] = deque(recent or (), maxlen=limit)
+        while recent and recent[0][0] <= revision:
+            recent.popleft()
+        return self._receipt_revision, {key for _, key in recent}
+
     def record_receipt(self, intent_id, n, receipt, *, retry=False, on_confirmed=None):
+        became_visible = False
         with self.transaction():
             key = encode([intent_id, n])
             attempt = self.get("attempt", key)
@@ -743,6 +756,11 @@ class Ledger:
             attempt.update(status=status, receipt=value, receipt_written_at=self.now())
             self.put("attempt", key, attempt)
             if n == intent["attempts"]:
+                became_visible = (
+                    not intent["status_reaction"]
+                    and status in {"sent", "unknown"}
+                    and intent["status"] not in {"sent", "unknown"}
+                )
                 intent["status"] = (
                     "retry_wait"
                     if retry and not late and not intent["status_reaction"] and status == "failed"
@@ -763,7 +781,12 @@ class Ledger:
                     on_confirmed(intent)
             if late:
                 self.audit("late_receipt", trace_id=intent["trace_id"], content=value)
-            return not late
+        # SQLite 提交成功后才公布；账本所有者串行执行收据写入与上下文快照。
+        recent = self._visible_receipts.get(intent["conversation_id"])
+        if became_visible and recent is not None:
+            self._receipt_revision += 1
+            recent.append((self._receipt_revision, intent_id))
+        return not late
 
     def fail_intent(self, intent_id, code):
         with self.transaction():

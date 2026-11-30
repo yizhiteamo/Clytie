@@ -1,5 +1,10 @@
 # 变更记录
 
+## SDK 0.27.0（提示缓存）
+
+- 模型请求可用 `callable_tools` 指定本轮允许调用的工具。消息的 `cache_breakpoint` 标记可缓存的前缀，用量的 `cache_write_input_tokens` 记录缓存写入数。
+- `openai-api` 0.2.0 新增 `prompt_cache` 配置，默认关闭。
+
 ## SDK 0.26.0（转写提示词）
 
 - 转写接口新增可选关键字参数 `hints`。声明要求 SDK 0.26 及以上的转写插件会收到伴侣配置生成的词表。旧插件沿用原调用方式。

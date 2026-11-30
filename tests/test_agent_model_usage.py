@@ -46,6 +46,7 @@ async def test_usage_single_result_and_safe_fields(tmp_path, ending):
                 duration_ms=0,
                 prepared=False,
                 cached_input_tokens=None,
+                cache_write_input_tokens=None,
                 image_count=0,
                 image_bytes=0,
                 finish=ending,
@@ -65,6 +66,7 @@ async def test_usage_single_result_and_safe_fields(tmp_path, ending):
             "duration_ms",
             "prepared",
             "cached_input_tokens",
+            "cache_write_input_tokens",
             "finish",
             "timing",
         }

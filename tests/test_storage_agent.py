@@ -112,6 +112,7 @@ async def model_agent(storage):
     record = await run_sync(ledger, ledger.open_record, conversation=conversation)
     agent = Agent.__new__(Agent)
     agent.ledger, agent.clock, agent.config = ledger, clock, {"model": {"plugin": "fake-model"}}
+    agent.host = SimpleNamespace(manifests={})
     agent.protection = SimpleNamespace(update=lambda _: None)
     agent.background = set()
     agent.kernel = SimpleNamespace(

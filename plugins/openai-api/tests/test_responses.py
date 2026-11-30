@@ -145,13 +145,14 @@ async def test_responses_text_usage_and_fixed_fields(create):
             usage={
                 "input_tokens": 11,
                 "output_tokens": 5,
-                "input_tokens_details": {"cached_tokens": 4},
+                "input_tokens_details": {"cached_tokens": 4, "cache_write_tokens": 2},
             },
         )
     )
     turn = await model.generate(sample_request(ctx.clock), CancelToken())
     assert turn.text == "ab" and turn.finish == "stop"
     assert turn.usage.cached_input_tokens == 4
+    assert turn.usage.cache_write_input_tokens == 2
     assert turn.usage.input_tokens == 11 and turn.usage.output_tokens == 5
     args, kwargs = ctx.http.calls[0]
     assert args == ("POST", "https://example.invalid/v1/responses")
@@ -188,6 +189,7 @@ async def test_parallel_calls_text_and_missing_usage(create):
     assert [c.call_id for c in turn.tool_calls] == ["call_a", "call_b"]
     assert turn.usage.input_tokens is None and turn.usage.output_tokens is None
     assert turn.usage.cached_input_tokens is None
+    assert turn.usage.cache_write_input_tokens is None
 
 
 async def test_reasoning_once_order_whitelist_and_trace_isolation(create):
@@ -418,3 +420,119 @@ async def test_invalid_response_does_not_cache_partial_reasoning(create):
     ctx, model = create(output(reasoning(), call_item(), call_item("bad", "[]")))
     assert (await model.generate(sample_request(ctx.clock), CancelToken())).finish == "error"
     assert OPAQUE not in (await model._body(followup(ctx.clock), CancelToken())).decode()
+
+
+@pytest.mark.parametrize("api", ["responses", "chat_completions"])
+@pytest.mark.parametrize("allowed", [["tool_b"], []])
+def test_prompt_cache_tool_subset_and_explicit_response_block(create, api, allowed):
+    ctx, model = create(api=api, prompt_cache=True)
+    specs = [
+        ToolSpec(name=name, description="example", when_not_to_use="", parameters={})
+        for name in ("tool_a", "tool_b")
+    ]
+    marked = ChatMessage(role="system", parts=[TextPart(text="fixed")], cache_breakpoint=True)
+    request = sample_request(ctx.clock).model_copy(
+        update={"messages": [marked], "tools": specs, "callable_tools": allowed}
+    )
+    data = json.loads(asyncio.run(model._body(request, CancelToken())))
+    choice = data["tool_choice"]
+    assert len(data["tools"]) == 2
+    if api == "responses":
+        assert data["input"][0] == {
+            "role": "developer",
+            "content": [
+                {
+                    "type": "input_text",
+                    "text": "fixed",
+                    "prompt_cache_breakpoint": {"mode": "explicit"},
+                }
+            ],
+        }
+        assert choice == (
+            {
+                "type": "allowed_tools",
+                "mode": "auto",
+                "tools": [{"type": "function", "name": "tool_b"}],
+            }
+            if allowed
+            else "none"
+        )
+    else:
+        assert data["messages"][0] == {
+            "role": "system",
+            "content": [
+                {"type": "text", "text": "fixed", "prompt_cache_breakpoint": {"mode": "explicit"}}
+            ],
+        }
+        assert choice == (
+            {
+                "type": "allowed_tools",
+                "allowed_tools": {
+                    "mode": "auto",
+                    "tools": [{"type": "function", "function": {"name": "tool_b"}}],
+                },
+            }
+            if allowed
+            else "none"
+        )
+
+
+@pytest.mark.parametrize("api", ["responses", "chat_completions"])
+def test_prompt_cache_off_preserves_original_wire_bytes(create, api):
+    ctx, model = create(api=api, prompt_cache=False)
+    spec = ToolSpec(name="tool_a", description="example", when_not_to_use="", parameters={})
+    other = spec.model_copy(update={"name": "tool_b"})
+    msg = ChatMessage(role="system", parts=[TextPart(text="fixed")])
+    original = sample_request(ctx.clock).model_copy(
+        update={"messages": [msg], "tools": [other, spec]}
+    )
+    cached = original.model_copy(
+        update={
+            "messages": [msg.model_copy(update={"cache_breakpoint": True})],
+            "tools": [spec, other],
+            "callable_tools": ["tool_b", "tool_a"],
+        }
+    )
+    functions = [
+        {"name": name, "description": "example\n\n[]", "parameters": {}}
+        for name in ("tool_b", "tool_a")
+    ]
+    if api == "responses":
+        legacy = {
+            "model": "fictional-model",
+            "input": [{"role": "developer", "content": "fixed"}],
+            "stream": False,
+            "store": False,
+            "include": ["reasoning.encrypted_content"],
+            "tools": [
+                {"type": "function", **definition, "strict": False} for definition in functions
+            ],
+        }
+    else:
+        legacy = {
+            "model": "fictional-model",
+            "messages": [{"role": "system", "content": "fixed"}],
+            "stream": False,
+            "tools": [{"type": "function", "function": definition} for definition in functions],
+        }
+    legacy_bytes = json.dumps(legacy, ensure_ascii=False).encode("utf-8")
+    assert asyncio.run(model._body(original, CancelToken())) == legacy_bytes
+    assert asyncio.run(model._body(cached, CancelToken())) == legacy_bytes
+
+
+def test_responses_ignores_assistant_breakpoint(create):
+    ctx, model = create(prompt_cache=True)
+    marked = ChatMessage(
+        role="assistant", parts=[TextPart(text="prior answer")], cache_breakpoint=True
+    )
+    req = sample_request(ctx.clock).model_copy(update={"messages": [marked]})
+    body = json.loads(asyncio.run(model._body(req, CancelToken())))
+    assert body["input"] == [{"role": "assistant", "content": "prior answer"}]
+
+
+@pytest.mark.parametrize("api", ["responses", "chat_completions"])
+def test_cache_enabled_without_tools_omits_tool_choice(create, api):
+    ctx, model = create(api=api, supports_tools=False, prompt_cache=True)
+    req = sample_request(ctx.clock).model_copy(update={"tools": [], "callable_tools": []})
+    body = json.loads(asyncio.run(model._body(req, CancelToken())))
+    assert "tools" not in body and "tool_choice" not in body

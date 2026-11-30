@@ -226,7 +226,8 @@ async def test_l1_variants_all_reach_model(tmp_path, text):
     agent, _, model = await make_agent(tmp_path)
     await agent.receive(event(agent, text))
     await agent.drain()
-    assert text in text_parts(model.requests[0].messages[-1].parts)
+    (current,) = [m for m in model.requests[0].messages if m.role == "user"]
+    assert text in text_parts(current.parts)
     for word in ["停车场", "别停", "停止绘画吧"]:
         assert fast_cancel(event(agent, word).message, ["停", "停止"]) is None
     assert fast_cancel(event(agent, "！停 ABCDEF12！").message, ["停"]) == {"task_id": "abcdef12"}
@@ -401,7 +402,7 @@ async def test_proactive_topics_decline_and_no_tools(tmp_path):
     await agent.submit("owner_private", topic="fictional next", reason="test")
     await agent.drain()
     assert len(channel.sent) == 1 and channel.sent[0].kind == "proactive"
-    assert all(not r.tools for r in model.requests)
+    assert all(r.callable_tools == () for r in model.requests)
     assert all("主动开口时暂不使用能力" in text_parts(r.messages[1].parts) for r in model.requests)
     with pytest.raises(ValueError):
         await agent.submit("owner_private", parts=[TextPart(text="bad")], reason="test")
