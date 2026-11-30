@@ -41,6 +41,7 @@ tool_scopes:
 
 - 不可用时，原因代码为 `permission`，与原有的权限不足相同。模型看到的说明文字不区分"被排除"和"没有权限"，避免伴侣说出"你被拉黑了"。
 - 同一个判定在两个时间点执行：装配本轮工具时（不可用的工具不放进 `ModelRequest.tools`），以及工具真正执行前。执行前再判一次，是为了防止模型调用本轮没有提供的工具；判定失败时工具结果为 `denied`，不调用插件。
+  - B13 起，对声明 SDK 0.27 及以上的模型插件，装配时改为不放进 `ModelRequest.callable_tools`；`tools` 保持当前场景的全部工具（prompt-cache-spec §8）。执行前的判定不变。
 - `tool_scopes` 和 `permissions` 一样在伴侣启动时读取，修改后重启生效。
 - 主动开口没有说话人。带 `tools = true` 时，按主人在目标私聊中的身份做上面的判定，并且只考虑 `proactive.tools` 中列出的能力（proactive-spec §4，SDK 0.18）。
 
@@ -63,7 +64,7 @@ tool_scopes:
 ## 6. 验收
 
 1. 判定表：私聊 owner 可用、私聊 member 不可用；群里四种角色都可用；`exclude` 中的人在群里不可用；`owner` 不受 `exclude` 影响；未写进 `tool_scopes` 的工具行为不变。
-2. 不可用的工具不出现在 `ModelRequest.tools` 中，能力状态的原因是 `permission`，说明文字与权限不足相同。
+2. 不可用的工具不出现在 `ModelRequest.tools` 中，能力状态的原因是 `permission`，说明文字与权限不足相同。B13 起对 SDK 0.27 的模型插件改为断言不出现在 `callable_tools` 中。
 3. 执行前判定：假模型对被排除的人调用了画图工具（本轮没有提供），工具结果为 `denied`，不调用插件。
 4. 第 4 节的每种无效配置各有测试。
 5. 离线端到端：同一个群里，普通成员能画图，被排除的人请求画图时模型拿不到画图工具；私聊中 member 拿不到画图工具。

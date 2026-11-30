@@ -167,6 +167,7 @@
 | `max_messages` | 整数 1–1000（100） |
 | `max_chars` | 整数 1,000–200,000（20,000） |
 | `max_single_message_chars` | 整数 100–20,000（2000） |
+| `history_step` | 整数 1–1000（20），不能大于 `max_messages`：聊天记录窗口每次推进的条数（B13，prompt-cache-spec §5） |
 | `material_full_minutes` | 整数 0–1440（15）：资料附全文的时长（content-spec §7） |
 | `material_budget_chars` | 整数 0–100,000（6,000）：单个工具结果和资料全文的字数上限（content-spec §7） |
 
