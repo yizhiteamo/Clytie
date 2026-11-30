@@ -8,6 +8,7 @@ import socket
 import sqlite3
 from uuid import uuid4
 
+import pytest
 import yaml
 
 from clytie.api.client import Client, detached_start
@@ -135,6 +136,7 @@ def test_startup_observation_retains_only_fixed_codes_and_real_bind_result(tmp_p
     assert "fictional-private-detail" not in json.dumps(result)
 
 
+@pytest.mark.xdist_group("daemon_races")
 async def test_real_daemon_restart_blocks_orphan_io_but_other_companion_chats(tmp_path):
     home, source = fictional_home(tmp_path)
     clock, client = SystemClock(), Client(home)

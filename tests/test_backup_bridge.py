@@ -204,6 +204,7 @@ async def test_shutdown_poll_does_not_claim_an_older_memory_job(tmp_path):
     assert request.scope == "instance"
 
 
+@pytest.mark.xdist_group("timed_storage")
 async def test_controller_shutdown_creates_once_after_worker_cancel_drain(tmp_path):
     import asyncio
     import sqlite3
@@ -339,7 +340,7 @@ async def test_worker_bridge_uses_live_provider_and_keeps_writes_responsive(onli
 
 @pytest.mark.parametrize("source", ["database", "asset"])
 async def test_cancel_during_live_copy_finishes_chat_and_releases_resources(
-    tmp_path_factory, monkeypatch, source
+    short_tmp_path, monkeypatch, source
 ):
     import asyncio
     import threading
@@ -355,7 +356,7 @@ async def test_cancel_during_live_copy_finishes_chat_and_releases_resources(
     from clytie.sdk.types import ImagePart
     from clytie.supervisor.companion import Companion
 
-    runtime = Companion(private_home(tmp_path_factory.mktemp("io")), "companion_a", SystemClock())
+    runtime = Companion(private_home(short_tmp_path), "companion_a", SystemClock())
     await runtime.start()
     workers, sessions, _ = live_backup_workers(runtime)
     operation = "c" * 32

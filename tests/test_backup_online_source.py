@@ -47,8 +47,8 @@ class Plugin:
 
 
 @pytest.fixture
-async def online(tmp_path, request):
-    home, _ = fictional(tmp_path)
+async def online(short_tmp_path, request):
+    home, _ = fictional(short_tmp_path)
     plugin(
         home,
         "snapshot-test",

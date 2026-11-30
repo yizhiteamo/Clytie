@@ -120,6 +120,8 @@ def test_workflow_keeps_required_matrix_and_gates_only_post_scan_steps():
     scan = next(i for i, s in enumerate(steps) if s.get("name") == "Public content scan")
     assert all("if" not in s for s in steps[: scan + 1])
     assert all(s.get("if") == "steps.scope.outputs.scope != 'docs'" for s in steps[scan + 1 :])
+    offline = next(s for s in steps if s.get("id") == "offline_tests")
+    assert "pytest -n auto --dist loadgroup" in offline["run"]
     scope = next(s for s in steps if s.get("id") == "scope")
     assert "scope=full" in scope["run"]
     assert "--github" in scope["run"]

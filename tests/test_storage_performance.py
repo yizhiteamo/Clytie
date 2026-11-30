@@ -295,6 +295,7 @@ def test_merge_all_scale_directories_checks_conditions(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.xdist_group("timed_storage")
 async def test_real_owner_probe_separates_acceptance_from_completion(tmp_path):
     module = script("benchmark_storage_control")
     for mode in ("fsync", "sqlite_commit"):

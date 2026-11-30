@@ -225,6 +225,7 @@ async def test_main_stdout_does_not_publish_raw_metrics(tmp_path, monkeypatch, c
 
 
 @pytest.mark.asyncio
+@pytest.mark.xdist_group("timed_storage")
 async def test_benchmark_real_online_capture_and_fixed_load(tmp_path):
     module = benchmark()
     result = await module.run_case(
@@ -279,6 +280,7 @@ async def test_benchmark_real_online_capture_and_fixed_load(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.xdist_group("timed_storage")
 async def test_large_asset_benchmark_uses_production_registry_and_declaration(tmp_path):
     module = benchmark()
     result = await module.run_case(

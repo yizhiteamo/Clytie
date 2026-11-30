@@ -495,7 +495,7 @@ async def test_offline_backup_apply_keeps_original_store_and_moves_temporary_val
 @pytest.mark.parametrize("managed", [False], indirect=True)
 @pytest.mark.parametrize("hosted", [False, True])
 async def test_backup_apply_eof_after_db_commit_preserves_evidence_and_slot(
-    managed, tmp_path, monkeypatch, hosted
+    managed, short_tmp_path, monkeypatch, hosted
 ):
     from contextlib import contextmanager
 
@@ -506,7 +506,7 @@ async def test_backup_apply_eof_after_db_commit_preserves_evidence_and_slot(
 
     runtime, memory, _, _ = managed
     runtime.management_journals = {}
-    offline_home, arguments = external_backup(tmp_path / "external")
+    offline_home, arguments = external_backup(short_tmp_path / "external")
     home = runtime.home if hosted else offline_home
     api = MemoryAPI(home, clock=SystemClock(), hosted=runtime if hosted else None)
     plan = await api.backup_plan("companion_a", **arguments)

@@ -60,7 +60,7 @@ jobs:
       - name: Offline tests
         if: steps.scope.outputs.scope != 'docs'
         id: offline_tests
-        run: uv run --no-sync pytest -v
+        run: uv run --no-sync pytest -n auto --dist loadgroup -v
       - name: Validate fictional home
         if: steps.scope.outputs.scope != 'docs'
         run: uv run --no-sync python -m clytie status --home examples/home --json

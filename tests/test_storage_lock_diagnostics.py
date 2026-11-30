@@ -9,6 +9,8 @@ import threading
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from clytie.backup.coordination import CaptureCoordinator
 from clytie.plugin_host import locking
 from clytie.sdk.testing import MockClock
@@ -158,6 +160,7 @@ async def test_nonblocking_lock_failure_is_counted_without_changing_retry(tmp_pa
         await owner.close()
 
 
+@pytest.mark.xdist_group("timed_storage")
 async def test_short_diagnostic_run_keeps_raw_evidence_and_scannable_summary(
     tmp_path, monkeypatch, capsys
 ):
