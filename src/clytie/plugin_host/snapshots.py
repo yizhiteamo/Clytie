@@ -10,7 +10,7 @@ import re
 import stat
 import tempfile
 import threading
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -31,17 +31,41 @@ def identifier(value):
 
 
 def contained(root, path):
-    root, path = Path(root).resolve(), Path(path)
-    if not path.resolve().is_relative_to(root):
+    def comparable(value):
+        # Only DOS drives and UNC shares have equivalent ordinary and extended names.
+        if isinstance(value, PureWindowsPath):
+            if value.drive[:8].casefold() == "\\\\?\\unc\\":
+                return PureWindowsPath("\\\\" + str(value)[8:])
+            if re.fullmatch(r"\\\\\?\\[A-Za-z]:", value.drive):
+                return PureWindowsPath(str(value)[4:])
+        return value
+
+    # Path() discards trailing separators and "."; validate the supplied spelling first.
+    leaf = os.path.basename(os.fspath(path))
+    path = Path(path)
+    if leaf in {"", ".", ".."} or PureWindowsPath(path.name).drive:
+        raise SnapshotError("path escapes permitted directory")
+    if isinstance(path, PureWindowsPath) and (
+        (path.drive and not path.root) or leaf.rstrip(" ") in {"", ".", ".."} or path.is_reserved()
+    ):
+        raise SnapshotError("path escapes permitted directory")
+
+    root = comparable(Path(root).resolve())
+    # A concurrent rename or deletion can give a Windows leaf a transient OS name.
+    candidate = comparable(path.parent.resolve()) / path.name
+    if not candidate.is_relative_to(root):
         raise SnapshotError("path escapes permitted directory")
     for parent in (path, *path.parents):
-        if parent.is_symlink() or (
-            parent.exists()
-            and getattr(parent.lstat(), "st_file_attributes", 0)
-            & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-        ):
-            raise SnapshotError("symlinks are not supported in private state")
-        if parent == root:
+        try:
+            info = parent.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            pass  # No entry here; still inspect each parent.
+        else:
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & getattr(
+                stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0
+            ):
+                raise SnapshotError("symlinks are not supported in private state")
+        if comparable(parent) == root:
             break
     return path
 
