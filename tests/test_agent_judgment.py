@@ -9,7 +9,7 @@ import pytest
 from clytie.agent.judgment import AttentionJudgments
 from clytie.sdk import CancelToken
 from clytie.sdk.behavior import JudgeFacts
-from clytie.sdk.types import ModelTurn
+from clytie.sdk.types import Addressed, ModelTurn
 
 from .test_agent import event, finish, make_agent
 
@@ -24,6 +24,7 @@ FACTS = JudgeFacts(
     name_hit=False,
 )
 ANSWER = {"join": True, "focus": None, "new_topic": False}
+FIELDS_ONLY = "只返回列出的字段，不写理由，也不写想说的话。"
 
 
 def group(agent, text, **options):
@@ -56,8 +57,9 @@ async def test_follow_up_prompt_and_legacy_facts(tmp_path, follow_up):
         result = await AttentionJudgments(agent).decide(item.conversation, [item], facts)
         assert result.join
         prompt = text(model.requests[0].messages[0])
+        assert prompt.count(FIELDS_ONLY) == 1
         if facts.follow_up == "none":
-            assert prompt == (
+            assert prompt.replace(FIELDS_ONLY, "") == (
                 "你看到群里这些消息，像平常一样想想要不要接话。话题与你无关、已经聊累了，"
                 "或者没有想说的话，都可以不接。"
                 "有人在叫或问另一个人时（叫了别人的名字、@ 了别人、回复别人），那是在和那个人说话，一般不接。"
@@ -206,18 +208,33 @@ async def test_scene_persona_and_visible_quote_without_duplicate_history(tmp_pat
 
 
 @pytest.mark.parametrize(
-    "turn,failure",
+    "turn,failure,field,kind",
     [
-        ({"finish": "error"}, "model_error"),
-        ({"finish": "tool_calls"}, "schema"),
-        ({"finish": "stop", "text": json.dumps(dict(ANSWER, calling_me=1))}, "schema"),
-        ({"finish": "stop", "text": "fictional-model-garbage"}, "no_json"),
-        ({"finish": "stop", "text": json.dumps(dict(ANSWER, join="yes"))}, "schema"),
-        ({"finish": "stop", "text": json.dumps(dict(ANSWER, focus=99))}, "focus_range"),
-        ({"finish": "stop", "text": '{"extra":{"x":"}"}} ' + json.dumps(ANSWER)}, "schema"),
+        ({"finish": "error"}, "model_error", None, None),
+        ({"finish": "tool_calls"}, "schema", "join", "missing"),
+        (
+            {"finish": "stop", "text": json.dumps(dict(ANSWER, calling_me=1))},
+            "schema",
+            "calling_me",
+            "type",
+        ),
+        ({"finish": "stop", "text": "fictional-model-garbage"}, "no_json", None, None),
+        (
+            {"finish": "stop", "text": json.dumps(dict(ANSWER, join="yes"))},
+            "schema",
+            "join",
+            "type",
+        ),
+        ({"finish": "stop", "text": json.dumps(dict(ANSWER, focus=99))}, "focus_range", None, None),
+        (
+            {"finish": "stop", "text": '{"fictional_extra":{"x":"}"}} ' + json.dumps(ANSWER)},
+            "schema",
+            "join",
+            "missing",
+        ),
     ],
 )
-async def test_judge_invalid_turn_fails_once(tmp_path, turn, failure):
+async def test_judge_invalid_turn_fails_once(tmp_path, turn, failure, field, kind):
     agent, _, model = await make_agent(tmp_path, turn)
     try:
         msg = group(agent, "fictional input")
@@ -227,16 +244,19 @@ async def test_judge_invalid_turn_fails_once(tmp_path, turn, failure):
         (row,) = [r for r in agent.ledger.rows("audit") if r.get("purpose") == "attention"]
         assert row["status"] == "failed" and row["input_tokens"] is None
         assert (row["kind"], row["failure"]) == ("model.usage", failure)
-        assert "fictional-model-garbage" not in json.dumps(row)
+        assert (row.get("schema_field"), row.get("schema_kind")) == (field, kind)
+        assert "extra_fields" not in row
+        assert all(s not in json.dumps(row) for s in ("fictional-model-garbage", "fictional_extra"))
     finally:
         await finish(agent)
 
 
 @pytest.mark.parametrize("recheck", [False, True])
 async def test_attention_extracts_first_object_from_prose_and_fence(tmp_path, recheck):
-    answer = {"send": False} if recheck else dict(ANSWER, focus=1)
+    answer = {"send": False} if recheck else {"join": True, "focus": "0" * 5000 + "1"}
+    answer.update(fictional_reason="fictional-model-content", fictional_draft={"nested": True})
     output = "说明 {非 JSON}。\n```json\n" + json.dumps(answer) + "\n```\n附注 {}"
-    agent, _, _ = await make_agent(tmp_path, {"finish": "stop", "text": output})
+    agent, _, model = await make_agent(tmp_path, {"finish": "stop", "text": output})
     try:
         msg = group(agent, "fictional input")
         judge = AttentionJudgments(agent)
@@ -245,6 +265,99 @@ async def test_attention_extracts_first_object_from_prose_and_fence(tmp_path, re
         else:
             result = await judge.decide(msg.conversation, [msg], FACTS)
             assert result.status == "ok" and result.focus == msg.message.ref
+            assert result.new_topic is False
+        assert FIELDS_ONLY in text(model.requests[0].messages[0])
+        (row,) = [r for r in agent.ledger.rows("audit") if r.get("purpose") == "attention"]
+        assert (row["status"], row["extra_fields"]) == ("ok", 2)
+        assert all(key not in row for key in ("failure", "schema_field", "schema_kind"))
+        assert all(
+            s not in json.dumps(row)
+            for s in ("fictional_reason", "fictional_draft", "fictional-model-content")
+        )
+    finally:
+        await finish(agent)
+
+
+@pytest.mark.parametrize(
+    "fields,name_hit,failure,field,kind",
+    [
+        ({"join": True}, False, None, None, None),
+        ({"join": 1}, False, "schema", "join", "type"),
+        ({"join": True, "new_topic": 0}, False, "schema", "new_topic", "type"),
+        *[
+            ({"join": True, "focus": value}, False, "schema", "focus", "type")
+            for value in (True, 1.0, " 1", "+1", "1.0")
+        ],
+        ({"join": True, "focus": "99"}, False, "focus_range", None, None),
+        ({"join": True, "focus": "9" * 5000}, False, "focus_range", None, None),
+        ({"join": True}, True, "schema", "calling_me", "missing"),
+        ({"join": True, "calling_me": None}, True, "schema", "calling_me", "type"),
+    ],
+)
+async def test_join_optional_fields_and_strict_types(
+    tmp_path, fields, name_hit, failure, field, kind
+):
+    agent, _, _ = await make_agent(tmp_path, {"finish": "stop", "text": json.dumps(fields)})
+    try:
+        item = group(agent, "fictional input")
+        result = await agent.judgments.decide(
+            item.conversation, [item], FACTS.model_copy(update={"name_hit": name_hit})
+        )
+        (row,) = [r for r in agent.ledger.rows("audit") if r.get("purpose") == "attention"]
+        assert (row.get("failure"), row.get("schema_field"), row.get("schema_kind")) == (
+            failure,
+            field,
+            kind,
+        )
+        assert "extra_fields" not in row
+        if failure is None:
+            assert (
+                result.status == "ok"
+                and result.join
+                and result.focus is None
+                and not result.new_topic
+            )
+        else:
+            assert result.status == "failed"
+    finally:
+        await finish(agent)
+
+
+@pytest.mark.parametrize("field", ["send", "respond"])
+@pytest.mark.parametrize(
+    "fields,kind", [({}, "missing"), ({"value": 1}, "type"), ({"value": False}, None)]
+)
+async def test_send_and_stale_validate_decision_and_only_audit_extra_count(
+    tmp_path, field, fields, kind
+):
+    payload = {"fictional_extra": "fictional-model-content"}
+    if "value" in fields:
+        payload[field] = fields["value"]
+    agent, _, model = await make_agent(tmp_path, {"finish": "stop", "text": json.dumps(payload)})
+    try:
+        item = group(agent, "fictional input").model_copy(update={"addressed": Addressed()})
+        if field == "send":
+            sent = await agent.judgments.recheck(item.conversation, [item], "fictional draft")
+            assert sent is (kind is not None)
+        else:
+            result = await agent.judgments.stale(
+                item.conversation, [item], timedelta(hours=1), None
+            )
+            assert result.status == ("failed" if kind else "ok")
+            assert result.join is False
+        assert FIELDS_ONLY in text(model.requests[0].messages[0])
+        (row,) = [r for r in agent.ledger.rows("audit") if r.get("purpose") == "attention"]
+        assert row["kind"] == "model.usage"
+        if kind is None:
+            assert row[field] is False and row["extra_fields"] == 1
+        else:
+            assert (row["failure"], row["schema_field"], row["schema_kind"]) == (
+                "schema",
+                field,
+                kind,
+            )
+            assert "extra_fields" not in row
+        assert all(s not in json.dumps(row) for s in ("fictional_extra", "fictional-model-content"))
     finally:
         await finish(agent)
 
