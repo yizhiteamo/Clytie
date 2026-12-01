@@ -1,8 +1,64 @@
+import shutil
+from pathlib import Path
+
 import pytest
+import yaml
 
 from clytie.api.auth import APIError
 from clytie.api.config_write import ConfigWriter, patch_source, proposal_source
+from clytie.config import load_home
 from clytie.sdk.testing import MockClock
+
+
+@pytest.fixture
+def example_home(tmp_path):
+    example = Path(__file__).resolve().parents[1] / "examples/home"
+    return shutil.copytree(example, tmp_path / "home")
+
+
+def test_first_enable_patch_validates_example_home(example_home):
+    path = example_home / "companions/companion_a/companion.yaml"
+    assert load_home(example_home).valid
+    source = path.read_text(encoding="utf-8")
+    before = yaml.safe_load(source)
+    assert "echo-tool" not in before["plugins"]
+
+    after = patch_source(source, {"plugins": {"echo-tool": {"enabled": True}}})
+    path.write_text(after, encoding="utf-8")
+    report = load_home(example_home)
+    assert report.valid, report.errors
+    before["plugins"]["echo-tool"] = {"enabled": True, "config": {}}
+    assert yaml.safe_load(after) == before
+
+
+@pytest.mark.parametrize(
+    "plugins_line",
+    ["", "...\r\n", "plugins: {}  # keep map comment\r\n"],
+    ids=["omitted", "document-end", "empty-map"],
+)
+def test_first_plugin_entry_uses_manifest_defaults(example_home, plugins_line):
+    path = example_home / "companions/companion_a/companion.yaml"
+    companion = yaml.safe_load(path.read_bytes())
+    del companion["plugins"]
+    source = yaml.safe_dump(companion, sort_keys=False, line_break="\r\n") + plugins_line
+    path.write_bytes(source.encode("utf-8"))
+    assert load_home(example_home).valid
+
+    writer = ConfigWriter(example_home, MockClock())
+    assert writer.save("companion_a", {"plugins": {"reply-form": {"enabled": True}}}) == {
+        "saved": True
+    }
+    saved = path.read_bytes().decode("utf-8")
+    assert "\n" not in saved.replace("\r\n", "")
+    if "# keep" in plugins_line:
+        assert "# keep map comment" in saved
+    if plugins_line == "...\r\n":
+        assert saved.endswith(plugins_line)
+    assert yaml.safe_load(saved)["plugins"] == {"reply-form": {"enabled": True, "config": {}}}
+    report = load_home(example_home)
+    assert report.valid, report.errors
+    effective = report.plugin_configs["companion_a"]["plugins"]["reply-form"]
+    assert effective["tuning"]["min_chars"] == 60
 
 
 def test_scalar_patch_preserves_all_other_bytes():
@@ -14,7 +70,12 @@ def test_scalar_patch_preserves_all_other_bytes():
 
 @pytest.mark.parametrize(
     "source",
-    ["plugins: &alias {}\n", "plugins:\n  echo-tool: {enabled: true}\n", "plugins:\n  <<: {}\n"],
+    [
+        "plugins: &alias {}\n",
+        "plugins: {echo-tool: {enabled: true}}\n",
+        "plugins:\n  echo-tool: {enabled: true}\n",
+        "plugins:\n  <<: {}\n",
+    ],
 )
 def test_unsafe_yaml_is_not_reformatted(source):
     with pytest.raises(APIError, match="config_not_writable"):

@@ -17,7 +17,7 @@ from clytie.supervisor.common import read, write
 
 from . import appearance, uploads
 from .auth import APIError, RequestNotDelivered
-from .config_write import ConfigWriter
+from .config_write import ConfigWriter, config_error_field
 from .management_workers import Workers
 from .operations import load_plan
 
@@ -402,19 +402,10 @@ class Management:
         # or error.actual values are returned, and no business plugins are loaded.
         report = self.configuration()
 
-        def field(error):
-            from pathlib import Path
-
-            try:
-                file = Path(error.file).resolve().relative_to(self.home.resolve()).as_posix()
-            except ValueError:
-                file = "plugin_schema"
-            return {"file": file, "pointer": error.pointer, "code": error.code or "config_invalid"}
-
         return {
             "valid": report.valid,
-            "global_errors": [field(e) for e in report.global_errors],
-            "errors": [field(e) for e in report.errors],
+            "global_errors": [config_error_field(self.home, e) for e in report.global_errors],
+            "errors": [config_error_field(self.home, e) for e in report.errors],
             "companions": [{"id": c["id"], "valid": c["valid"]} for c in report.companions],
         }
 
@@ -1048,7 +1039,7 @@ class Management:
         patch = {
             "plugins": {pid: {"enabled": plan["operation"] == "enable"} for pid in plan["steps"]}
         }
-        self.writer.preview(cid, patch)
+        await asyncio.to_thread(self.writer.preview, cid, patch)
         result = await self.transfer(
             cid, "plugins/apply", {"plan_id": plan["plan_id"], "coordinated": True}
         )

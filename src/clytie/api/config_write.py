@@ -53,11 +53,15 @@ def mapping(node):
 
 
 def patch_source(source, patch):
-    root = children(_document(source))
+    document = _document(source)
+    root = children(document)
     newline = "\r\n" if "\r\n" in source else "\n"
     edits = []
     missing = []
-    plugins = children(root["plugins"]) if "plugins" in root else {}
+    plugins_node = root.get("plugins")
+    plugins = mapping(plugins_node) if plugins_node is not None else {}
+    if plugins and plugins_node.flow_style:
+        raise APIError("config_not_writable")
     updates = patch.get("plugins", {})
     if not isinstance(updates, dict):
         raise APIError("config_not_writable")
@@ -67,7 +71,9 @@ def patch_source(source, patch):
             raise APIError("config_not_writable")
         value = "true" if fields["enabled"] else "false"
         if pid not in plugins:
-            missing.append(f"  {pid}:{newline}    enabled: {value}{newline}")
+            missing.append(
+                f"  {json.dumps(pid)}:{newline}    enabled: {value}{newline}    config: {{}}{newline}"
+            )
             continue
         fields_node = children(plugins[pid])
         if "enabled" in fields_node:
@@ -84,29 +90,37 @@ def patch_source(source, patch):
             start = source.rfind("\n", 0, pos.index) + 1
             edits.append((start, start, " " * pos.column + "enabled: " + value + newline))
     if missing:
-        if "plugins" not in root:
-            edits.append(
-                (
-                    len(source),
-                    len(source),
-                    ("" if source.endswith("\n") else newline)
-                    + "plugins:"
-                    + newline
-                    + "".join(missing),
-                )
-            )
+        text = "".join(missing)
+        if plugins_node is None:
+            pos = document.end_mark.index
+            text = "plugins:" + newline + text
         else:
-            node = root["plugins"]
             # New entries only for the conventional indentation; refuse rather than reformat.
-            if node.value and node.value[0][0].start_mark.column != 2:
+            if plugins and plugins_node.value[0][0].start_mark.column != 2:
                 raise APIError("config_not_writable")
-            pos = node.end_mark.index
-            edits.append(
-                (pos, pos, ("" if source[:pos].endswith("\n") else newline) + "".join(missing))
-            )
+            pos = plugins_node.end_mark.index
+            if plugins_node.flow_style:
+                # Open an empty {} into a block after its line, retaining any comment.
+                start = plugins_node.start_mark.index
+                if not re.fullmatch(r"\{[ \t]*\}", source[start:pos]):
+                    raise APIError("config_not_writable")
+                edits.append((start, pos, ""))
+                line_end = source.find("\n", pos)
+                pos = len(source) if line_end < 0 else line_end + 1
+        if pos and source[pos - 1] != "\n":
+            text = newline + text
+        edits.append((pos, pos, text))
     for start, end, text in sorted(edits, reverse=True):
         source = source[:start] + text + source[end:]
     return source
+
+
+def config_error_field(home, error):
+    try:
+        file = Path(error.file).resolve().relative_to(home.resolve()).as_posix()
+    except ValueError:
+        file = "plugin_schema"
+    return {"file": file, "pointer": error.pointer, "code": error.code or "config_invalid"}
 
 
 def proposal_source(source, pid, account, changes):
@@ -240,13 +254,21 @@ class ConfigWriter:
         identifier(cid)
         path = contained(self.home, self.home / "companions" / cid / "companion.yaml")
         try:
-            return patch_source(path.read_bytes().decode("utf-8"), patch)
+            candidate = patch_source(path.read_bytes().decode("utf-8"), patch)
         except APIError as exc:
             exc.result = {
                 "patch": patch,
                 "description": "配置不能安全写回，请手动修改列出的插件 enabled 项",
             }
             raise
+        if any(fields["enabled"] for fields in patch.get("plugins", {}).values()):
+            report = load_home(self.home, _companion_source=(cid, candidate.encode("utf-8")))
+            if not report.valid:
+                raise APIError(
+                    "config_invalid",
+                    result={"errors": [config_error_field(self.home, e) for e in report.errors]},
+                )
+        return candidate
 
     def save(self, cid, patch):
         return self._save(cid, lambda source: patch_source(source, patch))

@@ -2,6 +2,7 @@
 
 import shutil
 import socket
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,7 @@ import yaml
 
 from clytie.api.client import Client, detached_start
 from clytie.clock import SystemClock
+from clytie.config import load_home
 from clytie.supervisor.entry import status
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -71,6 +73,69 @@ async def test_real_detach_explicit_port_failure_leaves_no_daemon(tmp_path):
     assert not status(home)["running"]
 
 
+async def wait_running(client, clock):
+    for _ in range(200):
+        response = await client.request("GET", "/api/v1/status")
+        if all(row["state"] == "running" for row in response.json["result"]["companions"].values()):
+            return
+        await clock.sleep(0.1)
+    pytest.fail("companions did not reach running")
+
+
+@asynccontextmanager
+async def running_api(home):
+    client, clock = Client(home), SystemClock()
+    try:
+        started = await detached_start(home, clock)
+        assert started["ok"], started
+        await wait_running(client, clock)
+        yield client
+    finally:
+        if status(home)["running"]:
+            await client.request("POST", "/api/v1/supervisor/stop", json={"confirm": True})
+            for _ in range(300):
+                if not status(home)["running"]:
+                    break
+                await clock.sleep(0.1)
+        assert not status(home)["running"]
+
+
+async def test_first_plugin_enable_is_saved_and_survives_companion_restart(
+    short_tmp_path, unused_tcp_port
+):
+    home = short_tmp_path / "home"
+    shutil.copytree(ROOT / "examples/home", home)
+    instance = home / "clytie.local.yaml"
+    config = yaml.safe_load(instance.read_bytes())
+    config["api"] = {"port": unused_tcp_port}
+    instance.write_text(yaml.safe_dump(config), encoding="utf-8")
+    path = home / "companions/companion_a/companion.yaml"
+    assert "echo-tool" not in yaml.safe_load(path.read_bytes())["plugins"]
+    route = "/api/v1/companions/companion_a"
+    async with running_api(home) as client:
+        plan = await client.request(
+            "POST", route + "/plugins/plan", json={"op": "enable", "target": "echo-tool"}
+        )
+        assert plan.status == 200, plan.json
+        result = await client.request(
+            "POST",
+            route + "/plugins/apply",
+            json={"plan_id": plan.json["result"]["plan_id"], "confirm": True},
+        )
+        assert result.status == 200, result.json
+        assert yaml.safe_load(path.read_bytes())["plugins"]["echo-tool"] == {
+            "enabled": True,
+            "config": {},
+        }
+        assert load_home(home).valid
+        restart = await client.request("POST", route + "/restart", json={"confirm": True})
+        assert restart.status == 200, restart.json
+        await wait_running(client, SystemClock())
+        plugins = await client.request("GET", route + "/plugins")
+        assert plugins.status == 200, plugins.json
+        assert any(p["id"] == "echo-tool" and p["enabled"] for p in plugins.json["result"])
+
+
 @pytest.mark.xdist_group("daemon_races")
 async def test_real_two_companion_enable_uninstall_race(tmp_path):
     import asyncio
@@ -81,9 +146,7 @@ async def test_real_two_companion_enable_uninstall_race(tmp_path):
     shutil.copytree(ROOT / "examples/home", home)
     first = home / "companions/companion_a"
     config = yaml.safe_load((first / "companion.yaml").read_bytes())
-    # Both race participants start with a complete, writable disabled binding.
-    config["plugins"]["echo-tool"] = {"enabled": False, "config": {}}
-    (first / "companion.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+    assert "echo-tool" not in config["plugins"]
     second = home / "companions/companion_b"
     shutil.copytree(first, second)
     config["id"] = config["names"]["internal"] = "companion_b"
@@ -98,20 +161,11 @@ async def test_real_two_companion_enable_uninstall_race(tmp_path):
     config["accounts"]["second_bot"] = {"channel": "fake-channel", "account": "1000000004"}
     config["api"] = {"port": port}
     file.write_text(yaml.safe_dump(config, allow_unicode=True), encoding="utf-8")
-    client = Client(home)
-    clock = SystemClock()
+    async with running_api(home) as client:
 
-    async def post(cid, op, data):
-        return await client.request("POST", f"/api/v1/companions/{cid}/plugins/{op}", json=data)
+        async def post(cid, op, data):
+            return await client.request("POST", f"/api/v1/companions/{cid}/plugins/{op}", json=data)
 
-    try:
-        assert (await detached_start(home, clock))["ok"]
-        for _ in range(200):
-            reply = await client.request("GET", "/api/v1/status")
-            if all(x["state"] == "running" for x in reply.json["result"]["companions"].values()):
-                break
-            await clock.sleep(0.1)
-        assert all(x["state"] == "running" for x in reply.json["result"]["companions"].values())
         # Obtain both plans while both processes have the optional plugin disabled.
         plans = await asyncio.gather(
             post("companion_a", "plan", {"op": "uninstall", "target": "echo-tool"}),
@@ -125,18 +179,16 @@ async def test_real_two_companion_enable_uninstall_race(tmp_path):
             ]
         )
         assert sum(r.status == 200 for r in results) == 1, [r.json for r in results]
+        loser = next(r for r in results if r.status != 200)
+        assert loser.json["error"]["code"] in {"plan_stale", "plugin_in_use"}, loser.json
         excluded = read(home / "plugins/.host/uninstalled.json", [])
         plugins = await client.request("GET", "/api/v1/companions/companion_b/plugins")
         active = any(p["id"] == "echo-tool" and p["enabled"] for p in plugins.json["result"])
-        assert not (active and "echo-tool" in excluded)
-    finally:
-        if status(home)["running"]:
-            await client.request("POST", "/api/v1/supervisor/stop", json={"confirm": True})
-            for _ in range(300):
-                if not status(home)["running"]:
-                    break
-                await clock.sleep(0.1)
-        assert not status(home)["running"]
+        assert active == (results[1].status == 200)
+        assert ("echo-tool" in excluded) == (results[0].status == 200)
+        saved = yaml.safe_load((second / "companion.yaml").read_bytes())["plugins"]
+        assert saved.get("echo-tool") == ({"enabled": True, "config": {}} if active else None)
+        assert load_home(home).valid
 
 
 async def test_startup_handshake_ignores_early_ack_and_stops_on_eof():
