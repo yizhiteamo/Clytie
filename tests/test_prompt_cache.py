@@ -1,6 +1,7 @@
 """Offline history and config checks for B13."""
 
 import math
+from datetime import datetime, timezone
 
 import pytest
 
@@ -10,13 +11,16 @@ from clytie.config import load_home
 from .test_config import make_home, write_yaml
 from .test_prompt_prefix import assert_prefix
 
+WINDOW_TIME = datetime(2000, 1, 1, tzinfo=timezone.utc)
+WINDOW_STAMP = "[01-01 00:00] "
+
 
 @pytest.mark.parametrize("step", [1, 20])
 def test_segmented_history_counts_and_start_through_250(step):
     history = []
     limits = {"max_messages": 100, "history_step": step}
     for n in range(1, 251):
-        history.append(Line(str(n), str(n), n, "assistant", str(n), None, None, []))
+        history.append(Line(str(n), str(n), n, "assistant", str(n), None, None, [], WINDOW_TIME))
         window = render_window(
             history,
             [],
@@ -26,16 +30,19 @@ def test_segmented_history_counts_and_start_through_250(step):
             refs={},
             images=None,
             catch_up=None,
+            zone=timezone.utc,
         )
         first = max(0, math.ceil((n - 100) / step) * step)
         assert [m.parts[0].text for m in window.messages] == [
-            str(i) for i in range(first + 1, n + 1)
+            (WINDOW_STAMP if i == first + 1 else "") + str(i) for i in range(first + 1, n + 1)
         ]
 
 
-@pytest.mark.parametrize("step,expected", [(1, 9), (4, 7)])
+@pytest.mark.parametrize("step,expected", [(1, 5), (4, 3)])
 def test_segmented_history_char_budget_drops_whole_steps(step, expected):
-    history = [Line(str(i), str(i), i, "assistant", "1234", None, None, []) for i in range(15)]
+    history = [
+        Line(str(i), str(i), i, "assistant", "1234", None, None, [], WINDOW_TIME) for i in range(15)
+    ]
     window = render_window(
         history,
         [],
@@ -45,6 +52,7 @@ def test_segmented_history_char_budget_drops_whole_steps(step, expected):
         refs={},
         images=None,
         catch_up=None,
+        zone=timezone.utc,
     )
     assert len(window.messages) == expected
 
@@ -55,7 +63,7 @@ def test_short_history_uses_max_messages_as_implicit_step(tmp_path):
     companion["context"] = limits
     write_yaml(home / "companions/companion_a/companion.yaml", companion)
     assert not load_home(home, repo_root=root).errors
-    rows = [Line(str(i), str(i), i, "user", str(i), None, None, []) for i in range(11)]
+    rows = [Line(str(i), str(i), i, "user", str(i), None, None, [], WINDOW_TIME) for i in range(11)]
     window = render_window(
         rows,
         [],
@@ -65,22 +73,24 @@ def test_short_history_uses_max_messages_as_implicit_step(tmp_path):
         refs={},
         images=None,
         catch_up=None,
+        zone=timezone.utc,
     )
-    assert [m.parts[0].text for m in window.messages] == ["10"]
+    assert [m.parts[0].text for m in window.messages] == [WINDOW_STAMP + "10"]
 
 
 def test_long_group_continuation_after_assistant_marks_preceding_user():
-    current = Line("incoming", "1", 0, "user", "abcdefghijkl", None, None, [])
-    sent = Line("sent", "2", 1, "assistant", "answer", None, None, [])
+    current = Line("incoming", "1", 0, "user", "abcdefghijkl", None, None, [], WINDOW_TIME)
+    sent = Line("sent", "2", 1, "assistant", "answer", None, None, [], WINDOW_TIME)
     window = render_window(
         [sent],
         [current],
         group=True,
         number=False,
-        limits={"max_single_message_chars": 8},
+        limits={"max_single_message_chars": len(WINDOW_STAMP) + 8},
         refs={},
         images=None,
         catch_up=None,
+        zone=timezone.utc,
     )
     assert [m.role for m in window.messages] == ["user", "assistant", "user"]
     assert [m.cache_breakpoint for m in window.messages] == [True, False, False]

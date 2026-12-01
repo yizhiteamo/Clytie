@@ -16,6 +16,7 @@ from clytie.sdk import CancelToken
 from clytie.sdk.behavior import JudgeFacts, Judgment
 from clytie.sdk.types import Budget, EventEnvelope, MessageRef, ModelRequest
 
+from .chat_time import current_time_line, history_stamp
 from .context import PART, LedgerSnapshot, message
 from .policy import actor_label
 from .safety_belt import UNREGISTERED_USAGE
@@ -27,12 +28,12 @@ JOIN_FORMAT = (
 )
 JOIN_PROMPT = (
     "你看到群里这些消息，像平常一样想想要不要接话。话题与你无关、已经聊累了，"
-    "或者没有想说的话，都可以不接。" + JOIN_FORMAT
+    "或者没有想说的话，都可以不接。"
 )
 FOLLOW_UP_PROMPT = (
     "你刚在群里说过话。看看大家是在接你的话，还是在和别人聊。"
     "对方在跟你说，或者你对这个话题有自己的看法，就自然地接话。"
-    "如果他们在和别人聊，你也没什么想说的，就让他们继续。" + JOIN_FORMAT
+    "如果他们在和别人聊，你也没什么想说的，就让他们继续。"
 )
 RECHECK_PROMPT = (
     "看一下刚来的消息和你写好的回复，现在还要发这段回复吗？只返回 JSON 对象，send 是布尔值。"
@@ -138,6 +139,17 @@ class AttentionJudgments:
         ]
         tables = {
             "inbound": inbound,
+            "batch_times": {
+                key: (datetime.fromisoformat(at.replace("Z", "+00:00")), bool(historical))
+                for key, at, historical in db.execute(
+                    """SELECT id, CASE WHEN json_extract(data,'$.historical')
+                                THEN json_extract(data,'$.message.sent_at')
+                                ELSE json_extract(data,'$.received_at') END,
+                              json_extract(data,'$.historical')
+                       FROM inbound WHERE id IN (SELECT value FROM json_each(?))""",
+                    (current,),
+                )
+            },
             "inbound_media": [
                 json.loads(data)
                 for (data,) in db.execute(
@@ -175,7 +187,7 @@ class AttentionJudgments:
             and m.ref.conversation_id == conversation.conversation_id
         ]
         count = self.config.get("messages", 20) if history else 0
-        if count or any(
+        if history or any(
             msg.reply_to
             or any(p.type == "audio" or (p.type == "mention" and not p.everyone) for p in msg.parts)
             for msg in messages
@@ -204,16 +216,21 @@ class AttentionJudgments:
         }
         kept = []
         remaining = 3000
-        for item in reversed(recent[-count:] if count else []):
-            # Reserve space for the numeric label before assigning final chronological indices.
-            room = remaining - len(f"[{count}] ")
+        zone = self.agent.clock.local_tz
+        candidates = recent[-count:] if count else []
+        label_size = len(f"[{count}] ")
+        for index in reversed(range(len(candidates))):
+            item = candidates[index]
+            # If this becomes the first visible row it needs a timestamp even with a short gap.
+            first_stamp = history_stamp(item.display_time, None, zone, historical=item.historical)
+            room = remaining - label_size - len(first_stamp)
             if room <= 0:
                 break
             later = after_batch is not None and datetime.fromisoformat(item.at) > after_batch
             parts = [PART.validate_python(p) for p in item.parts]
             if item.role == "user":
                 parts = voice.parts(item.key, parts)
-            body = (("本批之后 " if later else "") + item.prefix + render(parts))[:room]
+            body = ("本批之后 " if later else "") + item.prefix + render(parts)
             ref = MessageRef.model_validate(item.ref) if item.ref else None
             if item.role == "assistant" and item.key in receipts:
                 row = ledger.get("intent", item.key)
@@ -222,9 +239,17 @@ class AttentionJudgments:
                     conversation_id=row["conversation_id"],
                     platform_message_id=receipts[item.key],
                 )
-            kept.append((item.role, body, ref))
-            remaining = room - len(body)
+            kept.append((item.role, body[:room], ref, item.display_time, item.historical))
+            if len(body) > room:
+                break
+            previous = candidates[index - 1].display_time if index else None
+            stamp = history_stamp(item.display_time, previous, zone, historical=item.historical)
+            remaining -= label_size + len(stamp) + len(body)
         rows = list(reversed(kept))
+        received = {
+            e.event_id: (e.received_at, False) for e in events if isinstance(e, EventEnvelope)
+        }
+        received.update(tables.get("batch_times", {}))
         for msg in messages:
             record_id = f"{msg.ref.channel_id}:{msg.ref.platform_message_id}"
             body = ("本批消息 " if history else "") + (
@@ -235,17 +260,21 @@ class AttentionJudgments:
                 body += "\n引用：" + await context.quote(
                     msg.reply_to, conversation, ledger=ledger, render_parts=render, voice=voice
                 )
-            rows.append(("user", body, msg.ref))
+            at, historical = received.get(record_id, (msg.sent_at, False))
+            rows.append(("user", body, msg.ref, at, historical))
         refs = {}
         chat = []
-        for number, (role, body, ref) in enumerate(rows, 1):
+        previous = None
+        for number, (role, body, ref, at, historical) in enumerate(rows, 1):
             if (
                 ref
                 and ref.conversation_id == conversation.conversation_id
                 and ref.channel_id == conversation.channel_id
             ):
                 refs[number] = ref
-            chat.append(message(role, f"[{number}] {body}"))
+            stamp = history_stamp(at, previous, zone, historical=historical) if history else ""
+            chat.append(message(role, f"[{number}] {stamp}{body}"))
+            previous = at
         return chat, refs, "\n" + VOICE_REMINDER if voice.needs_reminder(chat) else ""
 
     async def decide(
@@ -256,6 +285,9 @@ class AttentionJudgments:
             conversation, events, history=True, finalization=finalization
         )
         prompt = JOIN_PROMPT if facts.follow_up == "none" else FOLLOW_UP_PROMPT
+        if not facts.name_hit:
+            prompt += "有人在叫或问另一个人时（叫了别人的名字、@ 了别人、回复别人），那是在和那个人说话，一般不接。"
+        prompt += JOIN_FORMAT
         if facts.name_hit:
             prompt += "calling_me 表示这些消息是不是在叫你。"
         persona = self.agent.persona.scene_text(conversation.scene)[
@@ -272,6 +304,7 @@ class AttentionJudgments:
                 "system",
                 "\n".join(
                     (
+                        current_time_line(self.agent.clock),
                         f"最近十分钟有 {facts.participants} 人说话，你的发言比例为 {facts.share:.1%}。",
                         f"和同一人连续来回 {facts.rounds_with_same_person} 轮。对方接话很快：{yn[facts.counterpart_fast]}。",
                         f"疲劳程度：{facts.fatigue}。最近主动说话没人理：{yn[facts.ignored_recently]}。",
@@ -327,7 +360,12 @@ class AttentionJudgments:
 
         result = await self._call(
             conversation,
-            [message("system", prompt + reminder), message("system", persona), *chat],
+            [
+                message("system", prompt + reminder),
+                message("system", persona),
+                *chat,
+                message("system", current_time_line(self.agent.clock)),
+            ],
             parse,
             deadline=None,
             token=None,
@@ -346,6 +384,7 @@ class AttentionJudgments:
             message("system", RECHECK_PROMPT + reminder),
             *chat,
             message("user", "写好的回复\n" + draft_text),
+            message("system", current_time_line(self.agent.clock)),
         ]
 
         def parse(value):

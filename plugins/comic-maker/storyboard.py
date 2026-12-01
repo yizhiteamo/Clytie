@@ -14,7 +14,7 @@ from .references import page_references
 
 DEFAULT_STYLE = "Q 版二次元，浅色、干净线稿、平涂，搭配表情符号和效果线。"
 LAYOUT = (
-    "竖版约 2:3。按本页实际格数分格，通常每页 6–9 格，每行 1–2 格，宽窄错落，高潮可用全宽格或特写。"
+    "竖版约 2:3。按本页实际格数分格，每页 4–9 格，每行 1–2 格，宽窄错落，高潮可用全宽格或特写。"
     "日常小剧场，由铺垫发展到反转或吐槽。同场景保持背景一致，角色标志保持一致。"
     "画出指定分格、对话框和准确台词，短句一般不超过两行，每行约六至八字。拟声词画在画面里。"
     "不画真人长相，新闻中的真人由角色转述，必要时画不露脸的剪影。"
@@ -245,6 +245,7 @@ class ComicTool:
         except PageError as exc:
             return failure(call_id, exc.code, str(exc))
         cancel.raise_if_cancelled()
+        await self.plugin.record_comic(inv.conversation, story)
         return ToolResult(
             call_id=call_id,
             status="ok",

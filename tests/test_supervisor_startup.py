@@ -1,5 +1,6 @@
 """Issue #49：报告归属隔离、结构化记忆启动错误；只用临时实例。"""
 
+import json
 import shutil
 import sqlite3
 from pathlib import Path
@@ -30,6 +31,47 @@ def home_copy(tmp_path, *, two=False):
         path.write_text(yaml.safe_dump(companion), encoding="utf-8")
         (home / "clytie.local.yaml").write_text(yaml.safe_dump(instance), encoding="utf-8")
     return home
+
+
+async def test_scope_conflicts_warn_at_start_and_in_status_without_granting_access(
+    tmp_path, capsys
+):
+    from clytie.cli import main
+
+    home = home_copy(tmp_path)
+    path = home / "companions/companion_a/companion.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data["plugins"]["echo-tool"] = {"enabled": True, "config": {}}
+    data["permissions"]["peer"] = ["echo"]
+    data["tool_scopes"] = {"echo": {"private": ["owner", "member"], "group": ["peer", "stranger"]}}
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    expected = {
+        ("echo", "private", "member", "permissions_missing"),
+        ("echo", "group", "peer", "outside_audience"),
+        ("echo", "group", "stranger", "permissions_missing"),
+        ("echo", "group", "stranger", "outside_audience"),
+    }
+
+    def fields(notice):
+        return tuple(notice[key] for key in ("tool", "conversation_kind", "role", "reason"))
+
+    runtime = Companion(home, "companion_a", MockClock())
+    try:
+        assert await runtime.start()
+        warnings = [
+            f
+            for level, msg, f in runtime.log.entries
+            if level == "warning" and msg == "tool_scope_role_unavailable"
+        ]
+        assert {fields(warning) for warning in warnings} == expected
+        assert "echo" not in runtime.agent.config["permissions"]["member"]
+        assert main(["status", "--home", str(home), "--json"]) == 0
+        notices = json.loads(capsys.readouterr().out)["dialogue_notices"]
+        assert {
+            fields(n) for n in notices if n["code"] == "tool_scope_role_unavailable"
+        } == expected
+    finally:
+        await runtime.stop()
 
 
 async def test_only_invalid_companion_blocked_others_start(tmp_path):

@@ -87,8 +87,10 @@ def arguments(*panels):
     return {"title": "蓝花", "pages": [{"panels": [p]} for p in panels]}
 
 
-async def draw(plugin, args, cancel=None):
+async def draw(plugin, args, cancel=None, *, conversation=None):
     tool, inv = plugin.create_draw(), sample_invocation()
+    if conversation is not None:
+        inv = inv.model_copy(update={"conversation": conversation})
     call = ToolCall(call_id="fake-comic", tool="draw_comic", arguments=args)
     plan = await tool.prepare(call, inv)
     if isinstance(plan, Denial):
@@ -152,6 +154,7 @@ async def test_page_assets_prompt_previous_page_and_no_dialogue_in_result(comic)
     assert result.status == "ok" and len(result.assets) == 2
     first, second = renderer.requests
     assert first["size"] == "1024x1536"
+    assert "按本页实际格数分格，每页 4–9 格" in first["prompt"]
     assert second["references"] == [result.assets[0].model_dump(mode="json"), *first["references"]]
     assert len(first["references"]) == 1
     assert all(word in first["prompt"] for word in ["纸雕画风", "蓝色花冠", "蓝花", "花开了", "叮"])
@@ -163,13 +166,14 @@ async def test_page_assets_prompt_previous_page_and_no_dialogue_in_result(comic)
 
 
 async def test_no_partial_assets_after_failure(comic):
-    plugin, _, renderer = comic
+    plugin, ctx, renderer = comic
     renderer.fail_on = 2
     args = arguments(panel(), panel(), panel())
     args["pages"][2]["continues"] = True
     result = await draw(plugin, args)
     assert result.status == "error" and not result.assets
     assert "第 2 页" in result.content and len(renderer.requests) == 2
+    assert await ctx.storage.keys() == []
 
 
 async def test_invalid_second_render_omits_first_page(comic):
@@ -381,6 +385,77 @@ async def test_context_roster_visibility_and_budget(comic):
     assert "花" not in section.text and "sprout" not in section.text
 
 
+async def test_recent_comics_store_only_five_summaries_per_conversation(comic):
+    plugin, ctx, _ = comic
+    group = sample_conversation()
+    private = group.model_copy(
+        update={"conversation_id": "owner_private", "kind": "private", "scene": "owner_private"}
+    )
+    scene = "纸偶沿着彩绸翻过三座纸山来到风车脚下准备跳舞"
+    story = arguments(panel(), panel())
+    story["pages"][0]["panels"] = [
+        {**panel(), "scene": scene, "dialogue": [{"speaker": "旁白", "text": "虚构的秘密台词"}]}
+    ] * 4
+    story["pages"][1]["panels"] = [panel()] * 7
+    story["title"] = "私聊的纸风车"
+    assert (await draw(plugin, story, conversation=private)).status == "ok"
+    for n in range(6):
+        story["title"] = f"纸偶第{n}幕"
+        assert (await draw(plugin, story, conversation=group)).status == "ok"
+        ctx.clock.advance(24 * 60 * 60)
+
+    # Recreate the plugin to exercise persistent storage rather than an in-memory list.
+    plugin = type(plugin)()
+    await plugin.start(ctx)
+    req = SimpleNamespace(conversation=group, has_appearance=False, budget_chars=600)
+    section = await plugin.contribute(req)
+    assert "最近画过的" in section.text
+    assert "纸偶第0幕" not in section.text and "私聊的纸风车" not in section.text
+    for n in range(1, 6):
+        assert f"纸偶第{n}幕" in section.text and f"2000-01-0{n + 1}" in section.text
+    assert scene[:20] in section.text and scene[:21] not in section.text
+    assert "4、7 格" in section.text
+    req.conversation = private
+    private_text = (await plugin.contribute(req)).text
+    assert "私聊的纸风车" in private_text and "纸偶第" not in private_text
+    req.conversation = None
+    assert "最近画过的" not in (await plugin.contribute(req)).text
+
+    records = [await ctx.storage.get(k) for k in await ctx.storage.keys()]
+    assert sorted(map(len, records)) == [1, 5]
+    for rows in records:
+        for row in rows:
+            assert set(row) == {"date", "title", "scene", "panels"}
+            assert row["scene"] == scene[:20] and row["panels"] == [4, 7]
+
+
+async def test_recent_comics_share_context_budget_with_roster(comic):
+    plugin, _, _ = comic
+    await commit(plugin, character(kind="character", keywords=["蘑" * 260]))
+    for n in range(5):
+        story = arguments(panel())
+        story["title"] = f"虚构舞台{n}" + "戏" * 64
+        await draw(plugin, story)
+    req = SimpleNamespace(conversation=sample_conversation(), has_appearance=True, budget_chars=900)
+    text = (await plugin.contribute(req)).text
+    assert 300 < len(text) <= 600
+    assert "嫩芽" in text and text.index("嫩芽") < text.index("最近画过的")
+    assert all(f"虚构舞台{n}" in text for n in range(5))
+    req.budget_chars = 50
+    assert len((await plugin.contribute(req)).text) <= 50
+
+
+async def test_concurrent_draws_keep_both_recent_comics(comic):
+    plugin, _, _ = comic
+    a, b = arguments(panel()), arguments(panel())
+    a["title"], b["title"] = "纸偶的厨房", "纸偶的水车"
+    results = await asyncio.gather(draw(plugin, a), draw(plugin, b))
+    assert all(result.status == "ok" for result in results)
+    req = SimpleNamespace(conversation=sample_conversation(), has_appearance=True, budget_chars=600)
+    text = (await plugin.contribute(req)).text
+    assert a["title"] in text and b["title"] in text
+
+
 async def test_font_rejects_missing_chinese_and_invalid_files(comic):
     plugin, ctx, _ = comic
     for data in (ImageFont.load_default().font_bytes, b"not a font", b"x" * (30 * 1024 * 1024 + 1)):
@@ -402,7 +477,7 @@ def test_manifest_tool_constraints_and_confirmation():
     )
     assert all(
         rule in tool["description"]
-        for rule in ("指定", "1–4 页", "6–9 格", "短笑话", "场景、动作和表情")
+        for rule in ("指定", "1–4 页", "4–9 格", "不同的题材和场景", "场景、动作和表情")
     )
     assert any(example["call"] and "两页" in example["input"] for example in tool["examples"])
     assert tool["timeout_s"] == 3600
@@ -417,7 +492,7 @@ def test_manifest_tool_constraints_and_confirmation():
         "default": 2,
     }
     section = manifest["contributes"]["context_section"]
-    assert section["budget_chars"] == 300 and section["when_tool"] == "draw_comic"
+    assert section["budget_chars"] == 600 and section["when_tool"] == "draw_comic"
     commit_route = next(r for r in manifest["contributes"]["api_routes"] if r["method"] == "POST")
     assert commit_route["confirm"] and commit_route["admin_password"]
 

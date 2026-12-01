@@ -14,8 +14,12 @@ from .test_agent import event, finish, make_agent
 CREDENTIAL_FILE = "secret"
 
 
-@pytest.mark.parametrize("failed", [False, True])
-async def test_image_gen_model_channel_ledger_and_secret_exclusion(tmp_path, failed):
+@pytest.mark.parametrize(
+    "failed, role",
+    [(False, "owner"), (True, "owner"), (False, "stranger")],
+    ids=["owner_success", "owner_failure", "stranger_group_only"],
+)
+async def test_image_gen_model_channel_ledger_and_secret_exclusion(tmp_path, failed, role):
     agent, _, model = await make_agent(
         tmp_path,
         {
@@ -87,8 +91,20 @@ async def test_image_gen_model_channel_ledger_and_secret_exclusion(tmp_path, fai
     )
     agent.kernel.delivery.channels["fake"] = channel
     try:
-        trace = await agent.receive(event(agent))
+        incoming = event(agent)
+        if role == "stranger":
+            names = {"draw_image", "edit_image"}
+            agent.config["permissions"]["stranger"] = sorted(names)
+            agent.config["tool_scopes"] = {
+                name: {"group": ["stranger"], "private": ["owner"]} for name in names
+            }
+            private = event(agent, role=role, scene="stranger_private")
+            specs, _ = await agent.tools(private.conversation, private.message.sender)
+            assert names.isdisjoint(spec.name for spec in specs)
+            incoming = event(agent, role=role, scene="public_group", mention=True)
+        trace = await agent.receive(incoming)
         await agent.drain()
+        assert {"draw_image", "edit_image"} <= set(model.requests[0].callable_tools)
         row = agent.ledger.get("record", trace)
         intents = agent.ledger.intents(trace)
         assert any(i["reaction_state"] == "running" for i in intents)

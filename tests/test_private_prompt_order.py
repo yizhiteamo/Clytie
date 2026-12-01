@@ -227,7 +227,7 @@ async def test_private_receipt_arrives_after_snapshot_even_at_same_clock_tick(
         restarted = model.requests[-1]
         # The unsent intent predates the inbound. Both became visible at the
         # same clock tick, so reconstructing from receipts can realign once.
-        assert bodies(restarted)[0] == ("assistant", "fictional delayed outbound")
+        assert bodies(restarted)[0] == ("assistant", "[01-01 00:00] fictional delayed outbound")
         await ordinary(agent, event(agent, "fictional after realignment"))
         assert_prefix(restarted, model.requests[-1])
     finally:

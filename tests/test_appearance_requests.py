@@ -77,11 +77,12 @@ async def test_no_appearance_preserves_b6_request(tmp_path):
         fixed, user, *state = req.messages
         assert fixed.parts[0].text == agent.persona.render("owner_private")
         assert (
-            user.role == "user" and user.parts[0].text == "owner owner（昵称：）：fictional request"
+            user.role == "user"
+            and user.parts[0].text == "[01-01 00:00] owner owner（昵称：）：fictional request"
         )
         assert all(m.role == "system" for m in state)
         assert [m.parts[0].text for m in state[:3]] == [
-            "能力状态：\necho: available 回显明确请求的文字\n当前模型看不到图片",
+            "现在是 2000-01-01 周六 00:00。\n能力状态：\necho: available 回显明确请求的文字\n当前模型看不到图片",
             "最近任务：[]",
             "你们之间还没有记住的事",
         ]
@@ -109,7 +110,7 @@ async def test_no_appearance_preserves_b6_image_request(tmp_path, monkeypatch):
         assert fixed.parts[0].text == agent.persona.render("owner_private")
         assert all(m.role == "system" for m in state)
         assert [m.parts[0].text for m in state[:3]] == [
-            "能力状态：\necho: available 回显明确请求的文字",
+            "现在是 2000-01-01 周六 00:00。\n能力状态：\necho: available 回显明确请求的文字",
             "最近任务：[]",
             "你们之间还没有记住的事",
         ]
@@ -119,7 +120,7 @@ async def test_no_appearance_preserves_b6_image_request(tmp_path, monkeypatch):
         assert user.role == "user"
         assert [p.type for p in parts] == ["text", "text", "image", "text"]
         assert [p.text for p in parts if p.type == "text"] == [
-            "owner owner（昵称：）：",
+            "[01-01 00:00] owner owner（昵称：）：",
             "[图片 #1]",
             "",
         ]

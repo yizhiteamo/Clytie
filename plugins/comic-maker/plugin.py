@@ -1,6 +1,7 @@
 """漫画工具、可见角色段落和本机导入命令。"""
 
 import asyncio
+import hashlib
 import json
 
 from clytie.sdk.immutable import thaw
@@ -11,10 +12,33 @@ from .media import typeset
 from .storyboard import ComicTool, visible
 
 
+def recent_key(conversation):
+    source = json.dumps([conversation.channel_id, conversation.conversation_id]).encode()
+    return "recent." + hashlib.sha256(source).hexdigest()
+
+
+def recent_text(rows, budget):
+    heading = "\n最近画过的："
+    if not rows or budget <= len(heading):
+        return ""
+    lines = []
+    for row in reversed(rows):
+        panels = "、".join(map(str, row["panels"]))
+        lines.append(f"{row['date']} · {panels} 格 · {row['scene']} · {row['title']}")
+    if sum(len(line) + 1 for line in lines) > budget - len(heading):
+        # Share the remaining space so one long title cannot hide the other comics.
+        width = (budget - len(heading)) // len(lines) - 1
+        if width <= 0:
+            return ""
+        lines = [line[:width] for line in lines]
+    return heading + "\n" + "\n".join(lines)
+
+
 class Plugin:
     async def start(self, ctx):
         self.ctx = ctx
         self.import_lock = asyncio.Lock()
+        self.recent_lock = asyncio.Lock()
         await ctx.clock.sleep(0)
 
     async def stop(self):
@@ -23,8 +47,21 @@ class Plugin:
     def create_draw(self):
         return ComicTool(self)
 
+    async def record_comic(self, conversation, story):
+        pages = story["pages"]
+        row = {
+            "date": self.ctx.clock.now().astimezone(self.ctx.clock.local_tz).date().isoformat(),
+            "title": story["title"],
+            "scene": pages[0]["panels"][0]["scene"][:20],
+            "panels": [len(page["panels"]) for page in pages],
+        }
+        key = recent_key(conversation)
+        async with self.recent_lock:
+            previous = await self.ctx.storage.get(key) or []
+            await self.ctx.storage.set(key, [*previous[-4:], row])
+
     async def contribute(self, request):
-        budget = min(300, request.budget_chars)
+        budget = min(600, request.budget_chars)
         if budget <= 0:
             return None
         cid = request.conversation.conversation_id if request.conversation else None
@@ -37,16 +74,21 @@ class Plugin:
             brief.append(role["name"])
             full.append(name + ("：" + "、".join(role["keywords"]) if role["keywords"] else ""))
         status = "self 可用。" if request.has_appearance else "self 无形象资料。"
-        if len(status + "；".join(full)) <= budget:
+        recent = ""
+        if request.conversation is not None:
+            rows = await self.ctx.storage.get(recent_key(request.conversation))
+            name_chars = min(len("；".join(brief)), budget // 2)
+            recent = recent_text(rows, budget - len(status) - name_chars)
+        roster_budget = budget - len(recent)
+        if len(status + "；".join(full)) <= roster_budget:
             text = status + "；".join(full)
         else:
             text = status
             for item in brief:
-                line = item + "；"
-                if len(text) + len(line) <= budget:
-                    text += line
-            text = text.rstrip("；")
-        return ContextSection(title="漫画角色表", text=text[:budget], priority=100)
+                label = item if text == status else "；" + item
+                if len(text) + len(label) <= roster_budget:
+                    text += label
+        return ContextSection(title="漫画角色表", text=text[:roster_budget] + recent, priority=100)
 
     async def decorate(self, asset, title, number):
         ctx = self.ctx

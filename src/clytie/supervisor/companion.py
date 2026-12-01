@@ -118,6 +118,12 @@ class Companion:
             plugin_configs={self.cid: report.plugin_configs[self.cid]},
         )
         self.report = report
+        for notice in report.dialogue_notices:
+            if (
+                notice["companion_id"] == self.cid
+                and notice["code"] == "tool_scope_role_unavailable"
+            ):
+                self.log.warning(notice["code"], **notice)
         self.config = thaw(report.instance.get("supervisor", {}))
         config = thaw(report.plugin_configs[self.cid]["config"])
         self.on_phase("migrating")
