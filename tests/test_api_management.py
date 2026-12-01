@@ -65,6 +65,59 @@ async def test_get_status_includes_offline_start_and_muted_problem(tmp_path):
     assert result["undelivered"] == 0
 
 
+async def test_first_enable_checks_required_config_before_applying_plan(tmp_path):
+    from unittest.mock import AsyncMock
+
+    from clytie.config import load_home
+
+    from .host_helpers import plugin
+    from .test_config import make_home, write_yaml
+
+    home, _, instance, _ = make_home(tmp_path)
+    cid, pid = "companion_a", "sample-tool"
+    plugin(
+        home,
+        pid,
+        config={
+            "type": "object",
+            "properties": {"level": {"type": "integer"}},
+            "required": ["level"],
+        },
+    )
+    api = management(home)
+    api.svc.companions = [cid]
+    route = "/companions/<cid>/plugins"
+    plan = {"plan_id": "fictional-plan", "operation": "enable", "steps": [pid]}
+    patch = {"plugins": {pid: {"enabled": True}}}
+    api.transfer = AsyncMock(side_effect=[dict(plan), dict(plan), {"patch": patch}])
+    path = home / "companions" / cid / "companion.yaml"
+    original = path.read_bytes()
+    assert load_home(home).valid
+    await api.plugin_call(route + "/plan", cid, {"op": "enable", "target": pid})
+    with pytest.raises(APIError, match="^config_invalid$") as error:
+        await api.plugin_call(route + "/apply", cid, {"plan_id": plan["plan_id"]})
+    assert error.value.result["errors"] == [
+        {
+            "file": "companions/companion_a/companion.yaml",
+            "pointer": "/plugins/sample-tool/config/level",
+            "code": "schema_required",
+        }
+    ]
+    api.transfer.assert_awaited_once()
+    assert path.read_bytes() == original
+    assert not (path.parent / "config-history").exists()
+    assert not api.unsaved
+
+    instance["plugins"][pid] = {"config": {"level": 4}}
+    write_yaml(home / "clytie.local.yaml", instance)
+    await api.plugin_call(route + "/plan", cid, {"op": "enable", "target": pid})
+    await api.plugin_call(route + "/apply", cid, {"plan_id": plan["plan_id"]})
+    report = load_home(home)
+    assert report.valid
+    assert report.plugin_configs[cid]["plugins"][pid]["level"] == 4
+    assert report.plugin_configs[cid]["config"]["plugins"][pid] == {"enabled": True, "config": {}}
+
+
 @pytest.mark.parametrize("clear_by", ["save", "restart"])
 @pytest.mark.parametrize("cause", ["io", "capture_busy"])
 async def test_applied_not_saved_status_persists_until_save_or_restart(tmp_path, clear_by, cause):
