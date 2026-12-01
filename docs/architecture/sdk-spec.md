@@ -646,7 +646,7 @@ backup.snapshot 的 capture 不得重入被捕获屏障暂停的本体存储队�
 - `transcribe` 新增关键字参数 `hints: list[str] = []`：这条语音里可能说到的词，转写插件可以用来提高识别率，也可以不用（voice-spec §4.1）。
 - 本体只对声明 SDK 0.26 及以上的转写插件传这个参数，旧插件不用修改。决策记录见 ADR 0046 第 8 项。
 
-### SDK 0.27 提示缓存（B13，草案 2026-11-30）
+### SDK 0.27 提示缓存（B13，2026-11-30）
 
 - `ModelRequest` 新增 `callable_tools: FrozenList[str] | None = None`：本轮可以调用的工具名。不为 `None` 时，`tools` 是当前场景的全部工具，按名称排序；模型插件发送完整列表并限制为 `callable_tools`，不支持限制的只发送其中的工具（prompt-cache-spec §8）。
 - `ChatMessage` 新增 `cache_breakpoint: bool = False`：到这条消息末尾为止的内容值得缓存。模型插件不支持时忽略（同上 §9）。
