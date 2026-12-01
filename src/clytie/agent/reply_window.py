@@ -1,10 +1,12 @@
 """Render the stable conversation prefix and keep transient guidance outside it."""
 
 from dataclasses import dataclass, field
+from datetime import datetime
 
 from clytie.sdk.types import ChatMessage, MessageRef, TextPart
 
 from . import reply_references
+from .chat_time import history_stamp
 
 
 def chat(role, text, *, breakpoint=False):
@@ -25,6 +27,8 @@ class Line:
     ref: dict | None
     author: object
     offsets: list
+    display_time: datetime
+    historical: bool = False
     quote_authors: list = field(default_factory=list)
     quote_start: int | None = None
 
@@ -56,7 +60,7 @@ def layout(history, batch, start, preceding, group):
     return [*merged, *preceding, *outside]
 
 
-def render_window(history, batch, *, group, number, limits, refs, images, catch_up):
+def render_window(history, batch, *, group, number, limits, refs, images, catch_up, zone):
     maximum = limits.get("max_messages", 100)
     step = limits.get("history_step", min(20, maximum))
     single = limits.get("max_single_message_chars", 2000)
@@ -80,10 +84,18 @@ def render_window(history, batch, *, group, number, limits, refs, images, catch_
         keys = [line.key for line in ordered if line.ref] if number else []
         numbers = {key: i for i, key in enumerate(keys[-reply_references.LABEL_COUNT :], 1)}
 
-        def prefix(line):
-            return f"[#{numbers[line.key]}] " if line.key in numbers else ""
+        prefixes = {}
+        previous = None
+        for line in ordered:
+            label = f"[#{numbers[line.key]}] " if line.key in numbers else ""
+            prefixes[line.key] = label + history_stamp(
+                line.display_time, previous, zone, historical=line.historical
+            )
+            previous = line.display_time
 
-        cost = sum(min(single, len(prefix(line)) + len(line.body)) for line in history[start:])
+        cost = sum(
+            min(single, len(prefixes[line.key]) + len(line.body)) for line in history[start:]
+        )
         if cost <= budget:
             break
         start += step
@@ -94,7 +106,7 @@ def render_window(history, batch, *, group, number, limits, refs, images, catch_
     refs.clear()
     boundary = next((line for line in reversed(ordered) if line.role != "assistant"), None)
     for line in ordered:
-        lead = prefix(line)
+        lead = prefixes[line.key]
         text = lead + line.body
         head = chat(line.role, text[:single], breakpoint=line is boundary)
         positions[line.key] = len(messages) + 1

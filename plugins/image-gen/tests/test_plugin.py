@@ -14,6 +14,13 @@ from clytie.sdk.testing.samples import sample_call, sample_invocation
 from clytie.sdk.types import Denial
 
 
+def test_draw_and_edit_declare_all_four_audiences():
+    manifest = json.loads((Path(__file__).parents[1] / "plugin.json").read_text(encoding="utf-8"))
+    assert {
+        tool["name"]: set(tool["audience"]) for tool in manifest["contributes"]["tools"]
+    } == dict.fromkeys(("draw_image", "edit_image"), {"owner", "peer", "member", "stranger"})
+
+
 def test_manifest_examples_distinguish_draw_from_edit():
     manifest = json.loads((Path(__file__).parents[1] / "plugin.json").read_text(encoding="utf-8"))
     tools = {tool["name"]: tool for tool in manifest["contributes"]["tools"]}

@@ -59,7 +59,9 @@ async def test_follow_up_prompt_and_legacy_facts(tmp_path, follow_up):
         if facts.follow_up == "none":
             assert prompt == (
                 "你看到群里这些消息，像平常一样想想要不要接话。话题与你无关、已经聊累了，"
-                "或者没有想说的话，都可以不接。只返回 JSON 对象。join 和 new_topic 是布尔值，"
+                "或者没有想说的话，都可以不接。"
+                "有人在叫或问另一个人时（叫了别人的名字、@ 了别人、回复别人），那是在和那个人说话，一般不接。"
+                "只返回 JSON 对象。join 和 new_topic 是布尔值，"
                 "分别表示想接话和换了话题。focus 填你想接的那条消息的序号，没有就填 null。"
             )
         else:

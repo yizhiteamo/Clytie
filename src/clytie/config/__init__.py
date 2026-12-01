@@ -83,6 +83,41 @@ def _entries(value: Any) -> dict[str, Any]:
     return {key: item for key, item in value.items() if not key.startswith("x-")}
 
 
+def _tool_scope_notices(companion_id, data, audiences):
+    permissions = _entries(data.get("permissions"))
+    for tool, scope in _entries(data.get("tool_scopes")).items():
+        notice = {"companion_id": companion_id, "tool": tool}
+        if tool not in audiences:
+            yield {**notice, "code": "tool_scope_unavailable"}
+            continue
+        for kind in ("private", "group"):
+            roles = _entries(scope).get(kind)
+            if not isinstance(roles, list):
+                continue
+            for role in ("owner", "peer", "member", "stranger"):
+                if role not in roles:
+                    continue
+                target = {
+                    **notice,
+                    "code": "tool_scope_role_unavailable",
+                    "conversation_kind": kind,
+                    "role": role,
+                }
+                granted = permissions.get(role, [])
+                if (
+                    isinstance(granted, list)
+                    and tool not in granted
+                    and not (role == "owner" and "*" in granted)
+                ):
+                    yield {
+                        **target,
+                        "reason": "permissions_missing",
+                        "message": "permissions 未授予此工具",
+                    }
+                if role not in audiences[tool]:
+                    yield {**target, "reason": "outside_audience", "message": "插件不允许此角色"}
+
+
 @dataclass(frozen=True)
 class ConfigIssue:
     file: str
@@ -1058,7 +1093,7 @@ def load_home(
         references.extend(
             (key, ("plugins", key), {}, "plugins") for key in sorted(role_plugins - listed_plugins)
         )
-        declared_tools = set()
+        tool_audiences = {}
         merged_for_companion: dict[str, Any] = {}
         model_config = recollect_model_config = None
         channel_configs: dict[int, Any] = {}
@@ -1088,7 +1123,10 @@ def load_home(
             if kind == "plugins" and plugin_id in role_plugins:
                 # 同一模型/平台由各账号的第四层最终配置校验，不提前校验未完整的三层。
                 continue
-            declared_tools.update(t["name"] for t in plugin.get("contributes", {}).get("tools", []))
+            tool_audiences.update(
+                (tool["name"], tool["audience"])
+                for tool in plugin.get("contributes", {}).get("tools", [])
+            )
             schema = plugin["config"]
             defaults, origins = _default_config(schema, plugin_file)
             instance_settings = _entries(instance.get("plugins")).get(plugin_id, {})
@@ -1136,13 +1174,9 @@ def load_home(
             elif kind == "channels":
                 channel_configs[position[1]] = merged
         for tool in _entries(_entries(data.get("proactive")).get("tools")):
-            if tool.startswith("core_") or tool not in declared_tools:
+            if tool.startswith("core_") or tool not in tool_audiences:
                 reader.issue(file, ("proactive", "tools", tool), "assembled capability tool", tool)
-        for tool in _entries(data.get("tool_scopes")):
-            if tool not in declared_tools:
-                dialogue_notices.append(
-                    {"companion_id": companion_id, "code": "tool_scope_unavailable", "tool": tool}
-                )
+        dialogue_notices.extend(_tool_scope_notices(companion_id, data, tool_audiences))
         if isinstance(boundary, dict) and boundary.get("admission") == "owner_present":
             dialogue_notices.append(
                 {

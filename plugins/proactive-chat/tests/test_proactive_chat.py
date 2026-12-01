@@ -761,6 +761,7 @@ async def test_daily_brief_waits_for_chat_and_unanswered_backoff_limits_material
             "事实和链接",
             "不画真人长相",
             "每页讲一条新闻",
+            "播报的场景每次换一个",
             "continues",
         )
     )

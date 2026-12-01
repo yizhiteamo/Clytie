@@ -22,6 +22,7 @@ from clytie.sdk.types import (
 )
 
 from .appearance import RULES as APPEARANCE_RULES
+from .chat_time import current_time_line
 from .image_context import Slot
 from .materials import Materials
 from .policy import actor_label, text_parts
@@ -51,6 +52,8 @@ class HistoryMessage(NamedTuple):
     prefix: str
     parts: list
     ref: dict | None
+    display_time: datetime
+    historical: bool
 
 
 def reply_history(history, events, catch_up, visible_sources, limits, labels):
@@ -125,6 +128,15 @@ class LedgerSnapshot:
 
     def rows(self, table):
         return self.tables[table]
+
+    @cached_property
+    def latest_attempts(self):
+        latest = {}
+        for attempt in self.rows("attempt"):
+            key = attempt["intent_id"]
+            if key not in latest or attempt["n"] > latest[key]["n"]:
+                latest[key] = attempt
+        return latest
 
     def get(self, table, key):
         return self.by_id[table].get(key)
@@ -357,14 +369,17 @@ class Context:
                 continue
             msg = row["message"]
             sender = Actor.model_validate(msg["sender"])
+            at = history_time(msg["sent_at"] if row.get("historical") else row["received_at"])
             yield HistoryMessage(
-                history_time(msg["sent_at"] if row.get("historical") else row["received_at"]),
+                at,
                 "user",
                 sender,
                 row["event_id"],
                 f"{sender.role} {actor_label(sender)}：",
                 msg["parts"] or [],
                 msg.get("ref"),
+                datetime.fromisoformat(at),
+                bool(row.get("historical")),
             )
         for row in ledger.rows("intent"):
             if (
@@ -376,14 +391,23 @@ class Context:
             record = ledger.get("record", row["trace_id"])
             if not self.visible(record, conversation):
                 continue
+            created = history_time(row.get("created_at", record["created_at"]))
+            attempt = ledger.latest_attempts.get(row["intent_id"], {})
+            delivered = (
+                (attempt.get("receipt") or {}).get("at")
+                if row["status"] == "sent"
+                else attempt.get("started_at")
+            )
             yield HistoryMessage(
-                history_time(row.get("created_at", record["created_at"])),
+                created,
                 "assistant",
                 None,
                 row["intent_id"],
                 "[不确定是否发出]" if row["status"] == "unknown" else "",
                 row.get("parts") or [],
                 None,
+                datetime.fromisoformat(history_time(delivered) if delivered else created),
+                False,
             )
 
     def _read_tables(self, conversation, messages, quotes=()):
@@ -483,10 +507,10 @@ class Context:
             persona += "\n当前形象描述：\n" + agent.appearance.description
         if agent.appearance.description or agent.appearance.references:
             persona += "\n无论人设或形象描述怎样写，认图都遵守以下规则。\n" + APPEARANCE_RULES
-        result = [
-            message("system", persona),
-            message("system", "能力状态：\n" + capabilities),
-        ]
+        capability_state = "能力状态：\n" + capabilities
+        if main_reply:
+            capability_state = current_time_line(agent.clock) + "\n" + capability_state
+        result = [message("system", persona), message("system", capability_state)]
         labels = ReplyReferences(reply_refs if reply_refs is not None else {})
         if not main_reply and conversation.kind == "group" and events and not proactive:
             record = ledger.get("record", memory_trace)
@@ -660,6 +684,19 @@ class Context:
                 state.append(message("system", REPLY_RULE))
             if window.targets:
                 state.append(message("system", window.targets))
+            if (
+                number
+                and events
+                and not catch_up
+                and not any(
+                    e.addressed
+                    and (e.addressed.mention or e.addressed.reply_to_self or e.addressed.name)
+                    for e in events
+                )
+            ):
+                state.append(
+                    message("system", "直接说你想说的，不要点破别人在叫谁、不替别人应声。")
+                )
             if voice.needs_reminder(window.messages):
                 state.append(message("system", VOICE_REMINDER))
             if catch_up:
@@ -774,13 +811,8 @@ class Context:
 
         current_ids = {event.event_id for event in events}
 
-        async def line(key, at, role, sender, body, ref, offsets):
+        async def line(key, at, role, sender, body, ref, offsets, display_time):
             source = inbound.get(key, {})
-            if source.get("historical"):
-                sent = datetime.fromisoformat(source["message"]["sent_at"].replace("Z", "+00:00"))
-                stamp = f"[{sent.astimezone(zone):%Y-%m-%d %H:%M:%S}] "
-                body = stamp + body
-                offsets = [(pos + len(stamp), slot) for pos, slot in offsets]
             quote_ref = (source.get("message") or {}).get("reply_to")
             quote_authors = []
             quote_start = None
@@ -802,7 +834,18 @@ class Context:
                 source_key = sources.get(outgoing.get(key, {}).get("trace_id"))
                 position = order.get(source_key, len(order) * 2) + 1
             return Line(
-                key, at, position, role, body, ref, sender, offsets, quote_authors, quote_start
+                key,
+                at,
+                position,
+                role,
+                body,
+                ref,
+                sender,
+                offsets,
+                display_time,
+                bool(source.get("historical")),
+                quote_authors,
+                quote_start,
             )
 
         rows = []
@@ -816,6 +859,7 @@ class Context:
                     body,
                     item.ref,
                     offsets,
+                    item.display_time,
                 )
             )
         batch = []
@@ -838,6 +882,7 @@ class Context:
                     prefix + render(parts),
                     msg.ref.model_dump(mode="json"),
                     offsets,
+                    datetime.fromisoformat(at),
                 )
             )
         private_order = None
@@ -859,6 +904,7 @@ class Context:
             batch,
             group=conversation.kind == "group",
             number=number,
+            zone=zone,
             limits=limits,
             refs=refs,
             images=images,
