@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 
 import pytest
 
@@ -13,8 +14,8 @@ from .test_storage_agent_lifecycle import full_queue, inbound, private_home
 from .test_storage_kernel_finalizers import spin
 
 
-@pytest.fixture
-async def feed(tmp_path, monkeypatch):
+@asynccontextmanager
+async def running_feed(tmp_path, monkeypatch):
     queue = asyncio.Queue()
     fetched = []
 
@@ -37,7 +38,49 @@ async def feed(tmp_path, monkeypatch):
     try:
         yield runtime, queue, fetched
     finally:
-        await runtime.stop()
+        # Intake can finish before the queued replies. A frozen MockClock cannot
+        # wake the shutdown poll if a delivery finishes just after it starts.
+        try:
+            await runtime.agent.drain()
+        finally:
+            await runtime.stop()
+
+
+@pytest.fixture
+async def feed(tmp_path, monkeypatch):
+    async with running_feed(tmp_path, monkeypatch) as value:
+        yield value
+
+
+async def test_feed_teardown_finishes_accepted_replies_before_stopping(tmp_path, monkeypatch):
+    entered, release = asyncio.Event(), asyncio.Event()
+    async with running_feed(tmp_path, monkeypatch) as (runtime, queue, _):
+        (channel,) = runtime.channels.values()
+        send, stop = channel.send, runtime.stop
+
+        async def held_send(intent, cancel):
+            entered.set()
+            await release.wait()
+            return await send(intent, cancel)
+
+        async def observe_stop():
+            completed = len(channel.sent)
+            # Keep the real owner and fake platform clean even if the assertion fails.
+            try:
+                await runtime.agent.drain()
+            finally:
+                await stop()
+            assert completed == 2
+
+        monkeypatch.setattr(channel, "send", held_send)
+        monkeypatch.setattr(runtime, "stop", observe_stop)
+        for item in (inbound(runtime), inbound(runtime), None):
+            queue.put_nowait(item)
+        try:
+            await asyncio.gather(*runtime.feeds)
+            await spin(entered.is_set)
+        finally:
+            release.set()
 
 
 async def test_receive_failure_ignores_only_failed_message_and_continues(feed, monkeypatch):

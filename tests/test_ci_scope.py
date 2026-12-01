@@ -1,5 +1,7 @@
 import json
+import os
 import runpy
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -125,3 +127,43 @@ def test_workflow_keeps_required_matrix_and_gates_only_post_scan_steps():
     scope = next(s for s in steps if s.get("id") == "scope")
     assert "scope=full" in scope["run"]
     assert "--github" in scope["run"]
+
+
+@pytest.mark.parametrize("assertion", ["pass", "assert False"], ids=["passed", "failed"])
+def test_ci_timeout_reports_worker_threads_in_teardown(tmp_path, assertion):
+    import yaml
+
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+    job = workflow["jobs"]["offline"]
+    step = next(s for s in job["steps"] if s.get("id") == "offline_tests")
+    assert 0 < int(job["env"]["CLYTIE_CI_TEST_TIMEOUT"]) < step["timeout-minutes"] * 60
+    shutil.copyfile(ROOT / "conftest.py", tmp_path / "conftest.py")
+    (tmp_path / "test_stuck.py").write_text(
+        "import threading\n"
+        "import pytest\n"
+        "def background():\n"
+        "    threading.Event().wait()\n"
+        "@pytest.fixture\n"
+        "def blocked_teardown():\n"
+        "    threading.Thread(target=background, daemon=True).start()\n"
+        "    yield\n"
+        "    threading.Event().wait(6)\n"
+        "def test_stuck(blocked_teardown):\n"
+        f"    {assertion}\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-n1", "--dist", "loadgroup", "-v", "test_stuck.py"],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PYTEST_ADDOPTS": job["env"]["PYTEST_ADDOPTS"],
+            "CLYTIE_CI_TEST_TIMEOUT": "1",
+        },
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode == 1, result.stdout
+    assert b"in blocked_teardown" in result.stderr
+    assert b"in background" in result.stderr
+    assert b"worker 'gw0' crashed while running" in result.stdout

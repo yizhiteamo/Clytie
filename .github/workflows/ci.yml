@@ -12,6 +12,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       CLYTIE_BENCHMARK_RUNNER_ID: ${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.os }}
+      CLYTIE_CI_TEST_TIMEOUT: "300"
+      PYTEST_ADDOPTS: -p no:faulthandler --max-worker-restart=0
     strategy:
       fail-fast: false
       matrix:
@@ -60,6 +62,7 @@ jobs:
       - name: Offline tests
         if: steps.scope.outputs.scope != 'docs'
         id: offline_tests
+        timeout-minutes: 45
         run: uv run --no-sync pytest -n auto --dist loadgroup -v
       - name: Validate fictional home
         if: steps.scope.outputs.scope != 'docs'
