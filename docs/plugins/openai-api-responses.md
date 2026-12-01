@@ -81,8 +81,9 @@
 
 接口依据：[Responses 官方参考](https://developers.openai.com/api/reference/resources/responses/methods/create)。
 
-## 9. 提示缓存（B13，草案 2026-11-30）
+## 9. 提示缓存（B13，2026-11-30）
 
 - 新增配置 `prompt_cache`（布尔，默认 `false`）。为 `false` 时请求与现在逐字节相同。
 - 为 `true` 时发送缓存断点和 `allowed_tools`，并读取缓存写入数。规则和验收见 prompt-cache-spec §10、§11 第 7 项。
+- 只在请求带工具时发送 `tool_choice`。`assistant` 消息不加断点，内容保持原样。
 - 依据：[提示缓存指南](https://developers.openai.com/api/docs/guides/prompt-caching)。
