@@ -147,7 +147,8 @@
       "name": "image-gen",
       "permissions": [
         "network",
-        "assets.write"
+        "assets.write",
+        "media.inbound.read"
       ],
       "release_notes": null,
       "signature": null,
@@ -156,7 +157,7 @@
         "url": null
       },
       "summary": "通过配置的图像模型生成和修改图片",
-      "version": "0.1.2"
+      "version": "0.2.0"
     },
     {
       "category": "memory",

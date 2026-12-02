@@ -124,6 +124,16 @@ async def test_all_confirmation_routes_and_password_policies(tmp_path):
         "steps": ["echo-tool"],
         "stopped_companions": ["companion_b"],
     }
+    approval_id = uuid4().hex
+    api.plans[approval_id] = {
+        "companion_id": "companion_a",
+        "operation": "approve",
+        "target": "sample-tool",
+        "steps": ["sample-tool"],
+        "permission_requests": {
+            "sample-tool": {"media.inbound.read": "别人发来的图片会随请求发给画图等服务商"}
+        },
+    }
 
     async def call(*_):
         return {"done": True}
@@ -142,6 +152,12 @@ async def test_all_confirmation_routes_and_password_policies(tmp_path):
         ("/companions/companion_a/memory/recovery-code", {}, "companion_a", True),
         ("/memory/import/apply", {"plan_id": key, "kind": "import", "mode": "new"}, key, True),
         ("/companions/companion_a/plugins/apply", {"plan_id": key}, "echo-tool", True),
+        (
+            "/companions/companion_a/plugins/apply",
+            {"plan_id": approval_id, "op": "enable"},
+            "别人发来的图片会随请求发给画图等服务商",
+            True,
+        ),
     ]
     try:
         async with ClientSession() as client:

@@ -346,7 +346,7 @@ async def execute(args, client=None):
             "POST", "/admin/password", {"old_password": old, "new_password": new}
         )
     if command == "plugin":
-        if args.action not in {"list", "enable", "disable", "uninstall"}:
+        if args.action not in {"list", "enable", "disable", "uninstall", "approve"}:
             return await plugin_command(args, cli)
         path = f"/companions/{args.cid}/plugins"
         if args.action == "list":

@@ -87,7 +87,7 @@ class ReadAssets:
         self._cid, self._pid = cid, pid
 
     def _grant(self, asset_id):
-        frame = current_frame(self._cid, self._pid)
+        frame = current_frame(self._cid, self._pid, for_assets=True)
         return frame.lookup(asset_id) if frame is not None else None
 
     def _require(self, asset_id):
@@ -104,7 +104,7 @@ class ReadAssets:
     async def read(self, asset_id):
         grant = self._grant(asset_id)
         if grant is not None:
-            frame = current_frame(self._cid, self._pid)
+            frame = current_frame(self._cid, self._pid, for_assets=True)
             result = await grant.read()
             frame.check()
             return result
@@ -344,7 +344,9 @@ class WebSocket:
 def build_context(host, runtime, config, backends, *, permissions=None, migration=False):
     manifest = runtime.manifest
     declared = frozenset(manifest.data["permissions"])
-    granted = declared if permissions is None else declared & frozenset(permissions)
+    granted = (
+        runtime.granted_permissions if permissions is None else declared & frozenset(permissions)
+    )
     values = {
         "plugin_id": manifest.id,
         "companion_id": runtime.companion_id,

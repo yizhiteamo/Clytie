@@ -4,9 +4,9 @@
   "name": "image-gen",
   "summary": "通过配置的图像模型生成和修改图片",
   "category": "tool",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "requires": {
-    "sdk": ">=0.28,<1.0"
+    "sdk": ">=0.29,<1.0"
   },
   "entry": "plugin:Plugin",
   "priority": 100,
@@ -14,7 +14,8 @@
   "conflicts": [],
   "permissions": [
     "network",
-    "assets.write"
+    "assets.write",
+    "media.inbound.read"
   ],
   "contributes": {
     "services": [
@@ -73,10 +74,11 @@
       },
       {
         "name": "edit_image",
-        "ability": {"name": "改图", "text": "按要求修改这次聊天里自己画的上一张图", "note": "一张可能要等一两分钟"},
+        "ability": {"name": "改图", "text": "按要求修改聊天里的图片，也能参考几张图画新的", "note": "一张可能要等一两分钟"},
+        "image_input": {"max": 4},
         "factory": "create_edit",
-        "description": "修改本会话上一张生成的图片；不读取用户上传图片",
-        "when_not_to_use": "新画图片时用 draw_image；否定、转述、讨论修改，或要求编辑非本会话上一张生成图片时不用",
+        "description": "修改聊天里的图片，或参考几张图画新的。改别人发的图或自己较早画的图时，用 images 写编号；不写时改这次聊天里你最近画的一张。几个人在改不同的图时，用编号写清楚。",
+        "when_not_to_use": "不需要参考图而全新画图时用 draw_image；否定、转述或讨论改图时不用",
         "examples": [
           {
             "input": "把刚才那张改成红色",

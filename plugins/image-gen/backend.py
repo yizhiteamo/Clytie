@@ -4,12 +4,16 @@ import asyncio
 import base64
 import binascii
 import json
+from io import BytesIO
 from urllib.parse import urlsplit
+
+from PIL import Image
 
 from clytie.sdk import CredentialUnavailable
 
 MAX_RESPONSE_BYTES = 20 * 1024 * 1024
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
+NAMED_IMAGE_LIMIT_BYTES = 50_000_000
 RENDER_SIZES = {"1024x1024", "1024x1536", "1536x1024"}
 TOOL_TIMEOUT_S = 120
 RENDER_TIMEOUT_S = 300
@@ -28,6 +32,53 @@ class BackendError(Exception):
     def __init__(self, code):
         self.code = code if code in ERROR_CODES else "invalid_request"
         super().__init__(self.code)
+
+
+class NamedImageError(ValueError):
+    """An individual input could not be prepared for the edit endpoint."""
+
+
+class _PNGBuffer(BytesIO):
+    def __init__(self, cancel):
+        super().__init__()
+        self.cancel = cancel
+
+    def write(self, data):
+        self.cancel.raise_if_cancelled()
+        if self.tell() + len(data) >= NAMED_IMAGE_LIMIT_BYTES:
+            raise NamedImageError("达到改图服务商的单张大小上限")
+        return super().write(data)
+
+
+def _gif_to_png(data, cancel):
+    cancel.raise_if_cancelled()
+    with BytesIO(data) as source, Image.open(source, formats=["GIF"]) as image:
+        if image.is_animated:
+            raise NamedImageError("不是静态 GIF")
+        with _PNGBuffer(cancel) as output:
+            image.save(output, format="PNG")
+            cancel.raise_if_cancelled()
+            return output.getvalue()
+
+
+async def named_image(data, media, cancel):
+    cancel.raise_if_cancelled()
+    if not isinstance(data, bytes) or not data:
+        raise NamedImageError("没能加载")
+    if media == "image/gif":
+        try:
+            data = await run_cancellable(asyncio.to_thread(_gif_to_png, data, cancel), cancel)
+        except NamedImageError:
+            raise
+        except Exception:
+            # Do not return raw decoder errors to the model. Cancellation propagates.
+            raise NamedImageError("没能转换成 PNG") from None
+        media = "image/png"
+    if media not in {"image/png", "image/jpeg", "image/webp"}:
+        raise NamedImageError("无法用于改图")
+    if len(data) >= NAMED_IMAGE_LIMIT_BYTES:
+        raise NamedImageError("达到改图服务商的单张大小上限")
+    return data, media
 
 
 async def run_cancellable(operation, cancel):
@@ -117,12 +168,12 @@ class OpenAIBackend:
         body = json.dumps(fields, ensure_ascii=False).encode("utf-8")
         return await self._request("generations", body, "application/json", cancel, timeout_s)
 
-    async def edit(self, prompt, image_bytes, media_type, cancel):
+    async def edit(self, prompt, images, cancel, *, named=False):
         cancel.raise_if_cancelled()
         data, media, _ = await self._edit(
             self._fields(prompt),
-            [(image_bytes, media_type)],
-            MAX_IMAGE_BYTES,
+            images,
+            NAMED_IMAGE_LIMIT_BYTES - 1 if named else MAX_IMAGE_BYTES,
             cancel,
             TOOL_TIMEOUT_S,
         )

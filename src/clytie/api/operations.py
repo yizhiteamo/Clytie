@@ -155,13 +155,21 @@ async def companion_operation(runtime, op, args):
         operation = args["op"]
         if operation == "enable":
             plan = host.plan_enable(
-                cid, args["target"], restore_cascaded=args.get("restore_cascaded", False)
+                cid,
+                args["target"],
+                restore_cascaded=args.get("restore_cascaded", False),
+                approval_base=args.get("approval_base"),
             )
-        elif operation in {"disable", "uninstall"}:
-            plan = getattr(host, "plan_" + operation)(cid, args["target"])
+        elif operation in {"disable", "uninstall", "approve"}:
+            plan = getattr(host, "plan_" + operation)(
+                cid, args["target"], approval_base=args.get("approval_base")
+            )
         else:
             raise APIError("invalid_request")
-        return asdict(plan)
+        result = asdict(plan)
+        del result["approval_base"]
+        result["appearance_readers"] = plan.appearance_readers
+        return result
     if op == "plugins/apply":
         from clytie.plugin_host.host import PlanStale
 
@@ -169,10 +177,16 @@ async def companion_operation(runtime, op, args):
             result = await host.apply(args["plan_id"], coordinated=args.get("coordinated", False))
             # Keep the running companion's selection in step with the applied plan.
             # The daemon persists this same patch for the next start.
-            if "patch" in result and (agent := runtime.agent):
+            if (
+                "patch" in result
+                and not result.get("restart_required")
+                and (agent := runtime.agent)
+            ):
                 plugins = agent.config.setdefault("plugins", {})
                 for pid, change in result["patch"]["plugins"].items():
                     plugins.setdefault(pid, {"config": {}}).update(change)
+                    if plugins[pid].get("approved_permissions") is None:
+                        plugins[pid].pop("approved_permissions", None)
             return result
         except PlanStale:
             raise APIError("plan_stale", 409) from None

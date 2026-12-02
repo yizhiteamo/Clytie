@@ -302,6 +302,11 @@
           "enabled": {
             "type": "boolean"
           },
+          "approved_permissions": {
+            "type": "array",
+            "items": {"enum": ["appearance.read", "media.inbound.read"]},
+            "uniqueItems": true
+          },
           "priority": {
             "type": "integer"
           },

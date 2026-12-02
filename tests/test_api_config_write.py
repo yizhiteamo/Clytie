@@ -68,6 +68,31 @@ def test_scalar_patch_preserves_all_other_bytes():
     )
 
 
+@pytest.mark.parametrize("value", ["[appearance.read]", "\r\n    - appearance.read"])
+def test_consent_patch_preserves_other_yaml_fields_and_comments(value):
+    before = (
+        "plugins:\r\n  fixture-reader:\r\n    enabled: true # enabled\r\n"
+        f"    approved_permissions: {value} # reviewed\r\n"
+        "    # retained sibling\r\n    config: {text: 'fictional'}\r\n"
+    )
+    record = ["appearance.read", "media.inbound.read"]
+    updated = patch_source(
+        before, {"plugins": {"fixture-reader": {"approved_permissions": record}}}
+    )
+    assert yaml.safe_load(updated)["plugins"]["fixture-reader"]["approved_permissions"] == record
+    cleared = patch_source(
+        updated, {"plugins": {"fixture-reader": {"enabled": False, "approved_permissions": None}}}
+    )
+    assert yaml.safe_load(cleared)["plugins"]["fixture-reader"] == {
+        "enabled": False,
+        "config": {"text": "fictional"},
+    }
+    for source in (updated, cleared):
+        assert "\n" not in source.replace("\r\n", "")
+        assert source.endswith("    # retained sibling\r\n    config: {text: 'fictional'}\r\n")
+        assert "# reviewed" in source
+
+
 @pytest.mark.parametrize(
     "source",
     [

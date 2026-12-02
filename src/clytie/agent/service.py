@@ -5,6 +5,7 @@ import json
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from functools import partial
 from uuid import uuid4
 
 from jsonschema import Draft202012Validator
@@ -17,18 +18,21 @@ from clytie.abilities import (
 )
 from clytie.backup.coordination import run_sync
 from clytie.config import thaw
+from clytie.config.tool_parameters import parameter_nodes
 from clytie.kernel.delivery import OwnedFinalization
 from clytie.kernel.events import background
 from clytie.kernel.ledger import EXEC_TERMINAL
 from clytie.kernel.service import record_scope
 from clytie.kernel.task_card import render_task_card
 from clytie.memory.context import MEMORY_TOOLS
+from clytie.plugin_host.invocations import Frame
 from clytie.plugin_host.memory import bind_scene
 from clytie.plugin_host.registry import requires_sdk_at_least
 from clytie.sdk import CancelToken, ProactiveSubmission
 from clytie.sdk.behavior import Defer, Ignore, Judge, Judgment, Mode, ReactOnly, Respond, Skip
 from clytie.sdk.channel import channel_state
-from clytie.sdk.context import validate_proactive
+from clytie.sdk.context import ServiceCall, validate_proactive
+from clytie.sdk.immutable import FrozenList
 from clytie.sdk.types import (
     Budget,
     ChatMessage,
@@ -49,6 +53,7 @@ from .appearance import VIEW, Appearance, load_appearance, reference_message, se
 from .audio import VoiceIntake
 from .context import Context, message
 from .image_context import ImageContext, view_tool
+from .image_inputs import InvalidImageInput, resolve_image_inputs
 from .judgment import AttentionJudgments
 from .materials import NOTICE, RECALL, Materials
 from .persona import Persona
@@ -84,9 +89,23 @@ REASONS = {
 }
 
 
-def plugin_tool(declaration):
+def plugin_tool(declaration, granted_permissions):
     keys = ("name", "description", "when_not_to_use", "examples", "parameters")
-    return ToolSpec.model_validate({key: thaw(declaration[key]) for key in keys})
+    spec = {key: thaw(declaration[key]) for key in keys}
+    if declaration.get("image_input") and "media.inbound.read" in granted_permissions:
+        parameters = spec["parameters"]
+        for node in parameter_nodes(parameters):
+            if "additionalProperties" in node or "unevaluatedProperties" in node:
+                node.setdefault("properties", {})["images"] = {}
+        parameters.setdefault("properties", {})["images"] = {
+            "type": "array",
+            "items": {"type": "integer"},
+            "minItems": 1,
+            "maxItems": declaration["image_input"]["max"],
+            "uniqueItems": True,
+            "description": "要用到的聊天图片编号（#n），按你想要的顺序写",
+        }
+    return ToolSpec.model_validate(spec)
 
 
 @dataclass
@@ -162,15 +181,24 @@ def asset_part_groups(assets, features):
 
 
 class Capability:
-    def __init__(self, host, cid, reg, material_budget=6000):
+    def __init__(
+        self, host, cid, reg, material_budget=6000, *, image_reader=None, image_frame=None
+    ):
         self.host, self.cid, self.reg = host, cid, reg
         self.material_budget = material_budget
+        self.image_reader, self.image_frame = image_reader, image_frame
+        self.images = FrozenList()
 
     def idempotency_key(self, call, inv):
         with bind_scene(inv.conversation.scene, inv.conversation.conversation_id):
             return self.reg.implementation.idempotency_key(call, inv)
 
     async def prepare(self, call, inv):
+        if self.image_reader:
+            self.image_frame.check()
+            grants = await self.image_reader()
+            self.images = FrozenList(self.image_frame.grant(grant) for grant in grants)
+            inv = inv.model_copy(update={"images": self.images})
         return await self.host.invoke(
             self.cid,
             self.reg.plugin_id,
@@ -179,11 +207,14 @@ class Capability:
             call,
             inv,
             method="prepare",
+            image_frame=self.image_frame,
             scene=inv.conversation.scene,
             conversation_id=inv.conversation.conversation_id,
         )
 
     async def execute(self, plan, inv, cancel):
+        if self.image_frame is not None:
+            inv = inv.model_copy(update={"images": self.images})
         result = await self.host.invoke(
             self.cid,
             self.reg.plugin_id,
@@ -193,6 +224,7 @@ class Capability:
             inv,
             cancel,
             method="execute",
+            image_frame=self.image_frame,
             scene=inv.conversation.scene,
             conversation_id=inv.conversation.conversation_id,
         )
@@ -499,7 +531,9 @@ class Agent:
             return []
         selected = self.visible_declarations(hide_private)
         specs = [
-            plugin_tool(reg.declaration)
+            plugin_tool(
+                reg.declaration, self.host.runtimes[self.cid, reg.plugin_id].granted_permissions
+            )
             for reg in self.host.registrations(self.cid, "tool")
             if reg.key in selected and reg.plugin_id == selected[reg.key][0]
         ]
@@ -591,7 +625,7 @@ class Agent:
         selected = self.visible_declarations(
             not proactive and (actor is None or actor.role != "owner")
         )
-        for name, (_, declaration) in selected.items():
+        for name, (pid, declaration) in selected.items():
             if proactive and name not in limits:
                 continue
             reason = self.reason(actor, name, conversation)
@@ -608,7 +642,9 @@ class Agent:
                 detail += "；预计恢复：" + ", ".join(resets)
             lines.append(f"{name}: {reason or 'available'} {detail}")
             if not reason:
-                specs.append(plugin_tool(declaration))
+                specs.append(
+                    plugin_tool(declaration, self.host.runtimes[self.cid, pid].granted_permissions)
+                )
         if not self.features.supports_tools:
             return [], "\n".join(lines)
         specs.extend(self.memory.specifications(None if proactive else actor))
@@ -1706,6 +1742,7 @@ class Agent:
                             specs,
                             token,
                             proactive=proactive_tools,
+                            images=images,
                         )
                     if result.status == "ok" and result.assets:
                         result_assets.append(result.assets)
@@ -1816,11 +1853,13 @@ class Agent:
             self.memory.sessions.pop(trace, None)
             self.kernel.reactions.forget(trace)
 
-    async def execute(self, trace, conversation, actor, call, specs, token, *, proactive=False):
+    async def execute(
+        self, trace, conversation, actor, call, specs, token, *, proactive=False, images=None
+    ):
         declaration = self.declarations().get(call.tool)
         heavy = declaration is not None and declaration[1].get("heavy", False)
         result = await self._execute_tool(
-            trace, conversation, actor, call, specs, token, proactive=proactive
+            trace, conversation, actor, call, specs, token, proactive=proactive, images=images
         )
         if heavy:
 
@@ -1833,7 +1872,7 @@ class Agent:
         return result
 
     async def _execute_tool(
-        self, trace, conversation, actor, call, specs, token, *, proactive=False
+        self, trace, conversation, actor, call, specs, token, *, proactive=False, images=None
     ):
         permission_actor = (
             self.admission.private_actors.get(conversation.conversation_id) if proactive else actor
@@ -1867,8 +1906,16 @@ class Agent:
                 error={"code": reason, "message": ""},
             )
         schema = spec.model_dump(mode="json")["parameters"]
-        errors = Draft202012Validator(schema).iter_errors(call.model_dump(mode="json")["arguments"])
+        arguments = call.model_dump(mode="json")["arguments"]
+        errors = Draft202012Validator(schema).iter_errors(arguments)
         invalid = next(errors, None)
+        declared = self.declarations().get(call.tool)
+        if invalid is None and declared and declared[1].get("image_input"):
+            # A root $ref can share its target with a nested plugin parameter.
+            # Keep the plugin's own arguments subject to the unmodified schema.
+            schema = thaw(declared[1]["parameters"])
+            plugin_args = {key: value for key, value in arguments.items() if key != "images"}
+            invalid = next(Draft202012Validator(schema).iter_errors(plugin_args), None)
         if invalid is not None:
             return ToolResult(
                 data={},
@@ -1919,25 +1966,81 @@ class Agent:
             trace_id=trace,
             origin="proactive" if proactive else "message",
         )
-        result = await self.kernel.execute(
-            trace,
-            reg.plugin_id,
-            call,
-            Capability(
-                self.host,
+        image_reader = None
+        image_frame = None
+        if reg.declaration.get("image_input") and "images" in call.arguments:
+            granted = self.host.runtimes[self.cid, reg.plugin_id].granted_permissions
+            numbers = call.arguments["images"]
+            if "media.inbound.read" not in granted or any(type(n) is not int for n in numbers):
+                return ToolResult(
+                    data={},
+                    call_id=call.call_id,
+                    status="error",
+                    content="invalid_arguments",
+                    error={"code": "invalid_arguments", "message": ""},
+                )
+            reason = self.reason(permission_actor, call.tool, conversation)
+            if proactive and reg.declaration.get("heavy") and self.protection.active:
+                reason = reason or "protection_mode"
+            if reason:
+                return ToolResult(
+                    data={},
+                    call_id=call.call_id,
+                    status="denied",
+                    content=REASONS[reason],
+                    error={"code": reason, "message": ""},
+                )
+            image_reader = partial(
+                resolve_image_inputs,
+                images,
+                numbers,
+                self.ledger,
+                self.host.asset_store,
                 self.cid,
-                reg,
-                self.config.get("context", {}).get("material_budget_chars", 6000),
-            ),
-            inv,
-            permission_actor=permission_actor,
-            schema=spec.model_dump(mode="json")["parameters"],
-            timeout_s=reg.declaration.get("timeout_s"),
-            light=reg.declaration.get("light", False),
-            proactive_limit=self.config["proactive"]["tools"][call.tool]["daily"]
-            if proactive
-            else None,
+                self.image_fetcher,
+                token,
+            )
+            image_frame = Frame(
+                self.cid,
+                reg.plugin_id,
+                ServiceCall(trace, actor, conversation, token),
+                tool_registration=reg,
+            )
+            await self.kernel.persist(trace, self._audit_input_images, trace, call.tool, numbers)
+        capability = Capability(
+            self.host,
+            self.cid,
+            reg,
+            self.config.get("context", {}).get("material_budget_chars", 6000),
+            image_reader=image_reader,
+            image_frame=image_frame,
         )
+        try:
+            result = await self.kernel.execute(
+                trace,
+                reg.plugin_id,
+                call,
+                capability,
+                inv,
+                permission_actor=permission_actor,
+                schema=schema,
+                timeout_s=reg.declaration.get("timeout_s"),
+                light=reg.declaration.get("light", False),
+                proactive_limit=self.config["proactive"]["tools"][call.tool]["daily"]
+                if proactive
+                else None,
+            )
+        except InvalidImageInput as exc:
+            return ToolResult(
+                data={},
+                call_id=call.call_id,
+                status="error",
+                content=str(exc),
+                error={"code": "invalid_request", "message": str(exc)},
+            )
+        finally:
+            if capability.image_frame is not None:
+                capability.image_frame.close()
         if isinstance(result, Denial):
             return ToolResult(
                 data={},
@@ -1982,6 +2085,16 @@ class Agent:
         with self.ledger.transaction():
             self.ledger.audit(
                 "core.tool", trace_id=trace, tool="core_view_image", numbers=list(numbers)
+            )
+
+    def _audit_input_images(self, trace, tool, numbers):
+        with self.ledger.transaction():
+            self.ledger.audit(
+                "tool.image_input",
+                trace_id=trace,
+                tool=tool,
+                count=len(numbers),
+                numbers=list(numbers),
             )
 
     def intent(self, record, parts, *, kind="reply", **kwargs):

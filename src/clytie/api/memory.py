@@ -105,7 +105,7 @@ class MemoryAPI:
             companion_id, plugins=plugins, instance_plugins=thaw(report.instance.get("plugins", {}))
         )
         try:
-            plan = host.plan_enable(companion_id, selected)
+            plan = host.plan_start(companion_id, selected)
             if not plan.ok or any(
                 not plugins.get(pid, {}).get("enabled", False) for pid in plan.steps
             ):

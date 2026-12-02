@@ -1,17 +1,23 @@
 import asyncio
+import base64
 import importlib.util
+import io
 import json
 import sys
+import threading
+from email import policy
+from email.parser import BytesParser
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from PIL import Image
 
 from clytie.sdk import CancelToken
 from clytie.sdk.immutable import FrozenDict
 from clytie.sdk.testing import FakeContext, MockClock, assert_capability_contract
 from clytie.sdk.testing.samples import sample_call, sample_invocation
-from clytie.sdk.types import Denial
+from clytie.sdk.types import Denial, HttpResponse
 
 
 def test_draw_and_edit_declare_all_four_audiences():
@@ -90,8 +96,8 @@ class FakeBackend:
             raise self.error
         return b"fictional-image", "image/png"
 
-    async def edit(self, prompt, data, media_type, cancel):
-        assert data == b"fictional-image" and media_type == "image/png"
+    async def edit(self, prompt, images, cancel):
+        assert images == [(b"fictional-image", "image/png")]
         return await self.generate(prompt, cancel)
 
 
@@ -157,6 +163,215 @@ async def test_edit_plan_rechecks_last_image(tmp_path):
     assert result.error.code == "invalid_request" and len(backend.calls) == 1
 
 
+@pytest.mark.parametrize("colors", [["blue"], ["orange", "green", "blue", "red"]])
+async def test_edit_chat_images_preserves_order_and_result_can_be_edited(tmp_path, colors):
+    _, ctx, plugin = await setup(tmp_path)
+    call = sample_call().model_copy(update={"arguments": {"prompt": "fictional composition"}})
+    sources = []
+    payloads = []
+    for color in colors:
+        stream = io.BytesIO()
+        Image.new("RGB", (2, 3), color).save(stream, format="PNG")
+        payloads.append((stream.getvalue(), "image/png"))
+        sources.append(await ctx.asset_writer.put(stream.getvalue(), "image/png", "fictional"))
+    product = io.BytesIO()
+    Image.new("RGB", (5, 5), "white").save(product, format="PNG")
+    seen = []
+
+    async def edit(prompt, images, cancel, *, named=False):
+        seen.append((images, named))
+        return product.getvalue(), "image/png"
+
+    plugin.backends = [SimpleNamespace(edit=edit)]
+    tool = plugin.create_edit()
+    inv = sample_invocation()
+    with_images = inv.model_copy(update={"images": sources})
+    selected = call.model_copy(
+        update={"arguments": {**call.arguments, "images": list(range(1, len(sources) + 1))}}
+    )
+    for invocation, request in ((with_images, selected), (inv, call)):
+        plan = await tool.prepare(request, invocation)
+        result = await tool.execute(plan, invocation, CancelToken())
+        assert result.status == "ok"
+    assert seen == [(payloads, True), ([(product.getvalue(), "image/png")], False)]
+
+
+def test_edit_image_declares_chat_inputs_and_describes_recent_fallback():
+    manifest = json.loads((Path(__file__).parents[1] / "plugin.json").read_bytes())
+    draw, edit = manifest["contributes"]["tools"]
+    assert "media.inbound.read" in manifest["permissions"] and "image_input" not in draw
+    assert edit["image_input"] == {"max": 4}
+    assert edit["ability"] == {
+        "name": "改图",
+        "text": "按要求修改聊天里的图片，也能参考几张图画新的",
+        "note": "一张可能要等一两分钟",
+    }
+    for section in ("参考几张图", "images", "最近画的一张", "用编号写清楚"):
+        assert section in edit["description"]
+
+
+def encoded_picture(fmt, size=(3, 5), color="blue", **options):
+    with Image.new("RGB", size, color) as image, io.BytesIO() as output:
+        image.save(output, format=fmt, **options)
+        return output.getvalue()
+
+
+async def edit_with_fake_http(tmp_path):
+    module, ctx, plugin = await setup(tmp_path)
+    requests, credentials = [], []
+    product = base64.b64encode(encoded_picture("PNG", color="purple")).decode()
+
+    async def request(method, url, **kwargs):
+        assert method == "POST" and url.endswith("/images/edits")
+        requests.append(kwargs)
+        return HttpResponse(
+            status=200, headers={}, body=json.dumps({"data": [{"b64_json": product}]}).encode()
+        )
+
+    async def read(reference):
+        credentials.append(reference)
+        return "fictional-value"
+
+    ctx.http, ctx.credentials = SimpleNamespace(request=request), SimpleNamespace(read=read)
+    plugin.backends = [module.OpenAIBackend(ctx, {"model": "fictional", "api_key_ref": "fixture"})]
+    return plugin, requests, credentials
+
+
+async def prepare_selection(plugin, pictures, numbers):
+    refs = [await plugin.ctx.asset_writer.put(data, media, "fixture") for data, media in pictures]
+    call = sample_call().model_copy(
+        update={"arguments": {"prompt": "fictional edit", "images": numbers}}
+    )
+    inv = sample_invocation().model_copy(update={"images": refs})
+    tool = plugin.create_edit()
+    return tool, await tool.prepare(call, inv), inv
+
+
+async def test_named_static_gif_becomes_png_and_other_formats_keep_bytes_and_order(tmp_path):
+    plugin, requests, credentials = await edit_with_fake_http(tmp_path)
+    pictures = [
+        (encoded_picture(fmt), media)
+        for fmt, media in (
+            ("WEBP", "image/webp"),
+            ("GIF", "image/gif"),
+            ("JPEG", "image/jpeg"),
+            ("PNG", "image/png"),
+        )
+    ]
+    tool, plan, inv = await prepare_selection(plugin, pictures, [9, 3, 27, 11])
+    result = await tool.execute(plan, inv, CancelToken())
+    assert result.status == "ok" and len(credentials) == 1
+    (request,) = requests
+    envelope = BytesParser(policy=policy.default).parsebytes(
+        b"Content-Type: "
+        + request["headers"]["Content-Type"].encode()
+        + b"\r\n\r\n"
+        + request["body"]
+    )
+    files = [
+        (p.get_payload(decode=True), p.get_content_type())
+        for p in envelope.iter_parts()
+        if p.get_param("name", header="Content-Disposition") == "image[]"
+    ]
+    assert len(files) == 4 and files[0] == pictures[0] and files[2:] == pictures[2:]
+    data, media = files[1]
+    with Image.open(io.BytesIO(data)) as converted:
+        assert media == "image/png" and converted.format == "PNG"
+        assert converted.size == (3, 5) and converted.convert("RGB").getpixel((0, 0)) == (0, 0, 255)
+    assert request["timeout_s"] == 120
+
+
+async def test_named_large_png_keeps_bytes_and_separate_recent_edit_and_render_limits(tmp_path):
+    plugin, requests, credentials = await edit_with_fake_http(tmp_path)
+    data = encoded_picture("PNG", size=(2048, 2048), compress_level=0)
+    assert 10 * 1024**2 < len(data) < 20 * 1024**2
+    tool, plan, inv = await prepare_selection(plugin, [(data, "image/png")], [26])
+    result = await tool.execute(plan, inv, CancelToken())
+    assert result.status == "ok" and data in requests[0]["body"]
+    assert requests[0]["timeout_s"] == 120
+
+    # The existing history route still applies its own 10 MiB input limit.
+    recent = sample_invocation()
+    await plugin.ctx.storage.set(plugin.history_key(recent), [inv.images[0].model_dump()])
+    call = sample_call().model_copy(update={"arguments": {"prompt": "fictional edit"}})
+    result = await tool.execute(await tool.prepare(call, recent), recent, CancelToken())
+    assert result.error.code == "invalid_request" and "#" not in result.content
+    assert len(requests) == len(credentials) == 1
+
+    response = await plugin.render_service(
+        "render",
+        {
+            "prompt": "fictional page",
+            "size": "1024x1024",
+            "references": [inv.images[0].model_dump()],
+        },
+        SimpleNamespace(cancel=CancelToken()),
+    )
+    assert "asset" in response and len(requests) == len(credentials) == 2
+    assert requests[1]["timeout_s"] == 300 and data in requests[1]["body"]
+
+
+@pytest.mark.parametrize("failure", ["equal", "above", "gif_conversion", "gif_output"])
+async def test_local_named_edit_failure_reports_source_number_without_http(
+    tmp_path, monkeypatch, failure
+):
+    plugin, requests, credentials = await edit_with_fake_http(tmp_path)
+    backend = sys.modules[plugin.backends[0].__class__.__module__]
+    assert backend.NAMED_IMAGE_LIMIT_BYTES == 50_000_000
+    good = (encoded_picture("PNG", (1, 1)), "image/png")
+    if failure == "gif_conversion":
+        bad = (encoded_picture("GIF")[:10], "image/gif")
+    elif failure == "gif_output":
+        bad = (encoded_picture("GIF", (12, 12)), "image/gif")
+        # A full RGBA PNG of this image is larger than the small indexed GIF.
+        monkeypatch.setattr(backend, "NAMED_IMAGE_LIMIT_BYTES", max(len(good[0]), len(bad[0])) + 1)
+    else:
+        bad = (encoded_picture("PNG", (16, 16), compress_level=0), "image/png")
+        limit = len(bad[0]) if failure == "equal" else len(bad[0]) - 1
+        monkeypatch.setattr(backend, "NAMED_IMAGE_LIMIT_BYTES", limit)
+    tool, plan, inv = await prepare_selection(plugin, [good, bad], [12, 37])
+    result = await tool.execute(plan, inv, CancelToken())
+    assert result.status == "error" and result.error.code == "invalid_request"
+    assert "#37" in result.content and "#37" in result.error.message
+    assert not credentials and not requests
+    assert await plugin.ctx.storage.get(plugin.history_key(inv)) is None
+
+
+async def test_cancel_during_gif_conversion_keeps_event_loop_available_and_skips_http(
+    tmp_path, monkeypatch
+):
+    plugin, requests, credentials = await edit_with_fake_http(tmp_path)
+    backend = sys.modules[plugin.backends[0].__class__.__module__]
+    convert = backend._gif_to_png
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    token = CancelToken()
+
+    def pause_conversion(data, cancel):
+        assert threading.get_ident() != loop_thread and cancel is token
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(timeout=10)
+        return convert(data, cancel)
+
+    monkeypatch.setattr(backend, "_gif_to_png", pause_conversion)
+    tool, plan, inv = await prepare_selection(plugin, [(encoded_picture("GIF"), "image/gif")], [8])
+    task = asyncio.create_task(tool.execute(plan, inv, token))
+    waiter = asyncio.create_task(entered.wait())
+    try:
+        done, _ = await asyncio.wait((task, waiter), return_when=asyncio.FIRST_COMPLETED)
+        assert waiter in done
+        token.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not requests and not credentials
+    finally:
+        release.set()
+        waiter.cancel()
+        await asyncio.gather(task, waiter, return_exceptions=True)
+
+
 async def test_render_limit_independent_of_serial_draw_and_edit(tmp_path):
     _, ctx, plugin = await setup(tmp_path)
     release_pages = asyncio.Event()
@@ -174,10 +389,10 @@ async def test_render_limit_independent_of_serial_draw_and_edit(tmp_path):
             finally:
                 active_pages.remove(prompt)
 
-        async def edit(self, prompt, data, media_type, cancel):
+        async def edit(self, prompt, images, cancel):
             calls.append("edit")
             await release_edit.wait()
-            return data, media_type
+            return images[0]
 
     backend = Backend(ctx)
     plugin.backends = [backend]

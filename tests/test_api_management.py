@@ -87,8 +87,13 @@ async def test_first_enable_checks_required_config_before_applying_plan(tmp_path
     api = management(home)
     api.svc.companions = [cid]
     route = "/companions/<cid>/plugins"
-    plan = {"plan_id": "fictional-plan", "operation": "enable", "steps": [pid]}
     patch = {"plugins": {pid: {"enabled": True}}}
+    plan = {
+        "plan_id": "fictional-plan",
+        "operation": "enable",
+        "steps": [pid],
+        "config_patch": patch,
+    }
     api.transfer = AsyncMock(side_effect=[dict(plan), dict(plan), {"patch": patch}])
     path = home / "companions" / cid / "companion.yaml"
     original = path.read_bytes()
@@ -131,6 +136,7 @@ async def test_applied_not_saved_status_persists_until_save_or_restart(tmp_path,
         "configuration": api.fingerprint(),
         "operation": "enable",
         "steps": ["echo-tool"],
+        "config_patch": {"plugins": {"echo-tool": {"enabled": True}}},
     }
     patch = {"plugins": {"echo-tool": {"enabled": True}}}
 
