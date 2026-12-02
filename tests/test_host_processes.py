@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from clytie.clock import SystemClock
 from clytie.plugin_host.locking import process_identity
 from clytie.plugin_host.processes import ProcessPool
 from clytie.sdk import CancelToken
@@ -118,7 +119,7 @@ async def test_cancelled_start_and_concurrent_close_reclaim_late_child():
 
 @pytest.mark.parametrize("phase", ["disable", "failed_start"])
 async def test_plugin_lifecycle_reaps_worker_and_its_descendant(tmp_path, phase):
-    # Descendant keeps the pipes open; shutdown can only finish after it exits.
+    # The descendant inherits the worker's pipes and stays alive until the tree is stopped.
     descendant = "import os, threading; print(os.getpid(), flush=True); threading.Event().wait()"
     parent = (
         "import subprocess, sys, threading; "
@@ -146,7 +147,17 @@ async def test_plugin_lifecycle_reaps_worker_and_its_descendant(tmp_path, phase)
             assert result["failed"] == ["sample-worker"]
         assert worker.handle.returncode is not None
         assert await worker.handle.read_line(CancelToken()) is None
-        with pytest.raises(OSError):
-            process_identity(worker.child_pid)
+        # Windows can report pipe EOF before it signals the descendant's process handle.
+        clock = SystemClock()
+        deadline = clock.monotonic() + 10
+        while True:
+            try:
+                process_identity(worker.child_pid)
+            except OSError:
+                break
+            remaining = deadline - clock.monotonic()
+            if remaining <= 0:
+                pytest.fail(f"descendant still running 10 seconds after {phase}")
+            await clock.sleep(min(0.05, remaining))
     finally:
         await host.close()
