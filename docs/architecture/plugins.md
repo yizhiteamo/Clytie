@@ -69,7 +69,8 @@ plugins/<id>/
 | `id` | 小写加连字符，全局唯一。官方插件的 ID 至少由两个词组成，例如 `image-gen`，不用 `web`、`sleep` 这类常见单词（platform-capabilities-spec §1，2026-11-24） |
 | `name` / `summary` / `category` | 显示名称、简介、分类（能力 / 行为 / 平台 / 模型 / 记忆 / 工具） |
 | `version` | 语义化版本 |
-| `requires.sdk` | 兼容的 SDK 版本范围 |
+| `requires.sdk` | 兼容的 SDK 版本范围，写到下一个主版本，例如 `>=0.28,<1.0`（ability-spec §11） |
+| `ability` | 可选，写给人看的能力说明；工具上也可以写（ability-spec §3，SDK 0.28） |
 | `dependencies` | `{id: 版本范围}`，可标记 `optional` |
 | `conflicts` | 不能同时启用的插件 |
 | `contributes` | 实现的扩展点及其参数（工具描述、环节优先级、服务名、定时规则……） |

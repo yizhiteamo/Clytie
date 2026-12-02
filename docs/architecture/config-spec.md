@@ -173,6 +173,8 @@
 
 **`catch_up`**（B11，全部可选）：掉线期间的消息补收，字段和默认值见 catch-up-spec §10；B11b 新增的字段见 §16.4。
 
+**`abilities`**（B14，可选）：`public` 是要公开的私人能力，写工具名或插件 ID，默认为空。名字不属于已启用的插件，或不是私人能力时，只给出提示（ability-spec §10）。
+
 ## 4. 插件清单 `plugin.json`
 
 字段含义见 `plugins.md` 第 4 节。结构：
@@ -185,7 +187,7 @@
   "summary": "……",
   "category": "behavior",
   "version": "0.1.0",
-  "requires": {"sdk": ">=0.1,<0.2"},
+  "requires": {"sdk": ">=0.28,<1.0"},
   "dependencies": {"other-plugin": {"version": ">=1.0", "optional": false}},
   "conflicts": [],
   "entry": "plugin:Plugin",
@@ -205,7 +207,7 @@
 }
 ```
 
-- 版本范围使用 PEP 440 写法。
+- 版本范围使用 PEP 440 写法。`requires.sdk` 的上限写到下一个主版本（ability-spec §11）。
 - `entry` 为 `模块:类`，模块相对插件目录。
 - `config` 是插件配置的 JSON Schema，`default` 值即插件默认配置；`x-ui` 提供标签、单位、分组等界面提示。
 
