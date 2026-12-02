@@ -26,6 +26,19 @@ class Reactions:
         self.last_sent = {}
         self.stopping = False
 
+    def supports_kind(self, channel_id, conversation_kind):
+        features = self.delivery.channels[channel_id].features()
+        return features.supports_react and (
+            features.react_kinds is None or conversation_kind in features.react_kinds
+        )
+
+    def visible_for(self, channel_id, conversation_kind, requester_role):
+        return (
+            self.enabled
+            and (self.audience != "owner" or requester_role == "owner")
+            and self.supports_kind(channel_id, conversation_kind)
+        )
+
     async def eligible(self, trace, *, finalization=None):
         finalization = finalization or self.finalizations.get(trace)
         r, event = (
@@ -33,13 +46,10 @@ class Reactions:
             if finalization is not None
             else await run_sync(self.ledger, self._source, trace)
         )
-        if not self.enabled or r["kind"] != "task" or not event:
+        if r["kind"] != "task" or not event or not event.get("message"):
             return False
-        if self.audience == "owner" and r["requester"]["role"] != "owner":
-            return False
-        return bool(
-            event.get("message")
-            and self.delivery.channels[r["channel_id"]].features().supports_react
+        return self.visible_for(
+            r["channel_id"], event["conversation"]["kind"], (r["requester"] or {}).get("role")
         )
 
     def record_heavy_result(self, trace, status):

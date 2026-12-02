@@ -4,9 +4,9 @@
   "name": "QQ OneBot 平台",
   "summary": "正向文本 WebSocket、可信账号核验与明确发送收据。",
   "category": "channel",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "requires": {
-    "sdk": ">=0.25,<1.0"
+    "sdk": ">=0.30,<1.0"
   },
   "dependencies": {},
   "conflicts": [],

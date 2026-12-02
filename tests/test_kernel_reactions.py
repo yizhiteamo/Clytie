@@ -48,13 +48,16 @@ class Channel:
         raise AssertionError("state reactions must never send text")
 
 
-def fixture(tmp_path, *, role="owner", sourced=True, config=None, **channel_kwargs):
+def fixture(tmp_path, *, role="owner", sourced=True, config=None, kind="group", **channel_kwargs):
     clock = MockClock()
     ledger = Ledger(tmp_path / "ledger" / "ledger.sqlite3", "companion_a", clock)
     channel = Channel(clock, **channel_kwargs)
     actor = Actor(actor_id="owner" if role == "owner" else "member", role=role, channel_id="fake")
     conv = Conversation(
-        conversation_id="test_group", kind="group", scene="public_group", channel_id="fake"
+        conversation_id="test_group" if kind == "group" else "owner_private",
+        kind=kind,
+        scene="public_group" if kind == "group" else "owner_private",
+        channel_id="fake",
     )
     inv = Invocation(
         companion_id="companion_a", actor=actor, conversation=conv, trace_id=uuid4().hex
@@ -69,7 +72,9 @@ def fixture(tmp_path, *, role="owner", sourced=True, config=None, **channel_kwar
             received_at=clock.now(),
             message=dict(
                 ref=dict(
-                    channel_id="fake", conversation_id="test_group", platform_message_id="example"
+                    channel_id="fake",
+                    conversation_id=conv.conversation_id,
+                    platform_message_id="example",
                 ),
                 sender=actor,
                 parts=[dict(type="text", text="Fictional task")],
@@ -104,6 +109,33 @@ async def test_four_states_replace_last_confirmed_marker(tmp_path):
     assert ledger.get("record", trace)["delivery_status"] == "none"
     assert channel.text == []
     ledger.close()
+
+
+@pytest.mark.parametrize(
+    "react_kinds,kind,supports,expected",
+    [
+        (None, "private", True, True),
+        (None, "group", True, True),
+        (["group"], "private", True, False),
+        (["group"], "group", True, True),
+        (["private"], "private", True, True),
+        ([], "group", True, False),
+        (["group"], "group", False, False),
+    ],
+)
+async def test_task_reactions_respect_channel_kinds(
+    tmp_path, monkeypatch, react_kinds, kind, supports, expected
+):
+    ledger, reactions, channel, _, trace = fixture(tmp_path, kind=kind, supports=supports)
+    try:
+        features = channel.features().model_copy(update={"react_kinds": react_kinds})
+        monkeypatch.setattr(channel, "features", lambda: features)
+        await reactions.request(trace, "accepted")
+        await reactions.drain()
+        assert bool(ledger.intents(trace)) is expected
+        assert bool(channel.calls) is expected
+    finally:
+        ledger.close()
 
 
 async def test_first_immediate_running_at_two_and_done_at_ten(tmp_path):

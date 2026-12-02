@@ -1,5 +1,10 @@
 # 变更记录
 
+## SDK 0.30.0（按会话类型声明表情回应）
+
+- 平台插件可用 `ChannelFeatures.react_kinds` 声明哪些会话能显示表情回应。省略此字段时沿用 `supports_react` 的行为。`qq-onebot` 声明仅群聊支持。
+- 看不到任务表情时，伴侣可以在重量级工具接单时先发出同轮写的简短回复。
+
 ## SDK 0.29.0（插件使用聊天中的图片）
 
 - 工具可声明 `image_input.max`。插件获得 `media.inbound.read` 权限后，本体接受当前上下文的图片编号，按指定顺序通过 `Invocation.images` 提供本次调用专用的临时引用。未指定图片时该字段为空。

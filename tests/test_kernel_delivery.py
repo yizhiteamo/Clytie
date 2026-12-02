@@ -72,6 +72,24 @@ async def test_unknown_stops_split_without_resend(tmp_path):
     kernel.ledger.close()
 
 
+async def test_partially_sent_task_ack_keeps_receipts_on_final_delivery(tmp_path):
+    kernel, channel, _ = setup(tmp_path)
+    kernel.reactions.enabled = False
+    channel.receipts = ["sent", "failed"]
+    record, _, intents = await task_with_intents(kernel, split=True)
+    trace = record["trace_id"]
+    await kernel.delivery.deliver(trace, task_ack=True)
+    await kernel.delivery.deliver(trace)
+    rows = [kernel.ledger.get("intent", intent.intent_id) for intent in intents]
+    assert [row["status"] for row in rows] == ["sent", "failed", "failed"]
+    assert [row["attempts"] for row in rows] == [1, 1, 0]
+    assert rows[1]["error"]["code"] == "transient"
+    assert rows[2]["error"]["code"] == "skipped_after_failure"
+    assert len(channel.text) == 2
+    await settle(kernel)
+    kernel.ledger.close()
+
+
 async def test_started_group_finishes_after_cancel_and_deadline(tmp_path):
     kernel, channel, clock = setup(tmp_path, max_task_seconds=1)
     channel.receipts = ["sent"] * 3

@@ -267,10 +267,10 @@ class Delivery:
             r["deadline"] and self.clock.now() >= datetime.fromisoformat(r["deadline"])
         )
 
-    async def send_one(self, intent_id, *, finalization=None):
+    async def send_one(self, intent_id, *, finalization=None, allow_retry=True):
         async def send():
             async with self._locks.setdefault(intent_id, asyncio.Lock()):
-                return await self._send_one(intent_id, operation)
+                return await self._send_one(intent_id, operation, allow_retry=allow_retry)
 
         operation = finalization or OwnedFinalization(self)
 
@@ -282,7 +282,7 @@ class Delivery:
         follow = operation.follow if finalization is not None else operation.run
         return await follow(send(), cancel=cancel)
 
-    async def _send_one(self, intent_id, finalization):
+    async def _send_one(self, intent_id, finalization, *, allow_retry):
         row = await finalization.persist(self.ledger.get, "intent", intent_id)
         if row["status"] in INTENT_TERMINAL:
             return row["status"]
@@ -376,7 +376,8 @@ class Delivery:
                 self.channel_errors[intent.channel_id] = receipt.error.code
             delay = self.backoff[min(n - 1, len(self.backoff) - 1)] if self.backoff else 0
             retry = (
-                not row["status_reaction"]
+                allow_retry
+                and not row["status_reaction"]
                 and receipt.intent_id == intent_id
                 and receipt.status == "failed"
                 and receipt.error
@@ -401,20 +402,20 @@ class Delivery:
                 return (await finalization.persist(self.ledger.get, "intent", intent_id))["status"]
             await self.clock.sleep(delay)
 
-    async def deliver(self, trace, *, finalization=None):
+    async def deliver(self, trace, *, finalization=None, task_ack=False):
         operation = finalization or OwnedFinalization(self)
         follow = operation.follow if finalization is not None else operation.run
-        return await follow(self._owned_deliver(trace, operation), cancel=lambda: None)
+        return await follow(self._owned_deliver(trace, operation, task_ack), cancel=lambda: None)
 
-    async def _owned_deliver(self, trace, finalization):
+    async def _owned_deliver(self, trace, finalization, task_ack):
         task = asyncio.current_task()
         self.workers.add(task)
         try:
-            return await self._deliver(trace, finalization)
+            return await self._deliver(trace, finalization, task_ack)
         finally:
             self.workers.discard(task)
 
-    async def _deliver(self, trace, finalization):
+    async def _deliver(self, trace, finalization, task_ack):
         rows = [
             r
             for r in await finalization.persist(self.ledger.intents, trace)
@@ -431,7 +432,9 @@ class Delivery:
                 if stopped:
                     await finalization.persist(self.ledger.fail_intent, row["intent_id"], stopped)
                     continue
-                status = await self.send_one(row["intent_id"], finalization=finalization)
+                status = await self.send_one(
+                    row["intent_id"], finalization=finalization, allow_retry=not task_ack
+                )
                 if status == "unknown":
                     stopped = "skipped_after_unknown"
                 elif status == "failed":
@@ -451,7 +454,7 @@ class Delivery:
                         }
                         else "skipped_after_failure"
                     )
-        if self.on_complete:
+        if self.on_complete and not task_ack:
             await self.on_complete(trace)
 
     def _blocked(self, channel_id):

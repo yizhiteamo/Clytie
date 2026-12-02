@@ -435,6 +435,7 @@ async def test_reaction_compatibility(tmp_path, reply, disabled):
     await channel.connect()
     try:
         await channel.react(intent(react=True), CancelToken())
+        assert channel.features().react_kinds == ("group",)
         assert channel.features().supports_react is not disabled
         await channel.react(intent(react=True), CancelToken())
         assert len(protocol.actions) == (2 if disabled else 3)

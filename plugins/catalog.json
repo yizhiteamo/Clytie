@@ -270,7 +270,7 @@
         "url": null
       },
       "summary": "正向文本 WebSocket、可信账号核验与明确发送收据。",
-      "version": "0.4.0"
+      "version": "0.5.0"
     },
     {
       "category": "behavior",

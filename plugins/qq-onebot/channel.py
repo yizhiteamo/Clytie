@@ -69,6 +69,7 @@ class OneBotChannel:
             max_text_chars=self._config.get("max_text_chars", 4000),
             max_images_per_message=self._config.get("max_images_per_message", 4),
             supports_react=self._reaction_enabled,
+            react_kinds=["group"],
             supports_react_remove=self._reaction_enabled and self._remove_enabled,
             supports_quote=True,
             supports_media_fetch=True,
