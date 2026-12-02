@@ -658,3 +658,10 @@ backup.snapshot 的 capture 不得重入被捕获屏障暂停的本体存储队�
 - 清单新增可选字段 `ability`：写在 `contributes.tools[]` 上的说明这个工具，写在清单顶层的用于 `tool` 和 `behavior` 插件、带 `audience`。字段、字数和校验见 ability-spec §3。
 - 用到 `ability` 的插件，`requires.sdk` 的下限不能低于 0.28。没有 `ability` 的清单不用修改。
 - 版本范围的写法改为到下一个主版本，例如 `>=0.28,<1.0`；宿主的严格检查不变（ability-spec §11）。决策记录见 ADR 0048。
+
+### SDK 0.29 插件使用聊天中的图片（V3，2026-12-02）
+
+- 新权限 `media.inbound.read`，需要主人确认（image-input-spec §6）。
+- 工具清单新增可选字段 `image_input: {max}`（1–8）。插件获得权限时，本体为这个工具加可选参数 `images`（上下文中的图片编号）；插件自己的参数中不能有 `images`。
+- `Invocation` 新增 `images: FrozenList[AssetRef] = ()`：本次调用她点名的图片，按她写的顺序，只在本次工具调用中有效的临时引用。
+- 都是新增，已有插件不用修改。用到 `image_input` 的插件，`requires.sdk` 下限为 0.29。决策记录见 ADR 0049。

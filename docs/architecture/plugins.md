@@ -100,7 +100,10 @@ plugins/<id>/
 | `network.public` | 只访问公网（本机和内网一律拒绝），按别人给的网址访问网页的插件用它（content-spec §6） |
 | `assets.write` | 写入资产库 |
 | `appearance.read` | 只读本伴侣当前的形象描述和参考图，参考图只在本次调用中有效；启用时提示参考图会发给画图服务商（comic-spec §8.1） |
+| `media.inbound.read` | 在本次工具调用中读取她用编号点名的聊天图片，只拿到临时引用；需要确认（image-input-spec §3、§6） |
 | `subprocess` / `gpu` | 启动子进程 / 使用 GPU |
+
+`appearance.read` 和 `media.inbound.read` 是需要确认的权限：启用插件时确认，插件升级后新增时也要确认，确认记录写在伴侣配置 `plugins.<id>.approved_permissions` 中，没有确认的不授予（image-input-spec §6，2026-12-02）。
 
 官方插件在伴侣进程内运行，权限通过 `ctx` 的接口范围控制。第三方插件开放前，需要另行设计签名、审核和进程隔离（SDK 的可序列化约束就是为此预留）。
 

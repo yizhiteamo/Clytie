@@ -174,8 +174,8 @@ API 拒绝文件路径参数。CLI 最多读取 20 MiB 图片。保存前显示�
 | 方法与路径 | 说明 | 确认 | 口令 |
 |---|---|---|---|
 | `GET /companions/<cid>/plugins` | 插件列表：id、版本、启用状态、启动失败原因码 | | |
-| `POST /companions/<cid>/plugins/plan` | `{op: enable \| disable \| uninstall, target, restore_cascaded?}`，调用插件宿主的 `plan_*`，返回只读计划 | | |
-| `POST /companions/<cid>/plugins/apply` | `{plan_id}`，调用宿主的 `apply` | 停用和卸载要确认 | 卸载要口令 |
+| `POST /companions/<cid>/plugins/plan` | `{op: enable \| disable \| uninstall \| approve, target, restore_cascaded?}`，调用插件宿主的 `plan_*`，返回只读计划。`approve` 列出插件申请、还没确认的需要确认的权限（image-input-spec §6.3，2026-12-02） | | |
+| `POST /companions/<cid>/plugins/apply` | `{plan_id}`，调用宿主的 `apply` | 停用、卸载、确认权限，以及启用带有需要确认的权限的插件时要确认 | 卸载要口令；确认权限在已设置管理口令时要口令 |
 
 - 插件操作要求该伴侣正在运行，否则返回 409，错误码 `companion_not_running`。计划过期时返回宿主的 `PlanStale`（409，`plan_stale`）。
 - **卸载与其他伴侣**（用户已确认，Issue #56 U4）：卸载是实例级的，由守护进程协调。

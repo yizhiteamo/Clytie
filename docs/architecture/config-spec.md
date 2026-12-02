@@ -57,7 +57,7 @@
 | `channels` | 是 | `[{plugin: id, account: 账号引用, config: {...}}]` |
 | `persona` | 是 | `{files: {layer: 相对 persona/ 的路径}, scenes: {scene: [layer, ...]}}`；每个已声明的场景都必须有映射 |
 | `permissions` | 是 | `{role: [tool 名称]}`：每种身份能用的能力；`owner` 可以写 `"*"` |
-| `plugins` | 否 | `{plugin_id: {enabled: bool, priority?: int, config: {...}}}` |
+| `plugins` | 否 | `{plugin_id: {enabled: bool, priority?: int, config: {...}, approved_permissions?: [权限]}}`；`approved_permissions` 是主人确认过的需要确认的权限（image-input-spec §6，2026-12-02） |
 | `task_card` | 否 | 任务单模板，按场景：`{internal: str, external: str}`；另有 `label` 子字段（见下表）；可用变量 `{label} {id} {name} {helper} {duration}` |
 | `boundary` | 否 | 关系边界设置，子字段见下 |
 | `context` | 否 | 上下文预算，子字段见下 |
