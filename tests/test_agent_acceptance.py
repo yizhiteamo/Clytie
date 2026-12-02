@@ -60,7 +60,7 @@ async def test_cancel_visibility_before_permission_and_terminal(tmp_path):
 
 
 async def test_capabilities_permissions_disabled_no_tools_and_quota(tmp_path):
-    agent, _, _ = await make_agent(tmp_path)
+    agent, _, _ = await make_agent(tmp_path, changes={"abilities": {"public": ["echo"]}})
     conv = event(agent).conversation
     member = Actor(actor_id="member", role="member", channel_id="fake")
     agent.config["permissions"]["member"] = []

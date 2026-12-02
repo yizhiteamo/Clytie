@@ -899,6 +899,13 @@
       },
       "additionalProperties": false
     },
+    "abilities": {
+      "type": "object",
+      "properties": {
+        "public": {"type": "array", "items": {"type": "string", "minLength": 1}, "default": []}
+      },
+      "additionalProperties": false
+    },
     "tool_scopes": {
       "type": "object",
       "additionalProperties": {

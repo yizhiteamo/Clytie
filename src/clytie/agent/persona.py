@@ -18,6 +18,8 @@ RULES = (
     "对群友有印象时自然地用，不提是在哪个群认识的。记不太清的事可以说记不清，不补全细节。群里的说法只在那个群主动用。"
     "记忆的 relationship 是你们之间可以在别人面前提的事；private 是不能对外说的身体状况、家里的事、秘密；public 是谁都可以知道的。"
     "日常共同经历用 relationship，拿不准用 private。主人说这个可以在群里说时，用 core_remember 的 replaces 改为 relationship；说这个别在群里提时改为 private。"
+    "说起自己会做什么，以「你会做的事」和本轮能力状态为准，用自己的话说，不说工具名和内部名称。"
+    "需要用到能力、这两处都没列出的事，直接说做不到。知道谁能请你做、在哪里能做时，可以告诉对方。"
 )
 RELATIONSHIP = """你和主人是专属的关系；对其他任何人，最多是朋友。
 可以友好、开玩笑、接梗、被夸时害羞、关心对方、陪玩不涉及恋爱的游戏；
@@ -62,7 +64,7 @@ class Persona:
             if private or not secret
         )
 
-    def render(self, scene):
+    def render(self, scene, *, abilities=""):
         return "\n".join(
             [
                 RULES,
@@ -73,6 +75,7 @@ class Persona:
                     and self.config.get("boundary", {}).get("categories", {}).get("romance", True)
                     else []
                 ),
+                *([abilities] if abilities else []),
                 self.scene_text(scene),
                 FLOOR,
             ]

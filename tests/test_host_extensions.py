@@ -347,8 +347,8 @@ async def test_transcriber_hints_follow_declared_sdk_floor(tmp_path):
         "max_seconds, cancel):", "max_seconds, cancel, hints):"
     ).replace('text="fictional audio"', 'text="|".join(hints)')
     for pid, sdk, source in [
-        ("legacy-voice", ">=0.25,<0.28", SOURCE_ALL),
-        ("modern-voice", ">=0.26,<0.28", new_source),
+        ("legacy-voice", ">=0.25,<1.0", SOURCE_ALL),
+        ("modern-voice", ">=0.26,<1.0", new_source),
     ]:
         plugin(
             tmp_path,

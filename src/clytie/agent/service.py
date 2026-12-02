@@ -9,6 +9,12 @@ from uuid import uuid4
 
 from jsonschema import Draft202012Validator
 
+from clytie.abilities import (
+    build_ability_catalog,
+    role_has_permission,
+    scope_allows_role,
+    tool_access,
+)
 from clytie.backup.coordination import run_sync
 from clytie.config import thaw
 from clytie.kernel.delivery import OwnedFinalization
@@ -433,6 +439,11 @@ class Agent:
             first_frame=bool(asset and image.first_frame),
         )
 
+    def ability_catalog(self):
+        return build_ability_catalog(
+            self.config, {pid: manifest.data for pid, manifest in self.host.manifests.items()}
+        )
+
     def declarations(self):
         result = {}
         selected = (
@@ -470,10 +481,23 @@ class Agent:
             specs.append(boundary)
         return specs
 
-    def scene_tools(self):
+    def visible_declarations(self, hide_private):
+        selected = self.declarations()
+        if not hide_private:
+            return selected
+        public = self.config.get("abilities", {}).get("public", ())
+        if public:
+            public = self.ability_catalog().names.intersection(public)
+        return {
+            name: item
+            for name, item in selected.items()
+            if name in public or not tool_access(self.config, item[1]).private
+        }
+
+    def scene_tools(self, *, hide_private=False):
         if not self.features.supports_tools:
             return []
-        selected = self.declarations()
+        selected = self.visible_declarations(hide_private)
         specs = [
             plugin_tool(reg.declaration)
             for reg in self.host.registrations(self.cid, "tool")
@@ -489,13 +513,7 @@ class Agent:
         pid, declaration = item
         if not self.features.supports_tools:
             return "model_no_tools"
-        allowed = self.config.get("permissions", {}).get(actor.role, []) if actor else []
-        if (
-            actor is None
-            or actor.role not in declaration["audience"]
-            or tool not in allowed
-            and not (actor.role == "owner" and "*" in allowed)
-        ):
+        if actor is None or not role_has_permission(self.config, declaration, actor.role):
             return "permission"
         if conversation is not None and not self.scope_allows(actor, tool, conversation):
             return "permission"
@@ -511,12 +529,11 @@ class Agent:
         scope = self.config.get("tool_scopes", {}).get(tool)
         if scope is None:
             return True
-        if conversation.kind not in {"private", "group"} or actor is None:
-            return False
-        if actor.role != "owner" and actor.actor_id in scope.get("exclude", ()):
-            return False
-        roles = scope.get(conversation.kind)
-        return roles is None or actor.role in roles
+        return (
+            actor is not None
+            and scope_allows_role(scope, actor.role, conversation.kind)
+            and (actor.role == "owner" or actor.actor_id not in scope.get("exclude", ()))
+        )
 
     def service_allowed(self, call, tool):
         actor = call.actor
@@ -571,7 +588,10 @@ class Agent:
                 return [], "主动能力只可用于已登记的主人私聊"
             counts = await run_sync(self.ledger, self.ledger.proactive_counts)
         specs, lines = [], []
-        for name, (_, declaration) in self.declarations().items():
+        selected = self.visible_declarations(
+            not proactive and (actor is None or actor.role != "owner")
+        )
+        for name, (_, declaration) in selected.items():
             if proactive and name not in limits:
                 continue
             reason = self.reason(actor, name, conversation)
@@ -1214,7 +1234,9 @@ class Agent:
             **args,
         )
 
-    async def generate(self, trace, messages, specs, conversation, token, *, rewrite=False):
+    async def generate(
+        self, trace, messages, specs, conversation, token, *, rewrite=False, hide_private=False
+    ):
         token.raise_if_cancelled()
         finalization = self.kernel.finalizations.get(trace)
         owned = finalization is None
@@ -1223,7 +1245,14 @@ class Agent:
         try:
             return await finalization.follow(
                 self._generate(
-                    trace, messages, specs, conversation, token, finalization, rewrite=rewrite
+                    trace,
+                    messages,
+                    specs,
+                    conversation,
+                    token,
+                    finalization,
+                    rewrite=rewrite,
+                    hide_private=hide_private,
                 )
             )
         finally:
@@ -1240,6 +1269,7 @@ class Agent:
         finalization,
         *,
         rewrite=False,
+        hide_private=False,
         prepared=False,
         deadline=None,
     ):
@@ -1268,7 +1298,7 @@ class Agent:
         )
         request = ModelRequest(
             messages=messages,
-            tools=self.scene_tools() if stable_tools else specs,
+            tools=self.scene_tools(hide_private=hide_private) if stable_tools else specs,
             callable_tools=[spec.name for spec in specs] if stable_tools else None,
             trace_id=trace,
             budget=Budget(
@@ -1592,7 +1622,12 @@ class Agent:
                         catch_up=catch_up,
                     )
                     turn = await self.generate(
-                        trace, snapshot.messages, [] if exhausted else specs, conversation, token
+                        trace,
+                        snapshot.messages,
+                        [] if exhausted else specs,
+                        conversation,
+                        token,
+                        hide_private=not proactive and (actor is None or actor.role != "owner"),
                     )
                 images = snapshot.images
                 selected_refs = []

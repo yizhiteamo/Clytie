@@ -61,23 +61,18 @@ def read_manifest(path: Path, *, repo_root: Path | None = None) -> Manifest:
                 Version(value)
             except (InvalidVersion, TypeError):
                 reader.issue(path, field, "valid plugin version", value)
-        dependencies = data.get("dependencies", {})
-        expressions = [(("requires", "sdk"), data.get("requires", {}).get("sdk"))]
-        if isinstance(dependencies, dict):
-            expressions.extend(
-                (("dependencies", key, "version"), spec.get("version"))
-                for key, spec in dependencies.items()
-                if not key.startswith("x-") and isinstance(spec, dict)
-            )
-        for position, expression in expressions:
-            if not isinstance(expression, str):
+        sdk_range = data["requires"]["sdk"]
+        if Version(SDK_VERSION) not in SpecifierSet(sdk_range):
+            reader.issue(path, ("requires", "sdk"), f"range accepting SDK {SDK_VERSION}", sdk_range)
+        for key, spec in data.get("dependencies", {}).items():
+            if key.startswith("x-"):
                 continue
             try:
-                versions = SpecifierSet(expression)
-                if position == ("requires", "sdk") and Version(SDK_VERSION) not in versions:
-                    reader.issue(path, position, f"range accepting SDK {SDK_VERSION}", expression)
+                SpecifierSet(spec["version"])
             except InvalidSpecifier:
-                reader.issue(path, position, "PEP 440 version range", expression)
+                reader.issue(
+                    path, ("dependencies", key, "version"), "PEP 440 version range", spec["version"]
+                )
         if isinstance(data.get("config"), dict):
             reader.plugin_schema(data["config"], path, ("config",))
         contributes = data["contributes"]
