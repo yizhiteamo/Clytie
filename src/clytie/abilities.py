@@ -50,11 +50,8 @@ def _who(roles, kind=None):
         return "用不了"
     if roles == {"owner"}:
         return "只有主人能请你做"
-    if roles == ROLE_NAMES.keys():
+    if roles == ROLE_NAMES.keys() or (kind == "group" and {"member", "stranger"} <= roles):
         return "大家都能请你做"
-    if kind == "group" and {"member", "stranger"} <= roles:
-        exceptions = "、".join(name for role, name in ROLE_NAMES.items() if role not in roles)
-        return f"除{exceptions}外，大家都能请你做"
     return "、".join(name for role, name in ROLE_NAMES.items() if role in roles) + "能请你做"
 
 
@@ -80,7 +77,7 @@ class _Ability:
             if current == other == {"owner"}:
                 return "只有主人能请你做" + ("，别人面前不提" if hidden else "")
             group = _who(other, "group")
-            if current and group == "大家都能请你做":
+            if group == "大家都能请你做":
                 group = "大家都能"
             where = f"私聊里{_who(current)}，群里{group}"
             return where + ("，别人面前不提" if hidden else "")

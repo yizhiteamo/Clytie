@@ -103,7 +103,22 @@ def test_public_and_hidden_legacy_tools_share_one_visible_summary():
         assert "别人面前不提" not in text
 
 
-def test_group_exceptions_and_plugin_audience_do_not_imply_other_roles_are_allowed():
+@pytest.mark.parametrize("private_roles", [[], ["owner"]])
+def test_group_members_and_strangers_are_everyone_without_peer(private_roles):
+    sample = tool("read_sample", ability={"name": "读样例", "text": "读一段样例"})
+    result = catalog(
+        {"sample-tool": manifest([sample])},
+        permissions={role: ["read_sample"] for role in ("owner", "member", "stranger")},
+        tool_scopes={"read_sample": {"private": private_roles}},
+    )
+    group = render(result)
+    owner_dm = render(result, "private", owner=True)
+    assert "这里大家都能请你做。" in group
+    assert "群里大家都能。" in owner_dm
+    assert "另一位伴侣" not in group and "另一位伴侣" not in owner_dm
+
+
+def test_group_tool_and_plugin_audience_use_their_own_wording():
     shared = tool("read_sample", ability={"name": "读样例", "text": "读一段样例"})
     top = {"name": "送问候", "text": "送出一句问候", "audience": ["peer", "member"]}
     result = catalog(
@@ -111,7 +126,7 @@ def test_group_exceptions_and_plugin_audience_do_not_imply_other_roles_are_allow
         permissions={"stranger": ["read_sample"], "member": ["read_sample"]},
     )
     group = render(result)
-    assert "这里除主人、另一位伴侣外，大家都能请你做。" in group
+    assert "读样例：读一段样例。这里大家都能请你做。" in group
     assert "这里认识的人能请你做。" in render(result, "private")
     for kind in ("group", "private"):
         assert "送问候：送出一句问候。另一位伴侣、认识的人能请你做。" in render(result, kind)
