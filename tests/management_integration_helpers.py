@@ -87,6 +87,13 @@ async def until(predicate):
     await wait_until(predicate, SystemClock(), timeout=30)
 
 
+async def entered_pid(source):
+    marker = source.parent / "entered"
+    # Opening the append log creates it before the importer publishes its PID line.
+    await until(lambda: marker.is_file() and marker.read_bytes().endswith(b"\n"))
+    return int(marker.read_text(encoding="utf-8").strip())
+
+
 def close_exited_launcher(launcher):
     launcher.job.close()
     for child in launcher.children:

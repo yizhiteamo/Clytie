@@ -232,24 +232,35 @@ async def test_controller_shutdown_creates_once_after_worker_cancel_drain(tmp_pa
         supervisor, workers, {"backup": {"schedule": {"catch_up": False}}}
     )
     await workers.stop("cancel")
-    for _ in range(2):
-        closing = asyncio.create_task(controller.shutdown())
-        try:
-            for _ in range(500):
-                if closing.done():
-                    break
-                await SystemClock().sleep(0.02)
-                clock.advance(0.02)
-            assert closing.done(), workers.io_control.budget.status()
-            await closing
-        finally:
-            if not closing.done():
-                workers.escalate()
-                closing.cancel()
-                await asyncio.gather(closing, return_exceptions=True)
-                # The shutdown backup was accepted after the original stop drain.
-                # Keep the original timeout failure, but settle this new worker too.
-                await workers._drain()
+
+    async def advance_worker_clock():
+        real = SystemClock()
+        last = real.monotonic()
+        while True:
+            await real.sleep(0.02)
+            now = real.monotonic()
+            clock.advance(now - last)
+            last = now
+
+    ticker = asyncio.create_task(advance_worker_clock())
+    try:
+        for _ in range(2):
+            closing = asyncio.create_task(controller.shutdown())
+            try:
+                done, _ = await asyncio.wait((closing,), timeout=60)
+                assert closing in done, workers.io_control.budget.status()
+                await closing
+            finally:
+                if not closing.done():
+                    workers.escalate()
+                    closing.cancel()
+                    await asyncio.gather(closing, return_exceptions=True)
+                    # This worker was accepted after the original stop drain.
+                    # Its budget clock must keep advancing until it actually exits.
+                    await workers._drain()
+    finally:
+        ticker.cancel()
+        await asyncio.gather(ticker, return_exceptions=True)
     rows = BackupStorage(home, clock).list()
     assert len(rows) == 1
     assert rows[0]["completeness"] == "complete"

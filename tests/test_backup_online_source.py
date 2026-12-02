@@ -17,12 +17,10 @@ from .host_helpers import enable, plugin
 from .test_backup_source import ROOT, fictional
 
 SOURCE = """
-import asyncio
 from clytie.sdk import BackupTicket, BackupView
 class Plugin:
     async def start(self, ctx):
         self.ctx = ctx
-        self.entered = asyncio.Event()
         self.phases = []
     async def stop(self):
         pass
@@ -33,8 +31,6 @@ class Plugin:
         return BackupTicket('fictional-state')
     async def capture(self, ticket, epoch, cancel):
         self.phases.append('capture')
-        self.entered.set()
-        await self.ctx.clock.sleep(0.05)
         return BackupView(epoch, 1, 'revision_a', ticket.handle)
     async def materialize(self, view, sink, cancel):
         self.phases.append('materialize')
@@ -113,12 +109,19 @@ async def test_online_full_provider_uses_live_object_and_fixed_db_view(online, t
     store = owner.host.memory_resources[owner.cid][0]
     order = []
     original_prepare = holder.plugin.prepare
+    original_capture = holder.plugin.capture
     original_materialize = holder.plugin.materialize
+    capturing, write_attempted, responded = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def prepare(*args):
         with store.transaction():
             store.set_meta("prepared_outside_gate", True)
         return await original_prepare(*args)
+
+    async def capture(*args):
+        capturing.set()
+        await responded.wait()
+        return await original_capture(*args)
 
     async def materialize(*args):
         with store.transaction():
@@ -126,6 +129,7 @@ async def test_online_full_provider_uses_live_object_and_fixed_db_view(online, t
         return await original_materialize(*args)
 
     holder.plugin.prepare = prepare
+    holder.plugin.capture = capture
     holder.plugin.materialize = materialize
 
     async def callback(cid, work, epoch):
@@ -133,18 +137,22 @@ async def test_online_full_provider_uses_live_object_and_fixed_db_view(online, t
         return await capture_online(owner, work, epoch)
 
     async def write():
-        await holder.plugin.entered.wait()
+        await capturing.wait()
+        # No yield between this signal and entering the real transaction.
+        write_attempted.set()
         async with transaction(store):
             store.set_meta("fictional_write", True)
         order.append("written")
 
     async def response():
-        await holder.plugin.entered.wait()
-        await owner.clock.sleep(0.01)
+        await write_attempted.wait()
         order.append("response")
+        responded.set()
 
-    result, _, _ = await asyncio.gather(
-        capture_instance(
+    writer = asyncio.create_task(write())
+    responder = asyncio.create_task(response())
+    try:
+        result = await capture_instance(
             owner.home,
             owner.clock,
             tmp_path / "stage",
@@ -152,11 +160,13 @@ async def test_online_full_provider_uses_live_object_and_fixed_db_view(online, t
             online_ids={owner.cid},
             online=callback,
             epoch="epoch_a",
-        ),
-        write(),
-        response(),
-    )
-    assert result["manifest"]["completeness"] == "complete", result["missing"]
+        )
+        assert result["manifest"]["completeness"] == "complete", result["missing"]
+        await asyncio.gather(writer, responder)
+    finally:
+        writer.cancel()
+        responder.cancel()
+        await asyncio.gather(writer, responder, return_exceptions=True)
     assert order == ["response", "written"]
     assert holder.plugin.phases == ["prepare", "capture", "materialize", "release"]
     assert not owner.management_requests
