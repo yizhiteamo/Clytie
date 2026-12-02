@@ -575,6 +575,7 @@ class ChannelFeatures(SDKModel):
     max_text_chars: int
     max_images_per_message: int = Field(default=1, ge=1, strict=True)
     supports_react: bool
+    react_kinds: FrozenList[Literal["private", "group"]] | None = None
     supports_react_remove: bool = False
     supports_membership: bool = False
     supports_quote: bool

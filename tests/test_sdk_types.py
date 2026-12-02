@@ -27,6 +27,10 @@ def test_channel_image_limit_is_backward_compatible_and_positive():
         media_limits={},
     )
     assert features.max_images_per_message == 1
+    assert features.react_kinds is None
+    assert features.model_copy(update={"react_kinds": ["group"]}).react_kinds == ("group",)
+    with pytest.raises(ValidationError):
+        features.model_copy(update={"react_kinds": ["invalid"]})
     assert features.supports_audio_fetch is False
     assert features.model_copy(update={"supports_media_fetch": True}).supports_audio_fetch is False
     assert features.model_copy(update={"max_images_per_message": 12}).max_images_per_message == 12

@@ -80,7 +80,7 @@ class Prewrites:
                     raise TimeoutError
                 turn = await agent._generate(
                     trace,
-                    snapshot.messages,
+                    snapshot.model_messages(),
                     [] if exhausted else specs,
                     conversation,
                     token,

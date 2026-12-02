@@ -657,11 +657,18 @@ class Ledger:
             )
             self.put("intent", intent.intent_id, data)
 
-    def register_intents(self, trace, intents, *, reaction=None):
+    def register_intents(self, trace, intents, *, reaction=None, task_ack=False):
         with self.transaction():
             r = self.get("record", trace)
             self._register(r, intents, reaction=reaction)
             self._aggregate(trace)
+            if task_ack:
+                self.audit(
+                    "task.ack",
+                    trace_id=trace,
+                    reason="sent",
+                    intent_ids=[i.intent_id for i in intents],
+                )
 
     def seal(self, trace, status, intents=(), error=None):
         if status not in EXEC_TERMINAL:

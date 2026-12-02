@@ -126,6 +126,11 @@ class Kernel:
         if "message.react" not in permissions and not owner_exception:
             self.log.warning("reaction.denied", trace_id=trace)
             return False
+        source = await self.persist(trace, self.ledger.source_inbound, record)
+        if not source or not self.reactions.supports_kind(
+            record["channel_id"], source["conversation"]["kind"]
+        ):
+            return False
         self._reaction_exceptions.add(intent.intent_id)
         return True
 
@@ -199,6 +204,7 @@ class Kernel:
         finalization=None,
         proactive_limit=None,
         permission_actor=None,
+        on_accepted=None,
     ):
         finalization = finalization or self.finalizations.get(trace)
         operation = finalization or OwnedFinalization(self.delivery)
@@ -226,6 +232,7 @@ class Kernel:
                 light=light,
                 proactive_limit=proactive_limit,
                 permission_actor=permission_actor,
+                on_accepted=on_accepted,
             ),
             cancel=cancel,
         )
@@ -245,6 +252,7 @@ class Kernel:
         light=False,
         proactive_limit=None,
         permission_actor=None,
+        on_accepted=None,
     ):
         r = await finalization.persist(self.ledger.get, "record", trace)
         origin = task_origin(r)
@@ -327,6 +335,8 @@ class Kernel:
                 ),
             )
             await self.reactions.request(trace, "accepted", finalization=finalization)
+        if on_accepted is not None:
+            await on_accepted()
         token = self.tokens.setdefault(trace, CancelToken())
         invocation = Invocation.model_validate({**dump(invocation), "task_id": r["task_id"]})
         if first:

@@ -88,6 +88,10 @@ REASONS = {
     "model_no_tools": "当前模型不支持使用工具",
 }
 
+TASK_FEEDBACK_HINT = TextPart(
+    text="这里看不到任务表情。要用画图这类要等一会儿的能力时，在同一次回复里先简短说一句，例如答应下来、说要等一会儿，再调用。"
+)
+
 
 def plugin_tool(declaration, granted_permissions):
     keys = ("name", "description", "when_not_to_use", "examples", "parameters")
@@ -114,6 +118,20 @@ class ReplyContext:
     images: ImageContext
     reply_refs: dict
     messages: list[ChatMessage] = field(default_factory=list)
+    prompt_task_ack: bool = False
+
+    def model_messages(self):
+        if not self.prompt_task_ack:
+            return self.messages
+        # Keep the cached prefix and tool exchanges intact. Only this request's
+        # final state message gets the hint, alongside any image reminders.
+        messages = self.messages.copy()
+        state_index = len(self.source) - 1
+        state = messages[state_index]
+        messages[state_index] = state.model_copy(
+            update={"parts": [*state.parts, TASK_FEEDBACK_HINT]}
+        )
+        return messages
 
     def render_images(self, limit, selected_refs):
         # Only explicit image selections can change the initial prefix. Preserve
@@ -981,9 +999,12 @@ class Agent:
         trace = record["trace_id"]
         intent = self.intent(record, [], kind="react", emoji=emoji, target=target)
         # 宿主已检验插件 message.react；owner Ignore 降级是本体例外。
-        await self.kernel.allow_reaction_exception(trace, intent, permissions=("message.react",))
-        await self.kernel.seal(trace, "ok", [intent])
-        await self.kernel.delivery.deliver(trace, finalization=finalization)
+        allowed = await self.kernel.allow_reaction_exception(
+            trace, intent, permissions=("message.react",)
+        )
+        await self.kernel.seal(trace, "ok", [intent] if allowed else [])
+        if allowed:
+            await self.kernel.delivery.deliver(trace, finalization=finalization)
 
     async def attention(self, key, *, judgment=None, registration=None):
         batch = self.batches[key]
@@ -1503,6 +1524,16 @@ class Agent:
                 timer.cancel()
                 await asyncio.gather(timer, return_exceptions=True)
 
+    def task_reactions_hidden(self, conversation, actor, events, proactive):
+        return (
+            not proactive
+            and bool(events)
+            and events[-1].message is not None
+            and not self.kernel.reactions.visible_for(
+                conversation.channel_id, conversation.kind, actor.role
+            )
+        )
+
     async def _round_context(
         self,
         trace,
@@ -1583,6 +1614,13 @@ class Agent:
             specs.append(view)
         if exhausted:
             snapshot.messages.append(message("system", "工具轮数已用完，请直接回复"))
+        snapshot.prompt_task_ack = False
+        if not exhausted and self.task_reactions_hidden(conversation, actor, events, proactive):
+            callable_names = {spec.name for spec in specs}
+            snapshot.prompt_task_ack = any(
+                name in callable_names and declaration.get("heavy")
+                for name, (_, declaration) in self.declarations().items()
+            )
         return specs, candidates, snapshot
 
     async def _run(
@@ -1604,6 +1642,43 @@ class Agent:
         token = self.kernel.tokens.setdefault(trace, CancelToken())
         self.kernel.record_tasks[trace] = asyncio.current_task()
         spoken_names = ()
+        ack_reason = None
+
+        async def acknowledge(text, assistant_index, snapshot):
+            nonlocal ack_reason
+            if ack_reason != "not_accepted":
+                return
+            if not text.strip():
+                ack_reason = "no_text"
+            else:
+                intents = await self.outgoing(
+                    trace,
+                    conversation,
+                    actor,
+                    events,
+                    text,
+                    [],
+                    token,
+                    spoken_names=spoken_names,
+                    respond=respond,
+                    reply_refs=snapshot.reply_refs,
+                    task_ack=True,
+                )
+                if intents:
+                    await self.kernel.persist(
+                        trace, self.ledger.register_intents, trace, intents, task_ack=True
+                    )
+                    ack_reason = "sent"
+                    snapshot.messages[assistant_index] = snapshot.messages[
+                        assistant_index
+                    ].model_copy(update={"parts": [p for intent in intents for p in intent.parts]})
+                    await self.kernel.delivery.deliver(
+                        trace, finalization=self.kernel.finalizations.get(trace), task_ack=True
+                    )
+                    return
+                ack_reason = "outbound_blocked" if intents is None else "no_text"
+            await self.kernel.persist(trace, self._audit_unsent_ack, trace, ack_reason)
+
         try:
             if not proactive and actor is not None and actor.role == "owner":
                 spoken_names = self.outbound.names_in_batch(events)
@@ -1659,7 +1734,7 @@ class Agent:
                     )
                     turn = await self.generate(
                         trace,
-                        snapshot.messages,
+                        snapshot.model_messages(),
                         [] if exhausted else specs,
                         conversation,
                         token,
@@ -1684,10 +1759,23 @@ class Agent:
                         self.ledger.put("record", trace, row)
 
                 await self.kernel.persist(trace, record_tool_rounds)
+                on_accepted = None
+                if self.task_reactions_hidden(conversation, actor, events, proactive):
+                    declarations = self.declarations()
+                    if any(
+                        call.tool in declarations and declarations[call.tool][1].get("heavy")
+                        for call in turn.tool_calls
+                    ):
+                        ack_reason = ack_reason or "not_accepted"
+                        on_accepted = partial(
+                            acknowledge, turn.text or "", len(snapshot.messages), snapshot
+                        )
                 snapshot.messages.append(
                     ChatMessage(
                         role="assistant",
-                        parts=[TextPart(text=turn.text)] if turn.text else [],
+                        parts=[TextPart(text=turn.text)]
+                        if turn.text and on_accepted is None
+                        else [],
                         tool_calls=turn.tool_calls,
                     )
                 )
@@ -1743,6 +1831,7 @@ class Agent:
                             token,
                             proactive=proactive_tools,
                             images=images,
+                            on_accepted=on_accepted,
                         )
                     if result.status == "ok" and result.assets:
                         result_assets.append(result.assets)
@@ -1849,17 +1938,43 @@ class Agent:
                 error={"code": code, "message": ""},
             )
         finally:
-            self.kernel.record_tasks.pop(trace, None)
-            self.memory.sessions.pop(trace, None)
-            self.kernel.reactions.forget(trace)
+            try:
+                if ack_reason == "not_accepted":
+                    await self.kernel.persist(trace, self._audit_unsent_ack, trace, ack_reason)
+            finally:
+                self.kernel.record_tasks.pop(trace, None)
+                self.memory.sessions.pop(trace, None)
+                self.kernel.reactions.forget(trace)
+
+    def _audit_unsent_ack(self, trace, reason):
+        with self.ledger.transaction():
+            self.ledger.audit("task.ack", trace_id=trace, reason=reason)
 
     async def execute(
-        self, trace, conversation, actor, call, specs, token, *, proactive=False, images=None
+        self,
+        trace,
+        conversation,
+        actor,
+        call,
+        specs,
+        token,
+        *,
+        proactive=False,
+        images=None,
+        on_accepted=None,
     ):
         declaration = self.declarations().get(call.tool)
         heavy = declaration is not None and declaration[1].get("heavy", False)
         result = await self._execute_tool(
-            trace, conversation, actor, call, specs, token, proactive=proactive, images=images
+            trace,
+            conversation,
+            actor,
+            call,
+            specs,
+            token,
+            proactive=proactive,
+            images=images,
+            on_accepted=on_accepted if heavy else None,
         )
         if heavy:
 
@@ -1872,7 +1987,17 @@ class Agent:
         return result
 
     async def _execute_tool(
-        self, trace, conversation, actor, call, specs, token, *, proactive=False, images=None
+        self,
+        trace,
+        conversation,
+        actor,
+        call,
+        specs,
+        token,
+        *,
+        proactive=False,
+        images=None,
+        on_accepted=None,
     ):
         permission_actor = (
             self.admission.private_actors.get(conversation.conversation_id) if proactive else actor
@@ -2023,6 +2148,7 @@ class Agent:
                 capability,
                 inv,
                 permission_actor=permission_actor,
+                on_accepted=on_accepted,
                 schema=schema,
                 timeout_s=reg.declaration.get("timeout_s"),
                 light=reg.declaration.get("light", False),
@@ -2126,6 +2252,7 @@ class Agent:
         respond=None,
         since=None,
         reply_refs=None,
+        task_ack=False,
     ):
         record = await self.kernel.persist(trace, self.ledger.get, "record", trace)
         focus = respond.focus if respond else None
@@ -2163,6 +2290,8 @@ class Agent:
         hits = await self.outbound.check(
             text_parts(draft.parts), conversation.scene, spoken_names=spoken_names
         )
+        if hits and task_ack:
+            return None
         if hits and not fallback:
             specs, states = await self.tools(conversation, actor, proactive)
             images = ImageContext(self.config.get("vision", {}).get("max_images", 30))
@@ -2260,7 +2389,7 @@ class Agent:
             for assets in result_assets:
                 for parts in asset_part_groups(assets, features):
                     intents.append(self.intent(record, parts, kind=kind))
-        if record["task_id"] and intents and not proactive:
+        if record["task_id"] and intents and not proactive and not task_ack:
             start = (
                 record.get("execution_started_at")
                 or record.get("started_at")
