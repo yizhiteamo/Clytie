@@ -665,3 +665,8 @@ backup.snapshot 的 capture 不得重入被捕获屏障暂停的本体存储队�
 - 工具清单新增可选字段 `image_input: {max}`（1–8）。插件获得权限时，本体为这个工具加可选参数 `images`（上下文中的图片编号）；插件自己的参数中不能有 `images`。
 - `Invocation` 新增 `images: FrozenList[AssetRef] = ()`：本次调用她点名的图片，按她写的顺序，只在本次工具调用中有效的临时引用。
 - 都是新增，已有插件不用修改。用到 `image_input` 的插件，`requires.sdk` 下限为 0.29。决策记录见 ADR 0049。
+
+### SDK 0.30 按会话类型声明表情回应（B15，2026-12-02）
+
+- `ChannelFeatures` 新增 `react_kinds: FrozenList[Literal["private", "group"]] | None = None`：能显示表情回应的会话类型。`None` 时按 `supports_react` 对所有会话生效，行为不变（task-feedback-spec §3）。
+- 新增字段有默认值，已有插件不用修改。决策记录见 ADR 0050。
