@@ -5,7 +5,14 @@ import hashlib
 
 from clytie.sdk.types import AssetRef, Denial, ErrorInfo, Plan, ToolResult
 
-from .backend import RENDER_SIZES, BackendError, OpenAIBackend, run_cancellable
+from .backend import (
+    RENDER_SIZES,
+    BackendError,
+    NamedImageError,
+    OpenAIBackend,
+    named_image,
+    run_cancellable,
+)
 
 
 class ImageTool:
@@ -22,19 +29,30 @@ class ImageTool:
         prompt = call.arguments.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip():
             return Denial(reason_code="invalid_request", message_for_model="需要明确的图片描述。")
-        source = None
-        if self.edit:
+        summary = "根据描述画图"
+        data = {"call_id": call.call_id, "prompt": prompt, "source": None}
+        if self.edit and inv.images:
+            summary = "按指定的聊天图片改图"
+            numbers = call.arguments.get("images", ())
+            if (
+                not isinstance(numbers, (tuple, list))
+                or len(numbers) != len(inv.images)
+                or any(type(number) is not int or number < 1 for number in numbers)
+            ):
+                return Denial(
+                    reason_code="invalid_request",
+                    message_for_model="请写清要使用的聊天图片编号。",
+                )
+            data["image_numbers"] = list(numbers)
+        elif self.edit:
+            summary = "修改本会话上一张图"
             history = await self.plugin.ctx.storage.get(self.plugin.history_key(inv)) or []
             if not history:
                 return Denial(
                     reason_code="invalid_request", message_for_model="本会话还没有生成的图片。"
                 )
-            source = history[-1]["asset_id"]
-        return Plan(
-            summary="修改本会话上一张图" if self.edit else "根据描述画图",
-            heavy=True,
-            data={"call_id": call.call_id, "prompt": prompt, "source": source},
-        )
+            data["source"] = history[-1]["asset_id"]
+        return Plan(summary=summary, heavy=True, data=data)
 
     async def execute(self, plan, inv, cancel):
         cancel.raise_if_cancelled()
@@ -42,23 +60,38 @@ class ImageTool:
         async with self.plugin.tool_lock:
             cancel.raise_if_cancelled()
             await ctx.clock.sleep(0)
-            image, media_type = None, None
-            if self.edit:
+            images = []
+            if self.edit and inv.images:
+                for number, alias in zip(plan.data["image_numbers"], inv.images, strict=True):
+                    cancel.raise_if_cancelled()
+                    try:
+                        ref = await ctx.assets.info(alias.asset_id)
+                        data = await ctx.assets.read(alias.asset_id)
+                        images.append(await named_image(data, ref.media_type, cancel))
+                    except NamedImageError as exc:
+                        return self.error(plan, "invalid_request", f"图片 #{number} {exc}。")
+                    except (OSError, ValueError, KeyError):
+                        return self.error(plan, "invalid_request", f"图片 #{number} 没能加载。")
+            elif self.edit:
+                source = plan.data["source"]
                 history = await ctx.storage.get(self.plugin.history_key(inv)) or []
-                if not history or history[-1]["asset_id"] != plan.data["source"]:
+                if not history or history[-1]["asset_id"] != source:
                     return self.error(plan, "invalid_request")
                 try:
-                    ref = await ctx.assets.info(plan.data["source"])
-                    image = await ctx.assets.read(ref.asset_id)
-                    media_type = ref.media_type
+                    cancel.raise_if_cancelled()
+                    ref = await ctx.assets.info(source)
+                    images.append((await ctx.assets.read(source), ref.media_type))
                 except (OSError, ValueError, KeyError):
                     return self.error(plan, "invalid_request")
             for index, backend in enumerate(self.plugin.backends):
                 try:
-                    if self.edit:
+                    if self.edit and inv.images:
+                        cancel.raise_if_cancelled()
                         data, media = await backend.edit(
-                            plan.data["prompt"], image, media_type, cancel
+                            plan.data["prompt"], images, cancel, named=True
                         )
+                    elif self.edit:
+                        data, media = await backend.edit(plan.data["prompt"], images, cancel)
                     else:
                         data, media = await backend.generate(plan.data["prompt"], cancel)
                 except BackendError as exc:
@@ -85,13 +118,13 @@ class ImageTool:
             return self.error(plan, "invalid_request")
 
     @staticmethod
-    def error(plan, code):
+    def error(plan, code, message=None):
         return ToolResult(
             call_id=plan.data["call_id"],
             status="error",
-            content=f"图片生成失败：{code}",
+            content=message or f"图片生成失败：{code}",
             data={},
-            error=ErrorInfo(code=code, message=code),
+            error=ErrorInfo(code=code, message=message or code),
         )
 
 

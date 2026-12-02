@@ -13,6 +13,7 @@ from ruamel.yaml.nodes import MappingNode, ScalarNode, SequenceNode
 from ruamel.yaml.tokens import AliasToken, AnchorToken
 
 from clytie.config import load_home, repository_root
+from clytie.config.permissions import CONSENT_DESCRIPTIONS
 from clytie.plugin_host.manifests import ManifestError, read_manifest
 from clytie.plugin_host.snapshots import atomic_write, contained, identifier
 
@@ -67,28 +68,57 @@ def patch_source(source, patch):
         raise APIError("config_not_writable")
     for pid, fields in updates.items():
         identifier(pid)
-        if set(fields) != {"enabled"} or not isinstance(fields["enabled"], bool):
+        if (
+            not isinstance(fields, dict)
+            or not fields
+            or fields.keys() - {"enabled", "approved_permissions"}
+        ):
             raise APIError("config_not_writable")
-        value = "true" if fields["enabled"] else "false"
+        if "enabled" in fields and not isinstance(fields["enabled"], bool):
+            raise APIError("config_not_writable")
+        record = fields.get("approved_permissions")
+        if record is not None and (
+            not isinstance(record, (list, tuple))
+            or any(not isinstance(p, str) or p not in CONSENT_DESCRIPTIONS for p in record)
+            or len(set(record)) != len(record)
+        ):
+            raise APIError("config_not_writable")
         if pid not in plugins:
-            missing.append(
-                f"  {json.dumps(pid)}:{newline}    enabled: {value}{newline}    config: {{}}{newline}"
-            )
+            if "enabled" not in fields:
+                raise APIError("config_not_writable")
+            entry = f"  {json.dumps(pid)}:{newline}    enabled: {json.dumps(fields['enabled'])}{newline}"
+            if record is not None:
+                entry += f"    approved_permissions: {json.dumps(record)}{newline}"
+            missing.append(entry + f"    config: {{}}{newline}")
             continue
-        fields_node = children(plugins[pid])
-        if "enabled" in fields_node:
-            node = fields_node["enabled"]
-            if not isinstance(node, ScalarNode) or node.tag != "tag:yaml.org,2002:bool":
+        binding = plugins[pid]
+        nodes = children(binding)
+        keys = {key.value: key for key, _ in binding.value}
+        for field, value in fields.items():
+            node = nodes.get(field)
+            if node is None:
+                if value is not None:
+                    pos = binding.value[0][0].start_mark
+                    start = source.rfind("\n", 0, pos.index) + 1
+                    line = " " * pos.column + field + ": " + json.dumps(value) + newline
+                    edits.append((start, start, line))
+                continue
+            if field == "enabled":
+                if not isinstance(node, ScalarNode) or node.tag != "tag:yaml.org,2002:bool":
+                    raise APIError("config_not_writable")
+            elif not isinstance(node, SequenceNode):
                 raise APIError("config_not_writable")
-            edits.append((node.start_mark.index, node.end_mark.index, value))
-        else:
-            node = plugins[pid]
-            # Insert at the first child's line, preserving comments and all existing formatting.
-            if not node.value:
-                raise APIError("config_not_writable")
-            pos = node.value[0][0].start_mark
-            start = source.rfind("\n", 0, pos.index) + 1
-            edits.append((start, start, " " * pos.column + "enabled: " + value + newline))
+            start, end = node.start_mark.index, node.end_mark.index
+            replacement = json.dumps(value)
+            if isinstance(node, SequenceNode) and not node.flow_style:
+                # The block's end mark includes the next sibling's indentation and comments.
+                end = node.value[-1].end_mark.index
+                if node.start_mark.column <= keys[field].start_mark.column:
+                    replacement = " " + replacement
+            if value is None:
+                start = keys[field].start_mark.index
+                replacement = ""
+            edits.append((start, end, replacement))
     if missing:
         text = "".join(missing)
         if plugins_node is None:
@@ -258,10 +288,13 @@ class ConfigWriter:
         except APIError as exc:
             exc.result = {
                 "patch": patch,
-                "description": "配置不能安全写回，请手动修改列出的插件 enabled 项",
+                "description": "配置不能安全写回，请手动修改列出的插件设置",
             }
             raise
-        if any(fields["enabled"] for fields in patch.get("plugins", {}).values()):
+        if any(
+            fields.get("enabled") or fields.get("approved_permissions")
+            for fields in patch.get("plugins", {}).values()
+        ):
             report = load_home(self.home, _companion_source=(cid, candidate.encode("utf-8")))
             if not report.valid:
                 raise APIError(
@@ -270,8 +303,13 @@ class ConfigWriter:
                 )
         return candidate
 
-    def save(self, cid, patch):
-        return self._save(cid, lambda source: patch_source(source, patch))
+    def save(self, cid, patch, still_current=None):
+        def prepare(source):
+            if still_current is not None and not still_current():
+                raise APIError("plan_stale", 409)
+            return patch_source(source, patch)
+
+        return self._save(cid, prepare)
 
     def save_proposal(self, cid, pid, account, changes):
         identifier(pid)

@@ -151,7 +151,7 @@ class Companion:
         for pid in sorted(selected):
             if self.stop_requested():
                 return False
-            plan = self.host.plan_enable(self.cid, pid)
+            plan = self.host.plan_start(self.cid, pid)
             if not plan.ok:
                 if pid in self.host._excluded:
                     self.host.states.setdefault(self.cid, {})[pid] = {"status": "uninstalled"}

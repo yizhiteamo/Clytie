@@ -147,7 +147,9 @@ async def test_later_metadata_timeout_reports_enabled_plugins_and_patch(tmp_path
         with pytest.raises(MetadataLockTimeout) as caught:
             await h.apply(h.plan_enable("companion_a", "dependent").plan_id)
         assert caught.value.enabled == ("base",)
-        assert caught.value.patch == {"plugins": {"base": {"enabled": True}}}
+        assert caught.value.patch == {
+            "plugins": {"base": {"enabled": True, "approved_permissions": []}}
+        }
         assert h.runtimes["companion_a", "base"].status == "active"
         assert h.runtimes["companion_a", "dependent"].status == "disabled"
         assert h._version("companion_a", "base")["data_version"] == 1

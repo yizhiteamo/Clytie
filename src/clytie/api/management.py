@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import re
+from collections.abc import Mapping
 from datetime import datetime, timezone
 
 from clytie.agent.proactive_pause import ProactivePause
@@ -22,6 +23,9 @@ from .management_workers import Workers
 from .operations import load_plan
 
 CONFIG_APPLY = "/companions/<cid>/plugins/<pid>/config/apply"
+STOPPED_UNINSTALL_NOTICE = (
+    "下次启动时这个插件不会加载。它们已确认的权限会保留，重新安装后继续有效。"
+)
 
 
 class Management:
@@ -344,23 +348,22 @@ class Management:
             plan = self.plans.get(data.get("plan_id"))
             if not plan or plan["companion_id"] != cid:
                 raise APIError("plan_stale", 409)
-            confirm = plan["operation"] in {"disable", "uninstall"}
-            needs_password = plan["operation"] == "uninstall"
+            confirm = plan["operation"] in {"disable", "uninstall", "approve"}
+            needs_password = plan["operation"] in {"uninstall", "approve"}
             description = (
                 f"将对伴侣 {cid} 执行 {plan['operation']} 插件 {plan['target']}；涉及插件："
                 + ", ".join(plan["steps"])
             )
             if plan.get("stopped_companions"):
                 description += (
-                    "；" + ", ".join(plan["stopped_companions"]) + " 下次启动时这个插件不会加载"
+                    "；" + ", ".join(plan["stopped_companions"]) + " " + STOPPED_UNINSTALL_NOTICE
                 )
-            if plan.get("appearance_readers"):
+            for pid, permissions in plan.get("permission_requests", {}).items():
                 confirm = True
-                description += (
-                    "；"
-                    + "、".join(plan["appearance_readers"])
-                    + " 申请 appearance.read 权限。参考图会随画图请求发给画图服务商。"
-                )
+                for permission, detail in permissions.items():
+                    description += f"；插件 {pid} 申请 {permission}。{detail}。"
+            if plan["operation"] == "approve":
+                description += "重启伴侣后生效。"
         if route == CONFIG_APPLY:
             confirm = True
             description = "保存插件提议的配置并保留历史，重启伴侣后生效。"
@@ -1024,8 +1027,27 @@ class Management:
                 if data.get("op") == "uninstall"
                 else []
             )
+            fingerprint = self.fingerprint()
+            # A saved approval may still await restart. Plan against disk without changing
+            # the running grant, and forward only the consent fields to the child.
+            report = await asyncio.to_thread(self.configuration)
+            settings = report.plugin_configs.get(cid, {}).get("config", {}).get("plugins", {})
+            records = {
+                pid: {
+                    key: thaw(entry[key])
+                    for key in ("enabled", "approved_permissions")
+                    if key in entry
+                }
+                for pid, entry in settings.items()
+                if not pid.startswith("x-") and isinstance(entry, Mapping)
+            }
+            data = {**data, "approval_base": records}
             plan = await self.transfer(cid, "plugins/plan", data)
-            plan.update(stopped_companions=stopped, configuration=self.fingerprint())
+            if self.fingerprint() != fingerprint:
+                raise APIError("plan_stale", 409)
+            plan.update(stopped_companions=stopped, configuration=fingerprint)
+            if stopped:
+                plan["stopped_companions_notice"] = STOPPED_UNINSTALL_NOTICE
             self.plans[plan["plan_id"]] = plan
             return plan
         plan = self.plans.get(data.get("plan_id"))
@@ -1036,17 +1058,19 @@ class Management:
             and await self.uninstall_context(cid, plan["target"]) != plan["stopped_companions"]
         ):
             raise APIError("plan_stale", 409)
-        patch = {
-            "plugins": {pid: {"enabled": plan["operation"] == "enable"} for pid in plan["steps"]}
-        }
+        patch = plan["config_patch"]
         await asyncio.to_thread(self.writer.preview, cid, patch)
         result = await self.transfer(
             cid, "plugins/apply", {"plan_id": plan["plan_id"], "coordinated": True}
         )
-        if result.get("patch"):
+        if result.get("patch", {}).get("plugins"):
             try:
-                self.writer.save(cid, result["patch"])
+                self.writer.save(
+                    cid, result["patch"], lambda: self.fingerprint() == plan["configuration"]
+                )
             except (APIError, OSError) as exc:
+                if plan["operation"] == "approve":
+                    raise APIError(getattr(exc, "code", "config_write_failed"), 409) from None
                 self.unsaved[cid] = self.svc.rows[cid].get("restart_count", 0)
                 raise APIError(
                     "applied_not_saved",

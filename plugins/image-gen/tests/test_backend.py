@@ -7,10 +7,12 @@ import json
 import traceback
 from email import policy
 from email.parser import BytesParser
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from PIL import Image
 
 from clytie.sdk import Cancelled, CancelToken, CredentialUnavailable
 from clytie.sdk.testing import FakeLog
@@ -88,20 +90,34 @@ async def test_generate_json_and_rereads_credentials(module):
     assert args["timeout_s"] == 120
 
 
-async def test_edit_multipart(module):
+@pytest.mark.parametrize("colors", [("blue",), ("red", "green", "blue", "yellow")])
+async def test_edit_multipart(module, colors):
     ctx, backend = setup(module)
-    assert await backend.edit("add clouds", PNG, "image/png", CancelToken()) == (PNG, "image/png")
+    images = []
+    for color in colors:
+        output = BytesIO()
+        Image.new("RGB", (2, 2), color).save(output, format="PNG")
+        images.append((output.getvalue(), "image/png"))
+    assert await backend.edit("add clouds", images, CancelToken()) == (
+        PNG,
+        "image/png",
+    )
     _, url, args = ctx.http.calls[0]
     assert url.endswith("/images/edits")
     assert args["timeout_s"] == 120
     message = BytesParser(policy=policy.default).parsebytes(
         b"Content-Type: " + args["headers"]["Content-Type"].encode() + b"\r\n\r\n" + args["body"],
     )
+    files = [part for part in message.iter_parts() if part.get_filename()]
+    assert [part.get_param("name", header="Content-Disposition") for part in files] == [
+        "image[]"
+    ] * len(images)
+    assert [(part.get_payload(decode=True), part.get_content_type()) for part in files] == images
     fields = {
-        part.get_param("name", header="Content-Disposition"): part for part in message.iter_parts()
+        part.get_param("name", header="Content-Disposition"): part
+        for part in message.iter_parts()
+        if not part.get_filename()
     }
-    assert fields["image[]"].get_payload(decode=True) == PNG
-    assert fields["image[]"].get_content_type() == "image/png"
     assert fields["prompt"].get_payload(decode=True) == b"add clouds"
     assert fields["model"].get_payload(decode=True) == b"test-image-model"
     assert "quality" not in fields and "size" not in fields
@@ -187,7 +203,7 @@ async def test_optional_image_fields_generate_and_edit(module, options):
     )
     await backend.generate("fictional garden", CancelToken())
     generated = json.loads(ctx.http.calls[-1][2]["body"])
-    await backend.edit("add clouds", PNG, "image/png", CancelToken())
+    await backend.edit("add clouds", [(PNG, "image/png")], CancelToken())
     args = ctx.http.calls[-1][2]
     message = BytesParser(policy=policy.default).parsebytes(
         b"Content-Type: " + args["headers"]["Content-Type"].encode() + b"\r\n\r\n" + args["body"]
@@ -309,7 +325,7 @@ async def test_oversize_response_and_input(module, monkeypatch):
     monkeypatch.setattr(module, "MAX_IMAGE_BYTES", 8)
     ctx, backend = setup(module)
     with pytest.raises(module.BackendError, match="invalid_request"):
-        await backend.edit("garden", PNG, "image/png", CancelToken())
+        await backend.edit("garden", [(PNG, "image/png")], CancelToken())
     assert not ctx.http.calls
 
 

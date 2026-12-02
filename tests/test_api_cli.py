@@ -97,6 +97,29 @@ async def test_management_cli_uses_client(tmp_path, command, action, expected):
     assert client.requests[-1][1] == "/api/v1" + expected
 
 
+async def test_plugin_approve_cli_uses_the_plan_id_for_apply(tmp_path):
+    class Client(FakeClient):
+        async def request(self, method, path, *, json=None, query=None):
+            result = await super().request(method, path, json=json, query=query)
+            if path.endswith("/plan"):
+                return ApiResponse(status=200, json={"ok": True, "result": {"plan_id": "sample"}})
+            return result
+
+    client = Client(tmp_path)
+    args = SimpleNamespace(
+        command="plugin", action="approve", cid="companion_a", pid="sample-tool", home=str(tmp_path)
+    )
+    assert (await execute(args, client)).status == 200
+    assert [
+        (path.rsplit("/", 1)[-1], data)
+        for method, path, data, _ in client.requests
+        if method == "POST"
+    ] == [
+        ("plan", {"op": "approve", "target": "sample-tool"}),
+        ("apply", {"plan_id": "sample"}),
+    ]
+
+
 async def test_yes_skips_confirmation_not_password(tmp_path, capsys):
     class Client(FakeClient):
         async def request(self, method, path, *, json=None, query=None):

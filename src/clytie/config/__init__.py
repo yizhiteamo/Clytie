@@ -25,6 +25,8 @@ from referencing.exceptions import NoSuchResource, Unresolvable
 
 from .assets import AssetDeclarationError, resolved_dependencies, validate_asset_schema
 from .audio import transcription_hints
+from .permissions import pending_permissions, permission_notice
+from .tool_parameters import parameter_nodes
 
 
 def compile_input_pattern(pattern):
@@ -398,17 +400,47 @@ class _Reader:
             except InvalidSpecifier:
                 self.issue(file, ("requires", "sdk"), "PEP 440 version range", expression)
             else:
-                has_ability = "ability" in value or any(
-                    "ability" in tool for tool in value["contributes"].get("tools", ())
-                )
-                # PEP 440's <0.28 also excludes 0.28 prereleases.
-                if (
-                    has_ability
-                    and not (versions & SpecifierSet("<=0.28,!=0.28")).is_unsatisfiable()
-                ):
-                    self.issue(
-                        file, ("requires", "sdk"), "SDK 0.28 or later for ability", expression
-                    )
+                tools = value["contributes"].get("tools", ())
+                for key, floor in (("ability", "0.28"), ("image_input", "0.29")):
+                    if key in value or any(key in tool for tool in tools):
+                        # PEP 440's strict upper bound also excludes prereleases of the floor.
+                        earlier = SpecifierSet(f"<={floor},!={floor}")
+                        if not (versions & earlier).is_unsatisfiable():
+                            self.issue(
+                                file,
+                                ("requires", "sdk"),
+                                f"SDK {floor} or later for {key}",
+                                expression,
+                            )
+                for index, tool in enumerate(tools):
+                    if "image_input" not in tool:
+                        continue
+                    pointer = ("contributes", "tools", index)
+                    if "media.inbound.read" not in value["permissions"]:
+                        self.issue(
+                            file,
+                            (*pointer, "image_input"),
+                            "media.inbound.read permission",
+                            "missing",
+                        )
+                    params = tool["parameters"]
+                    if not self.plugin_schema(params, file, (*pointer, "parameters")):
+                        continue
+                    try:
+                        owns_images = any(
+                            "images" in node.get("properties", {})
+                            or "images" in node.get("required", [])
+                            for node in parameter_nodes(params)
+                        )
+                    except Unresolvable:
+                        self.issue(
+                            file, (*pointer, "parameters"), "resolvable local reference", "invalid"
+                        )
+                        continue
+                    if owns_images:
+                        self.issue(
+                            file, (*pointer, "parameters"), "images reserved for the host", "images"
+                        )
         return value if isinstance(value, dict) else None
 
     def plugin_schema(self, schema: Any, file: Path, parts: tuple[Any, ...]) -> bool:
@@ -1220,6 +1252,12 @@ def load_home(
         if status["valid"]:
             from clytie.abilities import build_ability_catalog
 
+            for pid, manifest_data in sorted(enabled_manifests.items()):
+                setting = plugin_settings.get(pid, {"enabled": pid in role_plugins})
+                for permission in sorted(
+                    pending_permissions(setting, manifest_data["permissions"])
+                ):
+                    dialogue_notices.append(permission_notice(companion_id, pid, permission))
             catalog = build_ability_catalog(data, enabled_manifests)
             status["unpublished_private_abilities"] = sorted(catalog.hidden_private)
             status["unusable_private_abilities"] = sorted(

@@ -15,6 +15,12 @@ from types import ModuleType, SimpleNamespace
 from zoneinfo import ZoneInfo
 
 from clytie.config import _default_config, _Reader, deep_merge, thaw
+from clytie.config.permissions import (
+    CONSENT_DESCRIPTIONS,
+    approved_permissions,
+    pending_permissions,
+    permission_notice,
+)
 from clytie.sdk import AudioTooLong, CancelToken
 from clytie.sdk.behavior import (
     Judge,
@@ -88,11 +94,22 @@ class HostPlan:
     restore_cascaded: bool = False
     previously_cascaded: tuple[str, ...] = ()
     backup_support: dict = field(default_factory=dict)
-    appearance_readers: tuple[str, ...] = ()
+    permission_requests: dict = field(default_factory=dict)
+    config_patch: dict = field(default_factory=dict)
+    approval_base: dict | None = None
 
     @property
     def ok(self):
         return not self.errors
+
+    @property
+    def appearance_readers(self):
+        """Existing enable-plan clients can still display their appearance-specific preview."""
+        return tuple(
+            pid
+            for pid, requested in self.permission_requests.items()
+            if self.operation == "enable" and "appearance.read" in requested
+        )
 
 
 @dataclass
@@ -117,6 +134,7 @@ class Runtime:
     owned_http: object = None
     owned_websocket: object = None
     processes: ProcessPool = field(default_factory=ProcessPool)
+    granted_permissions: frozenset[str] = frozenset()
 
 
 class PluginHost(MigrationMixin):
@@ -391,7 +409,7 @@ class PluginHost(MigrationMixin):
         }
         return hashlib.sha256(canonical(state)).hexdigest()
 
-    def _plan(self, operation, companion_id, target, restore=False):
+    def _plan(self, operation, companion_id, target, restore=False, approval_base=None):
         identifier(companion_id)
         fingerprint, errors, steps = self._fingerprint(companion_id), [], ()
         previous = self._previous(companion_id, target)
@@ -399,7 +417,12 @@ class PluginHost(MigrationMixin):
             errors.append("core_module: core modules cannot be disabled or uninstalled")
         elif target not in self.manifests:
             errors.append(f"missing plugin {target}; install it before retrying")
-        elif operation == "enable":
+        elif operation == "approve":
+            if not self.is_active(companion_id, target):
+                errors.append("plugin must be enabled before approving permissions")
+            else:
+                steps = (target,)
+        elif operation in {"enable", "start"}:
             requested = [target, *(previous if restore else ())]
             try:
                 order = resolve(self.manifests, requested, active=self._active(companion_id)).order
@@ -441,6 +464,33 @@ class PluginHost(MigrationMixin):
             steps = tuple(
                 sorted((pid for pid in depths if pid in active), key=lambda p: (-depths[p], p))
             )
+        settings = (
+            self.settings.get(companion_id, {}).get("plugins", {})
+            if approval_base is None
+            else approval_base
+        )
+        patch, requests = {}, {}
+        for pid in steps:
+            setting = settings.get(pid, {"enabled": (companion_id, pid) in self.unit_configs})
+            declared = self.manifests[pid].data["permissions"]
+            if operation in {"enable", "approve"}:
+                record = approved_permissions(setting, declared)
+                requested = CONSENT_DESCRIPTIONS.keys() & declared
+                asked = requested - record if operation == "approve" else requested
+                if asked:
+                    requests[pid] = {p: CONSENT_DESCRIPTIONS[p] for p in sorted(asked)}
+                if operation == "enable" or asked:
+                    patch[pid] = {"approved_permissions": sorted(record | requested)}
+                    if operation == "enable" or pid not in settings:
+                        patch[pid]["enabled"] = True
+            elif operation in {"disable", "uninstall"}:
+                patch[pid] = {"enabled": False}
+                if "approved_permissions" not in setting and setting.get("enabled"):
+                    patch[pid]["approved_permissions"] = sorted(
+                        approved_permissions(setting, declared)
+                    )
+        if operation == "uninstall" and (target in settings or target in patch):
+            patch[target] = {"enabled": False, "approved_permissions": None}
         payload = {
             "operation": operation,
             "companion": companion_id,
@@ -450,6 +500,8 @@ class PluginHost(MigrationMixin):
             "errors": errors,
             "fingerprint": fingerprint,
             "previous": previous,
+            "patch": patch,
+            "approval_base": approval_base,
         }
         plan_id = hashlib.sha256(canonical(payload)).hexdigest()[:32]
         plan = HostPlan(
@@ -463,27 +515,33 @@ class PluginHost(MigrationMixin):
             restore,
             previous,
             {pid: self.backup_support(companion_id, pid) for pid in steps},
-            tuple(
-                pid
-                for pid in steps
-                if operation == "enable"
-                and "appearance.read" in self.manifests[pid].data["permissions"]
-            ),
+            requests,
+            {"plugins": patch},
+            approval_base,
         )
         self._plans[plan_id] = plan
         return plan
 
-    def plan_enable(self, companion_id, target, *, restore_cascaded=False):
+    def plan_enable(self, companion_id, target, *, restore_cascaded=False, approval_base=None):
         self.refresh()
-        return self._plan("enable", companion_id, target, restore_cascaded)
+        return self._plan("enable", companion_id, target, restore_cascaded, approval_base)
 
-    def plan_disable(self, companion_id, target):
+    def plan_start(self, companion_id, target):
+        """Load the selected plugins using only permissions already confirmed."""
         self.refresh()
-        return self._plan("disable", companion_id, target)
+        return self._plan("start", companion_id, target)
 
-    def plan_uninstall(self, companion_id, target):
+    def plan_approve(self, companion_id, target, *, approval_base=None):
         self.refresh()
-        return self._plan("uninstall", companion_id, target)
+        return self._plan("approve", companion_id, target, approval_base=approval_base)
+
+    def plan_disable(self, companion_id, target, *, approval_base=None):
+        self.refresh()
+        return self._plan("disable", companion_id, target, approval_base=approval_base)
+
+    def plan_uninstall(self, companion_id, target, *, approval_base=None):
+        self.refresh()
+        return self._plan("uninstall", companion_id, target, approval_base=approval_base)
 
     async def apply(self, plan_id, *, coordinated=False):
         plan = self._plans.get(plan_id)
@@ -521,26 +579,40 @@ class PluginHost(MigrationMixin):
         if (
             plan is None
             or self._plan(
-                plan.operation, plan.companion_id, plan.target, plan.restore_cascaded
+                plan.operation,
+                plan.companion_id,
+                plan.target,
+                plan.restore_cascaded,
+                plan.approval_base,
             ).plan_id
             != plan_id
         ):
             raise PlanStale("plan_stale: regenerate and confirm the plan")
         if not plan.ok:
             raise DependencyError("; ".join(plan.errors))
+        planned = plan.config_patch["plugins"]
+        if plan.operation == "approve":
+            return {"patch": plan.config_patch, "restart_required": bool(planned)}
         enabled, stopped, failed = [], [], []
+        settings = self.settings.setdefault(plan.companion_id, {}).setdefault("plugins", {})
         for pid in plan.steps:
-            if plan.operation == "enable":
+            if plan.operation in {"enable", "start"}:
                 if self.is_active(plan.companion_id, pid):
                     continue
                 try:
-                    started = await self._start(plan.companion_id, self.manifests[pid])
+                    started = await self._start(
+                        plan.companion_id, self.manifests[pid], setting=planned.get(pid)
+                    )
                 except MetadataLockTimeout as exc:
                     exc.enabled = tuple(enabled)
-                    exc.patch = {"plugins": {item: {"enabled": True} for item in enabled}}
+                    exc.patch = {
+                        "plugins": {item: planned[item] for item in enabled if item in planned}
+                    }
                     raise
                 if started:
                     enabled.append(pid)
+                    if pid in planned:
+                        settings.setdefault(pid, {}).update(planned[pid])
                 else:
                     failed.append(pid)
             else:
@@ -553,6 +625,7 @@ class PluginHost(MigrationMixin):
                 )
                 await self._stop(plan.companion_id, pid, reason)
                 stopped.append(pid)
+                settings.setdefault(pid, {}).update(planned[pid])
                 if pid != plan.target:
                     record = {
                         "target": plan.target,
@@ -584,13 +657,18 @@ class PluginHost(MigrationMixin):
                 self._excluded.add(plan.target)
                 atomic_write(self._excluded_file, canonical(sorted(self._excluded)))
             self.refresh()
+            if plan.target in planned:
+                settings.setdefault(plan.target, {}).update(planned[plan.target])
+                settings[plan.target].pop("approved_permissions", None)
         return {
             "enabled": enabled,
             "stopped": stopped,
             "failed": failed,
             "patch": {
                 "plugins": {
-                    pid: {"enabled": plan.operation == "enable"} for pid in enabled + stopped
+                    pid: change
+                    for pid, change in planned.items()
+                    if pid in enabled or pid in stopped or plan.operation == "uninstall"
                 }
             },
         }
@@ -629,7 +707,9 @@ class PluginHost(MigrationMixin):
         exec(compile(source.read_bytes(), str(source), "exec"), module.__dict__)
         return getattr(module, class_name), namespace
 
-    async def _start(self, companion_id, manifest, *, cls=None, override=None, version_check=True):
+    async def _start(
+        self, companion_id, manifest, *, cls=None, override=None, version_check=True, setting=None
+    ):
         plugin_id = manifest.id
         self.operations.require(companion_id, plugin_id)
         key = companion_id, plugin_id
@@ -662,6 +742,17 @@ class PluginHost(MigrationMixin):
                 .get("priority", manifest.priority)
             )
             runtime = Runtime(companion_id, manifest, storage, priority)
+            if setting is None:
+                configured = self.settings.get(companion_id, {}).get("plugins", {})
+                setting = configured.get(plugin_id, {"enabled": key in self.unit_configs})
+            declared = manifest.data["permissions"]
+            pending = pending_permissions(setting, declared)
+            runtime.granted_permissions = frozenset(declared) - pending
+            for permission in sorted(pending):
+                self.log.warning(
+                    "plugin_permission_pending",
+                    **permission_notice(companion_id, plugin_id, permission),
+                )
             self.runtimes[key] = runtime
             if cls is None:
                 cls, runtime.module_name = self._load_class(manifest)
@@ -671,6 +762,7 @@ class PluginHost(MigrationMixin):
                 layouts = [{"role": None, "config": self._config(companion_id, manifest, override)}]
             for index, layout in enumerate(layouts):
                 unit = runtime if index == 0 else Runtime(companion_id, manifest, storage, priority)
+                unit.granted_permissions = runtime.granted_permissions
                 unit.processes = runtime.processes
                 runtime.units.append(unit)
                 unit.unit_role, unit.account_ref = layout["role"], layout.get("account")
@@ -958,6 +1050,7 @@ class PluginHost(MigrationMixin):
         scene="public_group",
         conversation_id=None,
         service_caller=None,
+        image_frame=None,
     ):
         from .invocations import dispatch
 
@@ -985,6 +1078,7 @@ class PluginHost(MigrationMixin):
                 scene,
                 conversation_id,
                 service_caller,
+                image_frame,
             )
         )
         runtime.calls.add(task)

@@ -1,5 +1,10 @@
 # 变更记录
 
+## SDK 0.29.0（插件使用聊天中的图片）
+
+- 工具可声明 `image_input.max`。插件获得 `media.inbound.read` 权限后，本体接受当前上下文的图片编号，按指定顺序通过 `Invocation.images` 提供本次调用专用的临时引用。未指定图片时该字段为空。
+- `appearance.read` 和 `media.inbound.read` 需要主人确认。已启用的旧插件按迁移规则保留原有形象读取权限。
+
 ## SDK 0.28.0（能力感知）
 
 - 工具清单可以用 `ability` 说明工具能做什么。`tool` 和 `behavior` 类插件也可以在清单顶层写能力说明，并指定适用角色，默认只有主人。

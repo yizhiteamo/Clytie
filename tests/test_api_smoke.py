@@ -125,6 +125,7 @@ async def test_first_plugin_enable_is_saved_and_survives_companion_restart(
         assert result.status == 200, result.json
         assert yaml.safe_load(path.read_bytes())["plugins"]["echo-tool"] == {
             "enabled": True,
+            "approved_permissions": [],
             "config": {},
         }
         assert load_home(home).valid
@@ -187,7 +188,9 @@ async def test_real_two_companion_enable_uninstall_race(tmp_path):
         assert active == (results[1].status == 200)
         assert ("echo-tool" in excluded) == (results[0].status == 200)
         saved = yaml.safe_load((second / "companion.yaml").read_bytes())["plugins"]
-        assert saved.get("echo-tool") == ({"enabled": True, "config": {}} if active else None)
+        assert saved.get("echo-tool") == (
+            {"enabled": True, "approved_permissions": [], "config": {}} if active else None
+        )
         assert load_home(home).valid
 
 

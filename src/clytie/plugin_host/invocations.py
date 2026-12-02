@@ -13,7 +13,7 @@ from functools import partial
 from clytie.sdk.context import ServiceCall
 from clytie.sdk.types import AssetRef, CurrentAppearance
 
-_frame = ContextVar("plugin_invocation", default=None)
+_frame = ContextVar("plugin_invocation", default=(None, False))
 
 
 @dataclass
@@ -31,6 +31,11 @@ class Frame:
     parent: Frame | None = None
     assets: dict[str, GrantedAsset] = field(default_factory=dict)
     active: bool = True
+    tool_registration: object | None = None
+
+    def close(self):
+        self.active = False
+        self.assets.clear()
 
     def check(self):
         self.call.cancel.raise_if_cancelled()
@@ -63,20 +68,21 @@ class Frame:
         return result.model_copy(update={"assets": refs})
 
 
-def current_frame(cid, pid):
-    frame = _frame.get()
+def current_frame(cid, pid, *, for_assets=False):
+    frame, preparing = _frame.get()
+    if preparing and not for_assets:
+        return None
     return frame if frame and (frame.cid, frame.pid) == (cid, pid) else None
 
 
 @contextmanager
-def bind(frame):
-    token = _frame.set(frame)
+def bind(frame, *, preparing=False):
+    token = _frame.set((frame, preparing))
     try:
         yield
     finally:
-        if frame is not None:
-            frame.active = False
-            frame.assets.clear()
+        if frame is not None and not preparing:
+            frame.close()
         _frame.reset(token)
 
 
@@ -129,14 +135,28 @@ async def transfer(value, source, target, assets, *, products=None):
 
 
 async def dispatch(
-    host, runtime, registration, point, args, method, scene, conversation_id, caller
+    host, runtime, registration, point, args, method, scene, conversation_id, caller, image_frame
 ):
     cid, pid = runtime.companion_id, runtime.manifest.id
     invoke = partial(host._invoke, runtime, registration, point)
-    if point == "tool" and method == "execute":
-        _, inv, cancel = args
-        call = ServiceCall(inv.trace_id, inv.actor, inv.conversation, cancel)
-        frame = Frame(cid, pid, call)
+    if point == "tool" and method in {"prepare", "execute"}:
+        inv = args[1]
+        if image_frame is not None:
+            if (
+                image_frame.tool_registration is not registration
+                or "media.inbound.read" not in runtime.granted_permissions
+                or not registration.declaration.get("image_input")
+            ):
+                raise PermissionError("invalid_image_grant")
+            image_frame.check()
+        elif inv.images:
+            raise PermissionError("invalid_image_grant")
+        if method == "prepare":
+            with bind(image_frame, preparing=True):
+                return await invoke(args, method, scene, conversation_id)
+        call = ServiceCall(inv.trace_id, inv.actor, inv.conversation, args[2])
+        frame = image_frame or Frame(cid, pid, call)
+        frame.call = call
         with bind(frame):
             result = await invoke(args, method, scene, conversation_id)
             return frame.tool_result(result)

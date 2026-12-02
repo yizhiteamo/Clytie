@@ -217,7 +217,7 @@ class Recollector:
         self.agent.host.recollection_models[self.agent.cid, self.pid] = self.model
         selected = self.config.get("model")
         if selected and not self.agent.host.is_active(self.agent.cid, selected["plugin"]):
-            plan = self.agent.host.plan_enable(self.agent.cid, selected["plugin"])
+            plan = self.agent.host.plan_start(self.agent.cid, selected["plugin"])
             if plan.ok:
                 await self.agent.host.apply(plan.plan_id)
         settings = self.agent.config.get("plugins", {}).get(self.pid, {})
@@ -226,7 +226,7 @@ class Recollector:
             and self.pid in self.agent.host.manifests
             and not self.agent.host.is_active(self.agent.cid, self.pid)
         ):
-            plan = self.agent.host.plan_enable(self.agent.cid, self.pid)
+            plan = self.agent.host.plan_start(self.agent.cid, self.pid)
             if plan.ok:
                 await self.agent.host.apply(plan.plan_id)
 

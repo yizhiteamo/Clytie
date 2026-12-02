@@ -419,6 +419,7 @@ class Invocation(SDKModel):
     conversation: Conversation
     trace_id: TraceId
     task_id: TaskId | None = None
+    images: FrozenList[AssetRef] = Field(default_factory=FrozenList)
 
 
 class Plan(SDKModel):

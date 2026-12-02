@@ -10,6 +10,7 @@ from clytie.plugin_host.http import ResponseTooLarge, media_download_limit
 from clytie.sdk import CancelToken
 
 MAX_IMAGE_PIXELS = 50_000_000
+IMAGE_TIMEOUT_S = 15
 
 
 class ImageFetcher:
@@ -29,7 +30,7 @@ class ImageFetcher:
             download = asyncio.create_task(channel.fetch_media(part, cancel))
         finally:
             media_download_limit.reset(binding)
-        timer = asyncio.create_task(self.clock.sleep(15))
+        timer = asyncio.create_task(self.clock.sleep(IMAGE_TIMEOUT_S))
         decoder = None
         try:
             done, _ = await asyncio.wait((download, timer), return_when=asyncio.FIRST_COMPLETED)
@@ -67,6 +68,39 @@ class ImageFetcher:
         finally:
             self.slots.release()
 
+    async def inspect_outgoing(self, inspect, cancel):
+        """Keep active Pillow workers within the fetcher's shared decoder limit."""
+        cancel.raise_if_cancelled()
+        started = False
+
+        async def in_slot():
+            nonlocal started
+            async with self.slots:
+                cancel.raise_if_cancelled()
+                started = True
+                return await asyncio.to_thread(inspect)
+
+        worker = asyncio.create_task(in_slot())
+        timer = asyncio.create_task(self.clock.sleep(IMAGE_TIMEOUT_S))
+        cancelled = asyncio.create_task(cancel.wait())
+        try:
+            done, _ = await asyncio.wait(
+                (worker, timer, cancelled), return_when=asyncio.FIRST_COMPLETED
+            )
+            cancel.raise_if_cancelled()
+            if timer in done:
+                raise TimeoutError
+            return worker.result()
+        finally:
+            # Cancelling a running thread's awaiter would release its slot too soon.
+            if not started:
+                worker.cancel()
+            timer.cancel()
+            cancelled.cancel()
+            cleanup = asyncio.gather(worker, timer, cancelled, return_exceptions=True)
+            self.workers.add(cleanup)
+            cleanup.add_done_callback(self.workers.discard)
+
 
 @dataclass(frozen=True)
 class InboundImage:
@@ -78,7 +112,9 @@ class InboundImage:
 REFERENCE_ATTACHMENT_BYTES = 20 * 1024 * 1024
 
 
-def normalize_image(data: bytes, max_bytes: int, *, clean_png: bool = False) -> InboundImage:
+def normalize_image(
+    data: bytes, max_bytes: int, *, clean_png: bool = False, static_only: bool = False
+) -> InboundImage:
     """Run in the fetch worker. Validate pixels before publishing any inbound asset."""
     if len(data) > max_bytes:
         raise ValueError("too_large")
@@ -105,9 +141,11 @@ def normalize_image(data: bytes, max_bytes: int, *, clean_png: bool = False) -> 
         while True:
             if image.width * image.height > MAX_IMAGE_PIXELS:
                 raise ValueError("too_many_pixels" if clean_png else "failed")
-            image.load()
             if index == 0:
                 animated = fmt in {"GIF", "WEBP"} and image.is_animated
+                if static_only and animated:
+                    raise ValueError("unsupported")
+            image.load()
             if index == 0 and (clean_png or animated):
                 with image.convert("RGBA") as first, BytesIO() as output:
                     if clean_png:
