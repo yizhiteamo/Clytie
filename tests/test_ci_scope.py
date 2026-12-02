@@ -69,7 +69,8 @@ def test_cli_file_list_and_invalid_input():
         assert result.stdout.strip() == expected
 
 
-def test_github_compare_fails_closed_and_checks_both_rename_paths(tmp_path):
+@pytest.mark.parametrize("event_name", ["pull_request", "push"])
+def test_github_compare_uses_event_range_and_checks_both_rename_paths(tmp_path, event_name):
     github_scope = SCOPE["github_scope"]
 
     def git(*args):
@@ -88,30 +89,50 @@ def test_github_compare_fails_closed_and_checks_both_rename_paths(tmp_path):
     head = git("rev-parse", "HEAD")
     event = tmp_path / "event.json"
 
-    def scope(start=base, end=head, event_name="pull_request"):
-        event.write_text(
-            json.dumps({"pull_request": {"base": {"sha": start}, "head": {"sha": end}}})
+    def scope(start=base, end=head):
+        payload = (
+            {"pull_request": {"base": {"sha": start}, "head": {"sha": end}}}
+            if event_name == "pull_request"
+            else {"before": start, "after": end}
         )
+        event.write_text(json.dumps(payload))
         return github_scope(event_name, event, tmp_path)
 
     assert scope() == "docs"
-    assert scope(event_name="push") == "full"
+    assert github_scope("unknown", event, tmp_path) == "full"
     assert scope(start="f" * 40) == "full"
+    assert scope(start="0" * 40) == "full"
     assert scope(end=base) == "full"
     assert scope(start="--help") == "full"
-    assert github_scope("pull_request", tmp_path / "absent", tmp_path) == "full"
+    assert github_scope(event_name, tmp_path / "absent", tmp_path) == "full"
     event.write_text("{}")
-    assert github_scope("pull_request", event, tmp_path) == "full"
+    assert github_scope(event_name, event, tmp_path) == "full"
     git("mv", "code.py", "code.md")
     git("commit", "-qm", "rename code into documentation")
-    assert scope(end=git("rev-parse", "HEAD")) == "full"
+    renamed = git("rev-parse", "HEAD")
+    assert scope(end=renamed) == "full"
+    (tmp_path / "README.md").write_text("updated docs\n")
+    git("commit", "-qam", "update docs after rename")
+    tip = git("rev-parse", "HEAD")
+    assert scope(start=renamed, end=tip) == "docs"
+    assert scope(start=head, end=tip) == "full"
+
+    # Diverging histories: restoring code from the old tip counts for a push.
+    git("checkout", "-q", "--detach", head)
+    (tmp_path / "README.md").write_text("other docs\n")
+    git("commit", "-qam", "update docs from common ancestor")
+    expected = "full" if event_name == "push" else "docs"
+    assert scope(start=tip, end=git("rev-parse", "HEAD")) == expected
 
 
 def test_workflow_keeps_required_matrix_and_gates_only_post_scan_steps():
     import yaml
 
     workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
-    assert workflow.get("on", workflow.get(True)) == {"pull_request": None}
+    assert workflow.get("on", workflow.get(True)) == {
+        "pull_request": None,
+        "push": {"branches": ["main"]},
+    }
     job = workflow["jobs"]["offline"]
     assert job["name"] == "offline (${{ matrix.os }}, Python ${{ matrix.python }})"
     assert job["strategy"]["matrix"] == {
