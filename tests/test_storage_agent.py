@@ -88,7 +88,7 @@ async def test_context_build_uses_owner_snapshot_and_calls_host_on_loop(storage)
         clock=clock,
         config={},
         cid="companion_a",
-        persona=SimpleNamespace(render=lambda _: "fictional persona"),
+        persona=SimpleNamespace(render=lambda _, *, abilities: "fictional persona"),
         host=SimpleNamespace(context_sections=sections),
         memory_context=memory,
         boundary=SimpleNamespace(reminder=lambda _: None),

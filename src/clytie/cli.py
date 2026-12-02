@@ -132,6 +132,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(f"  {label}：{plugin['id']} ({plugin['status']})")
             for persona in companion["persona"]:
                 print(f"  人设：{persona['layer']} ({persona['status']})")
+            if hidden := companion.get("unpublished_private_abilities"):
+                unusable = companion["unusable_private_abilities"]
+                print(
+                    "  未公开的私人能力："
+                    + "、".join(
+                        f"{name}（现在私聊和群里都用不了）" if name in unusable else name
+                        for name in hidden
+                    )
+                )
             if belt := companion.get("safety_belt_config"):
                 print(
                     f"  群聊安全带配置：{belt['window_minutes']} 分钟内回复 {belt['replies']} 次，暂停 {belt['pause_minutes']} 分钟"

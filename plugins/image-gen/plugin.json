@@ -6,7 +6,7 @@
   "category": "tool",
   "version": "0.1.2",
   "requires": {
-    "sdk": ">=0.20,<0.28"
+    "sdk": ">=0.28,<1.0"
   },
   "entry": "plugin:Plugin",
   "priority": 100,
@@ -23,6 +23,7 @@
     "tools": [
       {
         "name": "draw_image",
+        "ability": {"name": "画图", "text": "按描述画一张图", "note": "一张可能要等一两分钟"},
         "factory": "create_draw",
         "description": "根据明确的描述生成图片",
         "when_not_to_use": "否定、转述、讨论画图，或要求编辑其他图片时不用；修改刚生成的图时用 edit_image",
@@ -72,6 +73,7 @@
       },
       {
         "name": "edit_image",
+        "ability": {"name": "改图", "text": "按要求修改这次聊天里自己画的上一张图", "note": "一张可能要等一两分钟"},
         "factory": "create_edit",
         "description": "修改本会话上一张生成的图片；不读取用户上传图片",
         "when_not_to_use": "新画图片时用 draw_image；否定、转述、讨论修改，或要求编辑非本会话上一张生成图片时不用",

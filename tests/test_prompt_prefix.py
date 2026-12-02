@@ -123,7 +123,7 @@ async def test_main_reply_orders_active_state_and_target_after_chat(tmp_path, mo
         prefix, tail = split_request(request)
         assert "fictional target" in user_bodies(prefix)[-1]
         markers = [
-            "能力状态",
+            "能力状态：",
             "最近任务",
             "fictional memory",
             "当前模式：fictional mode",

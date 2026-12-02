@@ -502,7 +502,22 @@ class Context:
         voice = VoiceProjection(media)
         if not agent.features.supports_images:
             capabilities += "\n当前模型看不到图片"
-        persona = agent.persona.render(conversation.scene)
+        abilities = ""
+        if main_reply:
+            partner = (
+                agent.admission.private_actors.get(conversation.conversation_id)
+                if proactive
+                else actor
+            )
+            abilities = agent.ability_catalog().render(
+                conversation.kind,
+                owner_private=conversation.kind == "private"
+                and partner is not None
+                and partner.role == "owner",
+                supports_images=agent.features.supports_images,
+                has_appearance=bool(agent.appearance.description or agent.appearance.references),
+            )
+        persona = agent.persona.render(conversation.scene, abilities=abilities)
         if agent.appearance.description:
             persona += "\n当前形象描述：\n" + agent.appearance.description
         if agent.appearance.description or agent.appearance.references:
