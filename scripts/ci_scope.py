@@ -32,12 +32,17 @@ def classify_files(files):
 
 
 def github_scope(event_name, event_path, root):
-    if event_name != "pull_request":
-        return "full"
     try:
         event = json.loads(Path(event_path).read_text(encoding="utf-8"))
-        pr = event["pull_request"]
-        base, head = pr["base"]["sha"], pr["head"]["sha"]
+        if event_name == "pull_request":
+            pr = event["pull_request"]
+            base, head = pr["base"]["sha"], pr["head"]["sha"]
+            revisions = [f"{base}...{head}"]
+        elif event_name == "push":
+            base, head = event["before"], event["after"]
+            revisions = [base, head]
+        else:
+            return "full"
         if not all(
             isinstance(sha, str) and re.fullmatch(r"[a-f0-9]{40}", sha) for sha in (base, head)
         ):
@@ -52,7 +57,7 @@ def github_scope(event_name, event_path, root):
                 "--no-renames",
                 "--name-only",
                 "-z",
-                f"{base}...{head}",
+                *revisions,
                 "--",
             ],
             cwd=root,
@@ -70,7 +75,7 @@ def github_scope(event_name, event_path, root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--github", action="store_true", help="Compare the fixed PR event commits")
+    parser.add_argument("--github", action="store_true", help="Compare the fixed event commits")
     args = parser.parse_args()
     if args.github:
         scope = github_scope(
