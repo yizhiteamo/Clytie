@@ -3,12 +3,14 @@
 import asyncio
 import json
 import re
+import sys
 from datetime import datetime, timedelta
+from decimal import Decimal
 from functools import partial
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
 from clytie.backup.coordination import run_sync
 from clytie.kernel.delivery import OwnedFinalization
@@ -38,23 +40,33 @@ FOLLOW_UP_PROMPT = (
 RECHECK_PROMPT = (
     "看一下刚来的消息和你写好的回复，现在还要发这段回复吗？只返回 JSON 对象，send 是布尔值。"
 )
+FIELDS_ONLY = "只返回列出的字段，不写理由，也不写想说的话。"
 
 
-class JoinAnswer(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class JudgmentAnswer(BaseModel):
+    model_config = ConfigDict(extra="ignore", strict=True)
+
+
+class JoinAnswer(JudgmentAnswer):
     join: bool
-    focus: int | None
-    new_topic: bool
+    focus: int | None = None
+    new_topic: bool = False
     calling_me: bool | None = None
 
+    @field_validator("focus", mode="before")
+    @classmethod
+    def numeric_focus(cls, value):
+        if isinstance(value, str) and value.isdecimal():
+            # Even a very long decimal string is either an index or outside every possible batch.
+            return int(min(Decimal(value), sys.maxsize + 1))
+        return value
 
-class SendAnswer(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+
+class SendAnswer(JudgmentAnswer):
     send: bool
 
 
-class StaleAnswer(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class StaleAnswer(JudgmentAnswer):
     respond: bool
     calling_me: bool | None = None
 
@@ -62,16 +74,44 @@ class StaleAnswer(BaseModel):
 class AnswerError(ValueError):
     """A failure code suitable for the audit, independent of model output."""
 
+    def __init__(self, code, **details):
+        super().__init__(code)
+        self.fields = {"failure": code, **details}
+
+
+def require_calling_me(answer):
+    if answer.calling_me is None:
+        kind = "type" if "calling_me" in answer.model_fields_set else "missing"
+        raise AnswerError("schema", schema_field="calling_me", schema_kind=kind)
+
 
 def first_object(text):
     decoder = json.JSONDecoder()
     for start in re.finditer(r"\{", text):
         try:
             value, _ = decoder.raw_decode(text, start.start())
-        except (json.JSONDecodeError, RecursionError):
+        except (ValueError, RecursionError):
             continue
         return value
     raise AnswerError("no_json")
+
+
+def parse_answer(turn, schema, interpret):
+    # A tool turn supplies no judgment object, so its required decision field is missing.
+    value = {} if turn.finish == "tool_calls" or turn.tool_calls else first_object(turn.text or "")
+    try:
+        answer = schema.model_validate(value)
+    except ValidationError as exc:
+        error = exc.errors(include_input=False, include_context=False, include_url=False)[0]
+        # These flat schemas ignore unknown keys. Only a declared field can fail validation.
+        (field,) = error["loc"]
+        kind = "missing" if error["type"] == "missing" else "type"
+        raise AnswerError("schema", schema_field=field, schema_kind=kind) from None
+    result, fields = interpret(answer)
+    extra = len(value.keys() - schema.model_fields.keys())
+    if extra:
+        fields["extra_fields"] = extra
+    return result, fields
 
 
 class AttentionJudgments:
@@ -290,6 +330,7 @@ class AttentionJudgments:
         prompt += JOIN_FORMAT
         if facts.name_hit:
             prompt += "calling_me 表示这些消息是不是在叫你。"
+        prompt += FIELDS_ONLY
         persona = self.agent.persona.scene_text(conversation.scene)[
             : self.config.get("persona_chars", 1500)
         ]
@@ -315,19 +356,24 @@ class AttentionJudgments:
             )
         )
 
-        def parse(value):
-            answer = JoinAnswer.model_validate(value)
-            if not facts.name_hit:
+        def interpret(answer):
+            if facts.name_hit:
+                require_calling_me(answer)
+            else:
                 answer.calling_me = None
-            elif answer.calling_me is None:
-                raise ValueError("calling_me")
             if answer.focus is not None and not 1 <= answer.focus <= len(chat):
                 raise AnswerError("focus_range")
             result = answer.model_dump()
             return Judgment(status="ok", **(result | {"focus": refs.get(answer.focus)})), result
 
         result = await self._call(
-            conversation, messages, parse, deadline=deadline, token=token, finalization=finalization
+            conversation,
+            messages,
+            JoinAnswer,
+            interpret,
+            deadline=deadline,
+            token=token,
+            finalization=finalization,
         )
         return result if result is not None else Judgment(status="failed")
 
@@ -345,15 +391,15 @@ class AttentionJudgments:
             "现在回应还合适吗？话题还在继续吗？对方还在等吗？别人是不是已经答过了？"
             "只返回 JSON 对象，respond 是布尔值。"
             + ("同时用 calling_me 回答是不是在叫你。" if named else "")
+            + FIELDS_ONLY
         )
         persona = self.agent.persona.scene_text(conversation.scene)[
             : self.config.get("persona_chars", 1500)
         ]
 
-        def parse(value):
-            answer = StaleAnswer.model_validate(value)
-            if named and answer.calling_me is None:
-                raise ValueError("calling_me")
+        def interpret(answer):
+            if named:
+                require_calling_me(answer)
             return Judgment(
                 status="ok", join=answer.respond, calling_me=answer.calling_me if named else None
             ), answer.model_dump(exclude_none=True)
@@ -366,7 +412,8 @@ class AttentionJudgments:
                 *chat,
                 message("system", current_time_line(self.agent.clock)),
             ],
-            parse,
+            StaleAnswer,
+            interpret,
             deadline=None,
             token=None,
             finalization=finalization,
@@ -381,20 +428,20 @@ class AttentionJudgments:
             conversation, new_events, history=False, finalization=finalization
         )
         messages = [
-            message("system", RECHECK_PROMPT + reminder),
+            message("system", RECHECK_PROMPT + FIELDS_ONLY + reminder),
             *chat,
             message("user", "写好的回复\n" + draft_text),
             message("system", current_time_line(self.agent.clock)),
         ]
 
-        def parse(value):
-            answer = SendAnswer.model_validate(value)
+        def interpret(answer):
             return answer.send, answer.model_dump()
 
         result = await self._call(
             conversation,
             messages,
-            parse,
+            SendAnswer,
+            interpret,
             deadline=deadline,
             trace=trace,
             token=token,
@@ -403,7 +450,16 @@ class AttentionJudgments:
         return result is not False
 
     async def _call(
-        self, conversation, messages, parse, *, deadline, token, finalization, trace=None
+        self,
+        conversation,
+        messages,
+        schema,
+        interpret,
+        *,
+        deadline,
+        token,
+        finalization,
+        trace=None,
     ):
         agent = self.agent
         clock = agent.clock
@@ -511,18 +567,14 @@ class AttentionJudgments:
             observed = True
             agent.protection.update(turn.quota)
             result, fields = None, {"status": "failed", "failure": "model_error"}
-            if turn.finish == "stop" and not turn.tool_calls:
+            if turn.finish == "deadline":
+                fields["failure"] = "timeout"
+            elif turn.finish in {"stop", "tool_calls"} or turn.tool_calls:
                 try:
-                    result, validated = parse(first_object(turn.text or ""))
+                    result, validated = parse_answer(turn, schema, interpret)
                     fields = {"status": "ok", **validated}
                 except AnswerError as exc:
-                    fields["failure"] = str(exc)
-                except ValueError:
-                    fields["failure"] = "schema"
-            elif turn.finish == "deadline":
-                fields["failure"] = "timeout"
-            elif turn.finish == "tool_calls" or turn.tool_calls:
-                fields["failure"] = "schema"
+                    fields.update(exc.fields)
             await usage(turn, "on_time", fields)
             token.raise_if_cancelled()
             return result
