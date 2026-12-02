@@ -652,3 +652,9 @@ backup.snapshot 的 capture 不得重入被捕获屏障暂停的本体存储队�
 - `ChatMessage` 新增 `cache_breakpoint: bool = False`：到这条消息末尾为止的内容值得缓存。模型插件不支持时忽略（同上 §9）。
 - `TokenUsage` 新增 `cache_write_input_tokens: int | None = None`：缓存写入的 token 数。
 - 本体只对声明 SDK 0.27 及以上的模型插件使用 `callable_tools`；旧插件的 `tools` 仍只有可用的工具。新增字段有默认值，已有插件不用修改。决策记录见 ADR 0047。
+
+### SDK 0.28 能力说明（B14，2026-12-01）
+
+- 清单新增可选字段 `ability`：写在 `contributes.tools[]` 上的说明这个工具，写在清单顶层的用于 `tool` 和 `behavior` 插件、带 `audience`。字段、字数和校验见 ability-spec §3。
+- 用到 `ability` 的插件，`requires.sdk` 的下限不能低于 0.28。没有 `ability` 的清单不用修改。
+- 版本范围的写法改为到下一个主版本，例如 `>=0.28,<1.0`；宿主的严格检查不变（ability-spec §11）。决策记录见 ADR 0048。

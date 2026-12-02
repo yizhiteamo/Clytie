@@ -42,6 +42,7 @@ tool_scopes:
 - 不可用时，原因代码为 `permission`，与原有的权限不足相同。模型看到的说明文字不区分"被排除"和"没有权限"，避免伴侣说出"你被拉黑了"。
 - 同一个判定在两个时间点执行：装配本轮工具时（不可用的工具不放进 `ModelRequest.tools`），以及工具真正执行前。执行前再判一次，是为了防止模型调用本轮没有提供的工具；判定失败时工具结果为 `denied`，不调用插件。
   - B13 起，对声明 SDK 0.27 及以上的模型插件，装配时改为不放进 `ModelRequest.callable_tools`；`tools` 保持当前场景的全部工具（prompt-cache-spec §8）。执行前的判定不变。
+  - B14 起，说话人不是主人时，未公开的私人能力的工具连 `tools` 中也不放（ability-spec §8）。
 - `tool_scopes` 和 `permissions` 一样在伴侣启动时读取，修改后重启生效。
 - 主动开口没有说话人。带 `tools = true` 时，按主人在目标私聊中的身份做上面的判定，并且只考虑 `proactive.tools` 中列出的能力（proactive-spec §4，SDK 0.18）。
 
