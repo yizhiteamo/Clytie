@@ -104,7 +104,19 @@ async def online(short_tmp_path, request):
                 runtime.close()
 
 
-async def test_online_full_provider_uses_live_object_and_fixed_db_view(online, tmp_path):
+def record_direct_capture(request, result, phases, started):
+    evidence = {
+        "phase": "直接捕获，无操作日志",
+        "provider_phases": phases,
+        "state": result["manifest"]["completeness"],
+        "missing": [row["reason"] for row in result["missing"]],
+        "waited_seconds": round(asyncio.get_running_loop().time() - started, 3),
+        "child_alive": "不涉及",
+    }
+    request.node.add_report_section("call", "direct capture", repr(evidence))
+
+
+async def test_online_full_provider_uses_live_object_and_fixed_db_view(online, tmp_path, request):
     owner, holder = online
     store = owner.host.memory_resources[owner.cid][0]
     order = []
@@ -152,6 +164,7 @@ async def test_online_full_provider_uses_live_object_and_fixed_db_view(online, t
     writer = asyncio.create_task(write())
     responder = asyncio.create_task(response())
     try:
+        started = asyncio.get_running_loop().time()
         result = await capture_instance(
             owner.home,
             owner.clock,
@@ -161,6 +174,7 @@ async def test_online_full_provider_uses_live_object_and_fixed_db_view(online, t
             online=callback,
             epoch="epoch_a",
         )
+        record_direct_capture(request, result, holder.plugin.phases, started)
         assert result["manifest"]["completeness"] == "complete", result["missing"]
         await asyncio.gather(writer, responder)
     finally:
@@ -185,8 +199,8 @@ async def test_online_full_provider_uses_live_object_and_fixed_db_view(online, t
         ).fetchone()
 
 
-async def test_online_home_alias_keeps_instance_plugin_in_package(online, tmp_path):
-    owner, _ = online
+async def test_online_home_alias_keeps_instance_plugin_in_package(online, tmp_path, request):
+    owner, holder = online
     canonical = owner.home.resolve()
     (canonical / "alias_segment").mkdir()
     owner.home = canonical / "alias_segment" / ".."
@@ -195,6 +209,7 @@ async def test_online_home_alias_keeps_instance_plugin_in_package(online, tmp_pa
         return await capture_online(owner, work, epoch)
 
     stage = tmp_path / "alias-stage"
+    started = asyncio.get_running_loop().time()
     result = await capture_instance(
         canonical,
         owner.clock,
@@ -204,6 +219,7 @@ async def test_online_home_alias_keeps_instance_plugin_in_package(online, tmp_pa
         online=callback,
         epoch="alias_epoch",
     )
+    record_direct_capture(request, result, holder.plugin.phases, started)
     assert result["manifest"]["completeness"] == "complete", result["missing"]
     local = next(p for p in result["manifest"]["plugins"] if p["id"] == "snapshot-test")
     assert local["manifest_path"] == "plugins/snapshot-test/plugin.json"

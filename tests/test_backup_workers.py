@@ -6,17 +6,73 @@ import sys
 import pytest
 from tests.test_backup_restore import configured_package
 
-from clytie.backup.journal import BackupJournal
+from clytie.backup.journal import TERMINAL, BackupJournal, JournalError
 from clytie.backup.restore import read_state
-from clytie.backup.workers import BackupWorkers, WorkerError
+from clytie.backup.workers import BackupWorkers, WorkerError, executor_alive
 from clytie.clock import SystemClock
 from clytie.plugin_host.support import timed
 from clytie.sdk.testing import MockClock
 
 
-async def completed(workers, operation_id):
+def worker_evidence(workers, operation_id, started, *, process=None):
+    waited = asyncio.get_running_loop().time() - started
+    path = BackupJournal.path_for(workers.home, operation_id)
+    try:
+        journal = BackupJournal.load(path, workers.clock).value
+    except (OSError, JournalError):
+        journal = {}
+    phase = journal.get("phase", "未记录")
+    result = journal.get("result", {})
+    missing = next(
+        (
+            item["record"].get("missing")
+            for item in journal.get("artifacts", [])
+            if item.get("kind") == "backup_package"
+        ),
+        None,
+    )
+    if process is None:
+        process = workers.processes.get(operation_id)
+    alive = None
+    if process is not None:
+        alive = process.returncode is None
+    elif journal.get("executor"):
+        alive = executor_alive(journal["executor"])
+    reasons = "未发布" if journal else "未记录"
+    if missing is not None:
+        reasons = [row.get("reason", "未记录") for row in missing]
+    return {
+        "phase": phase,
+        "state": phase if phase in TERMINAL or not journal else "未结束",
+        "creation": result.get("creation", "未记录"),
+        "verification": result.get("verification", "未记录"),
+        "reason": journal.get("reason", result.get("reason", "未记录")),
+        "missing": reasons,
+        "waited_seconds": round(waited, 3),
+        "child_alive": "未记录" if alive is None else alive,
+    }
+
+
+async def completed_creation(workers, operation_id):
+    # The bridge cases perform real capture, verification and publication under xdist.
+    # Only these waits get 120 wall seconds. The worker's own deadlines still apply.
+    started = asyncio.get_running_loop().time()
+    process = workers.processes.get(operation_id)
+    task = workers.tasks.get(operation_id)
+    if task is not None:
+        done, _ = await asyncio.wait((task,), timeout=120)
+        assert task in done, worker_evidence(workers, operation_id, started, process=process)
+        await task
+    evidence = worker_evidence(workers, operation_id, started, process=process)
+    assert evidence["phase"] == "committed", evidence
+    assert evidence["creation"] == "complete", evidence
+    return evidence
+
+
+async def completed(workers, operation_id, *, evidence_process=None):
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + 60
+    started = loop.time()
+    deadline = started + 60
     while True:
         result = next(item for item in workers.status() if item.get("id") == operation_id)
         if result["phase"] in {"committed", "failed", "cancelled", "recovery_blocked"}:
@@ -27,12 +83,14 @@ async def completed(workers, operation_id):
         await SystemClock().sleep(0.02)
         if isinstance(workers.clock, MockClock):
             workers.clock.advance(0.02)
+    evidence = {"phase": result.get("phase"), "reason": result.get("reason")}
+    if evidence_process is not None:
+        evidence = worker_evidence(workers, operation_id, started, process=evidence_process)
     pytest.fail(
         "backup worker did not finish: "
         + repr(
             {
-                "phase": result.get("phase"),
-                "reason": result.get("reason"),
+                **evidence,
                 "tracked": len(workers.tasks),
                 "process_returncodes": [p.returncode for p in workers.processes.values()],
                 "io": workers.io_control.budget.status(),
@@ -656,3 +714,45 @@ def test_worker_evidence_waits_for_concurrent_cancel_writer(tmp_path):
         thread.join(5)
         timer.join(5)
     assert BackupJournal.load(journal.path, MockClock()).value["cancel_requested"]
+
+
+async def test_backup_failure_evidence_distinguishes_unfinished_and_committed_partial(tmp_path):
+    from types import SimpleNamespace
+
+    workers = BackupWorkers(tmp_path, MockClock())
+    key = "a" * 32
+    process = SimpleNamespace(returncode=None)
+    started = asyncio.get_running_loop().time() - 1
+    absent = worker_evidence(workers, key, started)
+    assert (absent["state"], absent["missing"], absent["child_alive"]) == (
+        "未记录",
+        "未记录",
+        "未记录",
+    )
+    journal, _ = BackupJournal.accept(tmp_path, workers.clock, key, "create", {})
+    journal.phase("verifying")
+    pending = worker_evidence(workers, key, started, process=process)
+    assert (pending["phase"], pending["state"], pending["missing"]) == (
+        "verifying",
+        "未结束",
+        "未发布",
+    )
+    assert pending["child_alive"] is True and pending["waited_seconds"] >= 1
+
+    record = {
+        "missing": [
+            {"component": "fixture_a", "reason": "capture_busy"},
+            {"component": "fixture_b", "reason": "snapshot_unavailable"},
+        ]
+    }
+    journal.phase("publishing", artifacts=[{"kind": "backup_package", "record": record}])
+    journal.commit({"creation": "partial", "verification": "passed", "missing_count": 2})
+    process.returncode = 0
+    final = worker_evidence(workers, key, started, process=process)
+    assert (final["phase"], final["state"], final["creation"]) == (
+        "committed",
+        "committed",
+        "partial",
+    )
+    assert final["missing"] == ["capture_busy", "snapshot_unavailable"]
+    assert final["child_alive"] is False and final["waited_seconds"] >= pending["waited_seconds"]
