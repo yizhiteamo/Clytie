@@ -68,6 +68,16 @@ def health(agent):
     return companion.health()
 
 
+def fixed_prefix_without_appearance(agent):
+    abilities = agent.ability_catalog().render(
+        "private",
+        owner_private=True,
+        supports_images=agent.features.supports_images,
+        has_appearance=False,
+    )
+    return agent.persona.render("owner_private", abilities=abilities)
+
+
 async def test_no_appearance_preserves_b6_request(tmp_path):
     agent, _, model = await make_agent(tmp_path)
     try:
@@ -75,7 +85,7 @@ async def test_no_appearance_preserves_b6_request(tmp_path):
         await agent.drain()
         (req,) = model.requests
         fixed, user, *state = req.messages
-        assert fixed.parts[0].text == agent.persona.render("owner_private")
+        assert fixed.parts[0].text == fixed_prefix_without_appearance(agent)
         assert (
             user.role == "user"
             and user.parts[0].text == "[01-01 00:00] owner owner（昵称：）：fictional request"
@@ -107,7 +117,7 @@ async def test_no_appearance_preserves_b6_image_request(tmp_path, monkeypatch):
         await agent.drain()
         (req,) = model.requests
         fixed, user, *state = req.messages
-        assert fixed.parts[0].text == agent.persona.render("owner_private")
+        assert fixed.parts[0].text == fixed_prefix_without_appearance(agent)
         assert all(m.role == "system" for m in state)
         assert [m.parts[0].text for m in state[:3]] == [
             "现在是 2000-01-01 周六 00:00。\n能力状态：\necho: available 回显明确请求的文字",

@@ -19,7 +19,7 @@ def make_manifest(root, plugin_id, **overrides):
         "summary": "手写虚构插件",
         "category": "example",
         "version": "1.0.0",
-        "requires": {"sdk": ">=0.7,<0.28"},
+        "requires": {"sdk": ">=0.7,<1.0"},
         "entry": "plugin:Plugin",
         "contributes": {},
         "permissions": [],

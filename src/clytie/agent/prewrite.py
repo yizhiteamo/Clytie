@@ -86,6 +86,7 @@ class Prewrites:
                     token,
                     finalization,
                     prepared=True,
+                    hide_private=event.message.sender.role != "owner",
                     deadline=deadline,
                 )
                 if turn.finish not in {"stop", "tool_calls"}:

@@ -166,7 +166,14 @@ async def companion_operation(runtime, op, args):
         from clytie.plugin_host.host import PlanStale
 
         try:
-            return await host.apply(args["plan_id"], coordinated=args.get("coordinated", False))
+            result = await host.apply(args["plan_id"], coordinated=args.get("coordinated", False))
+            # Keep the running companion's selection in step with the applied plan.
+            # The daemon persists this same patch for the next start.
+            if "patch" in result and (agent := runtime.agent):
+                plugins = agent.config.setdefault("plugins", {})
+                for pid, change in result["patch"]["plugins"].items():
+                    plugins.setdefault(pid, {"config": {}}).update(change)
+            return result
         except PlanStale:
             raise APIError("plan_stale", 409) from None
     if op == "panels":

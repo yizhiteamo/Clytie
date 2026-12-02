@@ -4,8 +4,9 @@
   "name": "主动私聊",
   "summary": "按作息、节日和聊天间隔，在主人的私聊里提出开口的话题。",
   "category": "behavior",
+  "ability": {"name": "主动聊天", "text": "会主动找主人聊天，有值得分享的订阅新闻时也可以发简报", "audience": ["owner"]},
   "version": "0.2.0",
-  "requires": {"sdk": ">=0.18,<0.28"},
+  "requires": {"sdk": ">=0.28,<1.0"},
   "entry": "plugin:Plugin",
   "permissions": ["message.proactive"],
   "contributes": {

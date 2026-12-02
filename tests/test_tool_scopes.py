@@ -176,7 +176,7 @@ async def test_legacy_model_receives_only_callable_definitions_in_original_order
     )
     try:
         manifest = agent.host.manifests["fake-model"]
-        data = {**manifest.data, "requires": {"sdk": ">=0.26,<0.28"}}
+        data = {**manifest.data, "requires": {"sdk": ">=0.26,<1.0"}}
         monkeypatch.setitem(agent.host.manifests, "fake-model", replace(manifest, data=data))
         for role in ("owner", "member"):
             await agent.receive(event(agent, role=role, scene="public_group", mention=True))

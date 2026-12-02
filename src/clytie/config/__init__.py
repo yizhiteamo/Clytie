@@ -389,7 +389,26 @@ class _Reader:
             if not isinstance(schema, dict):
                 return None
             self.schemas[kind] = schema
+        start = len(self.errors)
         self.validate(value, self.schemas[kind], file)
+        if kind == "plugin" and len(self.errors) == start:
+            expression = value["requires"]["sdk"]
+            try:
+                versions = SpecifierSet(expression)
+            except InvalidSpecifier:
+                self.issue(file, ("requires", "sdk"), "PEP 440 version range", expression)
+            else:
+                has_ability = "ability" in value or any(
+                    "ability" in tool for tool in value["contributes"].get("tools", ())
+                )
+                # PEP 440's <0.28 also excludes 0.28 prereleases.
+                if (
+                    has_ability
+                    and not (versions & SpecifierSet("<=0.28,!=0.28")).is_unsatisfiable()
+                ):
+                    self.issue(
+                        file, ("requires", "sdk"), "SDK 0.28 or later for ability", expression
+                    )
         return value if isinstance(value, dict) else None
 
     def plugin_schema(self, schema: Any, file: Path, parts: tuple[Any, ...]) -> bool:
@@ -730,14 +749,6 @@ def load_home(
                 if data.get("id") != plugin_id:
                     reader.issue(file, ("id",), f"directory id {plugin_id}", data.get("id"))
                 ranges = [
-                    (
-                        data.get("requires", {}).get("sdk")
-                        if isinstance(data.get("requires"), dict)
-                        else None,
-                        ("requires", "sdk"),
-                    )
-                ]
-                ranges += [
                     (dependency.get("version"), ("dependencies", key, "version"))
                     for key, dependency in _entries(data.get("dependencies")).items()
                     if isinstance(dependency, dict)
@@ -1094,6 +1105,7 @@ def load_home(
             (key, ("plugins", key), {}, "plugins") for key in sorted(role_plugins - listed_plugins)
         )
         tool_audiences = {}
+        enabled_manifests = {}
         merged_for_companion: dict[str, Any] = {}
         model_config = recollect_model_config = None
         channel_configs: dict[int, Any] = {}
@@ -1120,6 +1132,7 @@ def load_home(
                 status[kind].append(item)
             if state != "found" or plugin is None:
                 continue
+            enabled_manifests[plugin_id] = plugin
             if kind == "plugins" and plugin_id in role_plugins:
                 # 同一模型/平台由各账号的第四层最终配置校验，不提前校验未完整的三层。
                 continue
@@ -1204,6 +1217,26 @@ def load_home(
                 + status["plugins"]
             )
         )
+        if status["valid"]:
+            from clytie.abilities import build_ability_catalog
+
+            catalog = build_ability_catalog(data, enabled_manifests)
+            status["unpublished_private_abilities"] = sorted(catalog.hidden_private)
+            status["unusable_private_abilities"] = sorted(
+                catalog.hidden_private & catalog.unusable_names
+            )
+            for name in sorted(
+                set(data.get("abilities", {}).get("public", ())) - catalog.private_names
+            ):
+                dialogue_notices.append(
+                    {
+                        "companion_id": companion_id,
+                        "ability": name,
+                        "code": "ability_already_public"
+                        if name in catalog.names
+                        else "ability_unknown",
+                    }
+                )
         statuses.append(freeze(status))
     current_companion = None
     notify_start = len(reader.errors)
