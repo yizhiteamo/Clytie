@@ -19,6 +19,7 @@ from clytie.supervisor.service import Supervisor
 from .management_integration_helpers import (
     arguments,
     close_exited_launcher,
+    entered_pid,
     home_with_importer,
     until,
 )
@@ -78,10 +79,10 @@ async def test_real_sync_importer_http_disconnect_query_and_parallel_stop(tmp_pa
                     json={**arguments(source), "operation_id": key},
                 )
             )
-            await until(lambda: (source.parent / "entered").exists())
+            worker_pid = await entered_pid(source)
             journal = Journal.load(path, clock)
             identity = journal.value["executor"]
-            assert identity["pid"] == int((source.parent / "entered").read_text().strip())
+            assert identity["pid"] == worker_pid
             assert memory_owner(home)["pid"] == identity["pid"]
             assert identity != other.identity()
             route = "/companions/companion_a/memory/operations/" + key

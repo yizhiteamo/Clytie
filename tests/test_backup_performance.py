@@ -226,7 +226,7 @@ async def test_main_stdout_does_not_publish_raw_metrics(tmp_path, monkeypatch, c
 
 @pytest.mark.asyncio
 @pytest.mark.xdist_group("timed_storage")
-async def test_benchmark_real_online_capture_and_fixed_load(tmp_path):
+async def test_benchmark_real_online_capture_and_fixed_load(tmp_path, request):
     module = benchmark()
     result = await module.run_case(
         tmp_path / "case",
@@ -236,17 +236,28 @@ async def test_benchmark_real_online_capture_and_fixed_load(tmp_path):
         interval=0.01,
         scale_override=(16, 2, 128),
     )
-    assert result["backup"]["completeness"] == "complete", {
-        "missing": result["backup"]["missing"],
+    backup = result["backup"]
+    phases = [
+        row
+        for row in result["phases"]
+        if row["name"] in {"online_capture", "instance_capture", "pack", "unpack_verify"}
+        and "end_s" in row
+    ]
+    last_phase = max(phases, key=lambda row: row["end_s"], default={})
+    observation = {
+        "phase": last_phase.get("name", "未记录"),
+        "state": backup["completeness"],
+        "missing": [item.get("reason", "未记录") for item in backup["missing"]],
+        "missing_phase": "未记录" if backup["missing"] else "不涉及",
+        "waited_seconds": backup["seconds"],
         "capture_seconds": next(
-            (
-                phase["end_s"] - phase["start_s"]
-                for phase in result["phases"]
-                if phase["name"] == "instance_capture"
-            ),
-            None,
+            (row["end_s"] - row["start_s"] for row in phases if row["name"] == "instance_capture"),
+            "未记录",
         ),
+        "child_alive": "不涉及（备份在测试进程内执行）",
     }
+    request.node.add_report_section("call", "backup", json.dumps(observation, ensure_ascii=False))
+    assert result["backup"]["completeness"] == "complete", observation
     assert result["backup"]["verified_files"] > 2
     assert result["response_ms"]["count"] == 30
     assert result["write_wait_ms"]["count"] == 30

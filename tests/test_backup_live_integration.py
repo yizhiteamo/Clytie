@@ -18,6 +18,7 @@ from clytie.supervisor.service import Supervisor
 
 from .host_helpers import plugin
 from .management_integration_helpers import close_exited_launcher, home_with_importer, until
+from .test_backup_workers import worker_evidence
 
 SOURCE = """
 import os
@@ -32,7 +33,10 @@ class Plugin:
     def backup(self):
         return self
     async def barrier(self, phase):
-        (self.root / (phase + ".pid")).write_text(str(os.getpid()))
+        marker = self.root / (phase + ".pid")
+        pending = marker.with_suffix(".tmp")
+        pending.write_text(str(os.getpid()))
+        pending.replace(marker)
         if self.ctx.config["phase"] == phase:
             while not (self.root / "release").exists():
                 await self.ctx.clock.sleep(0.01)
@@ -99,7 +103,9 @@ def live_home(tmp_path, phase):
         ("materialize", "wait_escalate"),
     ],
 )
-async def test_real_backup_child_capture_and_parallel_stop(tmp_path_factory, phase, stop_source):
+async def test_real_backup_child_capture_and_parallel_stop(
+    tmp_path_factory, phase, stop_source, request
+):
     home, barrier = live_home(tmp_path_factory.mktemp("b"), phase)
     clock, launcher = MockClock(), ProcessLauncher(home)
     svc = Supervisor(home, ["companion_a", "companion_b"], launcher, clock)
@@ -118,6 +124,11 @@ async def test_real_backup_child_capture_and_parallel_stop(tmp_path_factory, pha
     server = Server(home, clock, api, svc.audit, {"port": 0})
     stopping = None
     operation_id = uuid4().hex
+    workers = api.backup_workers
+    marker = barrier / (phase + ".pid")
+    process = None
+    loop = asyncio.get_running_loop()
+    started = loop.time()
     try:
         await svc.start()
         await until(lambda: all(row["state"] == "running" for row in svc.rows.values()))
@@ -126,6 +137,7 @@ async def test_real_backup_child_capture_and_parallel_stop(tmp_path_factory, pha
         headers = {}
         headers["Authorization"] = "Bearer " + server.auth.token
         async with ClientSession(headers=headers) as client:
+            started = loop.time()
             async with client.post(
                 base + "/backup/create",
                 json={
@@ -134,17 +146,19 @@ async def test_real_backup_child_capture_and_parallel_stop(tmp_path_factory, pha
                 },
             ) as response:
                 assert response.status == 200, await response.text()
-            await until(lambda: (barrier / (phase + ".pid")).exists() or bool(errors))
-            assert errors == []
-            assert (
-                int((barrier / (phase + ".pid")).read_text())
-                == svc.children["companion_a"].process.pid
-            )
-            assert svc.children["companion_a"].process.pid != os.getpid()
-            assert api.backup_workers.processes[operation_id].pid != os.getpid()
+            process = workers.processes.get(operation_id)
+            companion = svc.children["companion_a"].process
+            started = loop.time()
+            # A finished worker cannot reach a missing provider checkpoint.
+            await until(lambda: marker.exists() or errors or operation_id not in workers.tasks)
+            assert not errors and marker.exists()
+            assert marker.read_text() == str(companion.pid)
+            assert companion.pid != os.getpid()
+            assert process is not None and process.pid != os.getpid()
             async with client.get(base + "/backup/operations/" + operation_id) as response:
                 assert response.status == 200
                 assert (await response.json())["result"]["phase"] == "capturing"
+            started = loop.time()
             stopping = asyncio.create_task(
                 FrontendCommands(svc).receive(None)
                 if stop_source == "eof"
@@ -169,21 +183,35 @@ async def test_real_backup_child_capture_and_parallel_stop(tmp_path_factory, pha
                     assert all(not task.done() for task in api.backup_workers._cancel_tasks)
             (barrier / "release").write_text("yes")
             if stop_source == "wait_escalate":
-                await until(lambda: not api.backup_workers.tasks)
-                assert api.backup_workers.query(operation_id)["phase"] == "cancelled"
+                started = loop.time()
+                await until(lambda: not workers.tasks)
+                assert workers.query(operation_id)["phase"] == "cancelled"
                 assert (barrier / "released").exists()
                 # Worker and provider have finished, but the parent retry cannot
                 # resume on wall time alone while MockClock remains frozen.
                 assert not stopping.done()
                 assert clock.monotonic() == 0
                 await clock.advance_and_drain(0.01)
+                started = loop.time()
                 await until(stopping.done)
                 assert clock.monotonic() == 0.01
+            started = loop.time()
             await finish_stop(stopping, clock)
             await stopping
-            assert api.backup_workers.query(operation_id)["phase"] == "cancelled"
+            assert workers.query(operation_id)["phase"] == "cancelled"
             assert (barrier / "released").exists()
-            assert not api.backup_workers.tasks
+            assert not workers.tasks
+    except Exception:
+        child = svc.children.get("companion_a")
+        evidence = {
+            **worker_evidence(workers, operation_id, started, process=process),
+            "expected_provider_phase": phase,
+            "provider_entered": marker.exists(),
+            "request_errors": errors,
+            "companion_alive": child.process.poll() is None if child else "未记录",
+        }
+        request.node.add_report_section("call", "backup checkpoint", repr(evidence))
+        raise
     finally:
         (barrier / "release").write_text("yes")
         if stopping is None:

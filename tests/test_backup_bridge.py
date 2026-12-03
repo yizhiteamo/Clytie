@@ -109,7 +109,7 @@ async def test_management_workers_stop_concurrently():
 
 async def test_real_worker_bridge_captures_and_seals_live_audit(tmp_path):
     from tests.test_backup_source import fictional
-    from tests.test_backup_workers import completed
+    from tests.test_backup_workers import completed_creation
 
     from clytie.backup.controller import CaptureBridge
     from clytie.backup.workers import BackupWorkers
@@ -124,12 +124,10 @@ async def test_real_worker_bridge_captures_and_seals_live_audit(tmp_path):
     workers = BackupWorkers(home, clock, capture_handler=CaptureBridge(supervisor))
     try:
         await workers.execute("create", {"scope": "instance"}, "d" * 32)
-        result = await completed(workers, "d" * 32)
+        evidence = await completed_creation(workers, "d" * 32)
+        assert audit.writer.status()["archive_bytes"] > 0, evidence
     finally:
         await workers.stop("cancel")
-    assert result["phase"] == "committed"
-    assert result["result"]["creation"] == "complete"
-    assert audit.writer.status()["archive_bytes"] > 0
 
 
 async def test_bridge_online_failure_cannot_select_offline(tmp_path):
@@ -232,24 +230,35 @@ async def test_controller_shutdown_creates_once_after_worker_cancel_drain(tmp_pa
         supervisor, workers, {"backup": {"schedule": {"catch_up": False}}}
     )
     await workers.stop("cancel")
-    for _ in range(2):
-        closing = asyncio.create_task(controller.shutdown())
-        try:
-            for _ in range(500):
-                if closing.done():
-                    break
-                await SystemClock().sleep(0.02)
-                clock.advance(0.02)
-            assert closing.done(), workers.io_control.budget.status()
-            await closing
-        finally:
-            if not closing.done():
-                workers.escalate()
-                closing.cancel()
-                await asyncio.gather(closing, return_exceptions=True)
-                # The shutdown backup was accepted after the original stop drain.
-                # Keep the original timeout failure, but settle this new worker too.
-                await workers._drain()
+
+    async def advance_worker_clock():
+        real = SystemClock()
+        last = real.monotonic()
+        while True:
+            await real.sleep(0.02)
+            now = real.monotonic()
+            clock.advance(now - last)
+            last = now
+
+    ticker = asyncio.create_task(advance_worker_clock())
+    try:
+        for _ in range(2):
+            closing = asyncio.create_task(controller.shutdown())
+            try:
+                done, _ = await asyncio.wait((closing,), timeout=60)
+                assert closing in done, workers.io_control.budget.status()
+                await closing
+            finally:
+                if not closing.done():
+                    workers.escalate()
+                    closing.cancel()
+                    await asyncio.gather(closing, return_exceptions=True)
+                    # This worker was accepted after the original stop drain.
+                    # Its budget clock must keep advancing until it actually exits.
+                    await workers._drain()
+    finally:
+        ticker.cancel()
+        await asyncio.gather(ticker, return_exceptions=True)
     rows = BackupStorage(home, clock).list()
     assert len(rows) == 1
     assert rows[0]["completeness"] == "complete"
@@ -292,7 +301,7 @@ def live_backup_workers(owner):
 async def test_worker_bridge_uses_live_provider_and_keeps_writes_responsive(online):  # noqa: F811
     import asyncio
 
-    from tests.test_backup_workers import completed
+    from tests.test_backup_workers import completed_creation
 
     owner, holder = online
     workers, sessions, calls = live_backup_workers(owner)
@@ -322,20 +331,19 @@ async def test_worker_bridge_uses_live_provider_and_keeps_writes_responsive(onli
     writer = asyncio.create_task(write())
     try:
         await workers.execute("create", {"scope": "instance"}, "f" * 32)
-        result = await completed(workers, "f" * 32)
+        evidence = await completed_creation(workers, "f" * 32)
     finally:
         if workers.tasks:
             await workers.stop("cancel")
         finished.set()
         await writer
-    assert result["result"]["creation"] == "complete"
-    assert calls == ["backup_capture"]
-    assert holder.plugin.phases == ["prepare", "capture", "materialize", "release"]
-    assert len(writes) > 2
-    assert set(write_threads) == {owner.storage_owner._thread.ident}
-    assert sessions
-    assert not workers.io_control.sessions[sessions[owner.cid]].endpoints
-    assert workers.io_control.budget.status()["charged"]["read"] > 0
+    assert calls == ["backup_capture"], evidence
+    assert holder.plugin.phases == ["prepare", "capture", "materialize", "release"], evidence
+    assert len(writes) > 2, evidence
+    assert set(write_threads) == {owner.storage_owner._thread.ident}, evidence
+    assert sessions, evidence
+    assert not workers.io_control.sessions[sessions[owner.cid]].endpoints, evidence
+    assert workers.io_control.budget.status()["charged"]["read"] > 0, evidence
 
 
 @pytest.mark.parametrize("source", ["database", "asset"])
@@ -346,13 +354,12 @@ async def test_cancel_during_live_copy_finishes_chat_and_releases_resources(
     import threading
 
     from tests.test_agent_placeholders import with_parts
-    from tests.test_backup_workers import completed
+    from tests.test_backup_workers import completed, worker_evidence
     from tests.test_storage_agent_lifecycle import inbound, private_home
 
     from clytie.backup import assets, capture, runtime_capture
     from clytie.backup.coordination import run_sync
     from clytie.clock import SystemClock
-    from clytie.plugin_host.support import timed
     from clytie.sdk.types import ImagePart
     from clytie.supervisor.companion import Companion
 
@@ -415,23 +422,43 @@ async def test_cancel_during_live_copy_finishes_chat_and_releases_resources(
             monkeypatch.setattr(assets, "io_read", read_block)
 
         await workers.execute("create", {"scope": "instance"}, operation)
-        await timed(entered.wait(), runtime.clock, 30)
-        process = workers.processes[operation]
+        started = loop.time()
+        process = workers.processes.get(operation)
+        worker = workers.tasks.get(operation)
+
+        def evidence():
+            return {
+                **worker_evidence(workers, operation, started, process=process),
+                "copy_source": source,
+                "copy_entered": entered.is_set(),
+            }
+
+        assert worker is not None and process is not None, evidence()
+        progress = asyncio.create_task(entered.wait())
+        try:
+            await asyncio.wait((progress, worker), timeout=30, return_when=asyncio.FIRST_COMPLETED)
+            assert entered.is_set() and not worker.done(), evidence()
+        finally:
+            progress.cancel()
+            await asyncio.gather(progress, return_exceptions=True)
         trace = await runtime.agent.receive(inbound(runtime))
-        assert (await workers.cancel(operation))["cancel_requested"]
+        assert (await workers.cancel(operation))["cancel_requested"], evidence()
         await runtime.agent.drain()
         record = await run_sync(ledger, ledger.get, "record", trace)
-        assert record["exec_status"] == "ok" and record["delivery_status"] == "sent"
+        assert record["exec_status"] == "ok" and record["delivery_status"] == "sent", evidence()
         resume.set()
-        result = await completed(workers, operation)
-        assert result["phase"] == "cancelled" and result["cancel_requested"]
-        assert process.returncode is not None and not workers.processes
-        assert views and all(view.closed and not view.resource_pending for view in views)
-        assert not workers.io_control.sessions[sessions[runtime.cid]].endpoints
-        assert workers.io_control.budget.status()["active"] is None
+        started = loop.time()
+        result = await completed(workers, operation, evidence_process=process)
+        assert result["phase"] == "cancelled" and result["cancel_requested"], evidence()
+        assert process.returncode is not None and not workers.processes, evidence()
+        assert views and all(view.closed and not view.resource_pending for view in views), (
+            evidence()
+        )
+        assert not workers.io_control.sessions[sessions[runtime.cid]].endpoints, evidence()
+        assert workers.io_control.budget.status()["active"] is None, evidence()
     finally:
         resume.set()
         if workers.tasks:
             await workers.stop("cancel")
         await runtime.stop()
-    assert not runtime.storage_owner._thread.is_alive()
+    assert not runtime.storage_owner._thread.is_alive(), evidence()

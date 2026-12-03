@@ -100,6 +100,51 @@ async def running_api(home):
         assert not status(home)["running"]
 
 
+@asynccontextmanager
+async def wait_for_home_processes(home, timeout):
+    from clytie.api.management_journal import executor_alive
+    from clytie.plugin_host.locking import _owner
+
+    from .test_supervisor_smoke import wait_until
+
+    locks = (home / "run/supervisor.lock", home / "companions/companion_a/ledger/.lock")
+    identities = []
+
+    def remember(*, required=True):
+        for path in locks:
+            try:
+                with path.open("rb") as stream:
+                    owner = _owner(stream.fileno())
+            except FileNotFoundError:
+                if required:
+                    raise
+                continue
+            identity = {"pid": owner.get("pid"), "started_at": owner.get("started_at")}
+            if not identity["pid"] or not identity["started_at"]:
+                if required:
+                    pytest.fail(f"No process identity published in {path.name}")
+                return False
+            if identity not in identities:
+                identities.append(identity)
+            if required:
+                assert not owner.get("released") and executor_alive(identity) is True, path
+        return True
+
+    try:
+        yield remember
+    finally:
+        # A failed startup or restart may have published a new owner since the last observation.
+        await wait_until(
+            lambda: (
+                not status(home)["running"]
+                and remember(required=False)
+                and all(executor_alive(identity) is False for identity in identities)
+            ),
+            SystemClock(),
+            timeout,
+        )
+
+
 async def test_first_plugin_enable_is_saved_and_survives_companion_restart(
     short_tmp_path, unused_tcp_port
 ):
@@ -112,7 +157,8 @@ async def test_first_plugin_enable_is_saved_and_survives_companion_restart(
     path = home / "companions/companion_a/companion.yaml"
     assert "echo-tool" not in yaml.safe_load(path.read_bytes())["plugins"]
     route = "/api/v1/companions/companion_a"
-    async with running_api(home) as client:
+    async with wait_for_home_processes(home, 30) as remember, running_api(home) as client:
+        remember()
         plan = await client.request(
             "POST", route + "/plugins/plan", json={"op": "enable", "target": "echo-tool"}
         )
@@ -132,6 +178,7 @@ async def test_first_plugin_enable_is_saved_and_survives_companion_restart(
         restart = await client.request("POST", route + "/restart", json={"confirm": True})
         assert restart.status == 200, restart.json
         await wait_running(client, SystemClock())
+        remember()
         plugins = await client.request("GET", route + "/plugins")
         assert plugins.status == 200, plugins.json
         assert any(p["id"] == "echo-tool" and p["enabled"] for p in plugins.json["result"])
@@ -259,7 +306,6 @@ async def test_real_foreground_survives_all_default_ports_occupied(tmp_path):
     home = tmp_path / "fictional-home"
     shutil.copytree(ROOT / "examples/home", home)
     blockers = []
-    front = None
     clock = SystemClock()
     try:
         for port in range(8765, 8775):
@@ -273,29 +319,32 @@ async def test_real_foreground_survives_all_default_ports_occupied(tmp_path):
                 blockers.append(sock)
         executable, env = python_process()
         env.pop("CLYTIE_HOME", None)
-        with (tmp_path / "frontend.txt").open("wb") as output:
-            front = subprocess.Popen(
-                [executable, "-m", "clytie", "supervisor", "start", "--home", str(home)],
-                stdin=subprocess.DEVNULL,
-                stdout=output,
-                stderr=output,
-                env=env,
-                **creation(),
-            )
-            await wait_until(
-                lambda: any(
-                    row["state"] == "running"
-                    for row in read(home / "run/health.json", {}).get("companions", {}).values()
-                ),
-                clock,
-            )
-            assert front.poll() is None
-            assert read(home / "run/health.json")["api_port"] is None
-            assert "api_bind_failed" in (tmp_path / "frontend.txt").read_text(encoding="utf-8")
+        async with wait_for_home_processes(home, 130) as remember:
+            with (tmp_path / "frontend.txt").open("wb") as output:
+                front = subprocess.Popen(
+                    [executable, "-m", "clytie", "supervisor", "start", "--home", str(home)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=output,
+                    stderr=output,
+                    env=env,
+                    **creation(),
+                )
+            try:
+                await wait_until(
+                    lambda: any(
+                        row["state"] == "running"
+                        for row in read(home / "run/health.json", {}).get("companions", {}).values()
+                    ),
+                    clock,
+                )
+                remember()
+                assert front.poll() is None
+                assert read(home / "run/health.json")["api_port"] is None
+                assert "api_bind_failed" in (tmp_path / "frontend.txt").read_text(encoding="utf-8")
+            finally:
+                if front.poll() is None:
+                    front.kill()
+                await asyncio.to_thread(front.wait)
     finally:
-        if front is not None and front.poll() is None:
-            front.kill()
-            await asyncio.to_thread(front.wait)
-            await wait_until(lambda: not status(home)["running"], clock, 130)
         for sock in blockers:
             sock.close()

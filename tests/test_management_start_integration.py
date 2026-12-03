@@ -17,7 +17,13 @@ from clytie.supervisor.common import read
 from clytie.supervisor.processes import ProcessLauncher
 from clytie.supervisor.service import Supervisor
 
-from .management_integration_helpers import BarrierLauncher, arguments, home_with_importer, until
+from .management_integration_helpers import (
+    BarrierLauncher,
+    arguments,
+    entered_pid,
+    home_with_importer,
+    until,
+)
 
 
 def memory_owner(home):
@@ -43,8 +49,7 @@ async def test_real_start_and_management_both_lock_orders(tmp_path, first):
             call = asyncio.create_task(
                 workers.execute("companion_a", "import/plan", arguments(source), key)
             )
-            await until(lambda: (source.parent / "entered").exists())
-            worker_pid = int((source.parent / "entered").read_text().strip())
+            worker_pid = await entered_pid(source)
             assert worker_pid != os.getpid()
             assert memory_owner(home)["pid"] == worker_pid
             await svc.start()
