@@ -31,6 +31,11 @@ from .ledger import MEDIA_INDEX, SCHEMA_VERSION, Ledger, LedgerError
 PROTECTED = {".lock", ".migration.json"}
 
 
+async def migrate_material_images(db, cancel):
+    cancel.raise_if_cancelled()
+    db.execute("UPDATE invocation SET data=json_set(data,'$.material_first_frames',json('[]'))")
+
+
 async def migrate_transcripts(db, cancel):
     cancel.raise_if_cancelled()
     db.execute(
@@ -243,6 +248,7 @@ class LedgerRuntime:
                 2: migrate_dialogue,
                 3: migrate_inbound_media,
                 4: migrate_transcripts,
+                5: migrate_material_images,
                 **(migrations or {}),
             },
             retention_days,

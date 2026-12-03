@@ -29,8 +29,11 @@ class WebTool:
                 material = await self.plugin.backend.search(
                     args["query"], args.get("recent_days"), args.get("max_results", 5)
                 )
+                content = material.text
             else:
-                material = await fetch(self.plugin.ctx, args["url"])
+                material, found = await fetch(self.plugin.ctx, args["url"])
+                count = len(material.images)
+                content = f"页面中找到 {found} 张图，随资料附上 {count} 张，没取到 {found - count} 张。\n{material.text}"
         except WebError as exc:
             return ToolResult(
                 call_id=args["call_id"],
@@ -41,7 +44,7 @@ class WebTool:
             )
         cancel.raise_if_cancelled()
         return ToolResult(
-            call_id=args["call_id"], status="ok", content=material.text, material=material, data={}
+            call_id=args["call_id"], status="ok", content=content, material=material, data={}
         )
 
 

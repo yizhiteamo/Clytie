@@ -5,6 +5,7 @@ import pytest
 
 from clytie.api.management_journal import gate
 from clytie.backup.runtime_capture import capture_companion
+from clytie.kernel.ledger import SCHEMA_VERSION
 from clytie.kernel.migration import LedgerRuntime
 from clytie.plugin_host import PluginHost
 from clytie.sdk.testing import MockClock
@@ -33,7 +34,7 @@ async def test_online_capture_uses_existing_owners_and_returns_group_evidence(co
     assert result["group"] == "memory_ledger_progress"
     assert result["epoch"] == "test"
     assert result["members"]["memory"]["schema_version"] == 2
-    assert result["members"]["ledger"]["schema_version"] == 4
+    assert result["members"]["ledger"]["schema_version"] == SCHEMA_VERSION
     assert result["requires_groups"] == ["configuration", "plugins", "assets", "management"]
     for member in result["members"].values():
         assert len(member["sha256"]) == 64

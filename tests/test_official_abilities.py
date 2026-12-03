@@ -27,7 +27,7 @@ def test_official_tool_and_behavior_abilities():
         data = manifests[plugin_id].data
         tools = data["contributes"]["tools"]
         assert {tool["name"]: tool["ability"]["name"] for tool in tools} == names
-        floor = "0.29" if plugin_id == "image-gen" else "0.28"
+        floor = {"image-gen": "0.29", "web-tools": "0.31"}.get(plugin_id, "0.28")
         assert data["requires"]["sdk"] == f">={floor},<1.0"
     proactive = manifests["proactive-chat"].data
     assert proactive["ability"]["name"] == "主动聊天"

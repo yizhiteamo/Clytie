@@ -20,6 +20,17 @@ def ledger_references(table, value, *, details=None):
                 if part.get("asset") is not None:
                     ref(part["asset"])
 
+    def tool_result(result, *, include_material):
+        if result is None:
+            return
+        for row in result.get("assets", ()):
+            ref(row)
+        material = result.get("material") if include_material else None
+        if material is not None:
+            for row in material.get("images", ()):
+                # As with inbound media, verified MIME can differ from the first registration.
+                found.add(AssetRef.model_validate(row).asset_id)
+
     try:
         if table == "inbound_media":
             if value["status"] == "ok":
@@ -42,15 +53,10 @@ def ledger_references(table, value, *, details=None):
                 if not isinstance(asset_id, str) or not re.fullmatch(r"[0-9a-f]{64}", asset_id):
                     raise ValueError
                 found.add(asset_id)
-            result = value.get("result") if table == "invocation" else None
-            if result is not None:
-                for row in result.get("assets", ()):
-                    ref(row)
+            if table == "invocation":
+                tool_result(value.get("result"), include_material=True)
         elif table == "audit" and value.get("kind") == "late_result":
-            result = value.get("content")
-            if result is not None:
-                for row in result.get("assets", ()):
-                    ref(row)
+            tool_result(value.get("content"), include_material=False)
         return found
     except (AttributeError, TypeError, ValueError) as exc:
         raise ValueError("asset_reference_invalid") from exc

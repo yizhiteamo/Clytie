@@ -30,6 +30,27 @@ def test_retained_invocation_asset_ids_survive_content_retention():
     }
 
 
+def test_material_images_supply_temporary_invocation_dependencies():
+    ref = dict(asset_id="a" * 64, media_type="image/png", size=3, origin="fictional")
+    product = {**ref, "asset_id": "b" * 64}
+    data = {"assets": [product], "material": {"images": [ref]}, "data": {"images": [ref]}}
+    details = []
+    value = {"result": data}
+    assert ledger_references("invocation", value, details=details) == {
+        ref["asset_id"],
+        product["asset_id"],
+    }
+    # Verified image metadata describes the bytes even when another source registered them first.
+    assert [item.asset_id for item in details] == [product["asset_id"]]
+    assert ledger_references("invocation", {"result": None}) == set()
+    assert ledger_references("audit", {"kind": "late_result", "content": data}) == {
+        product["asset_id"]
+    }
+    data["material"]["images"][0] = {"asset_id": ref["asset_id"]}
+    with pytest.raises(ValueError, match="asset_reference_invalid"):
+        ledger_references("invocation", value)
+
+
 def test_late_tool_result_is_structured_but_arbitrary_audit_content_is_not():
     ref = dict(asset_id="a" * 64, media_type="text/plain", size=3, origin="fake")
     value = {"kind": "late_result", "content": {"assets": [ref]}}

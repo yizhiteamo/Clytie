@@ -295,7 +295,8 @@
       "id": "web-tools",
       "name": "web-tools",
       "permissions": [
-        "network.public"
+        "network.public",
+        "assets.write"
       ],
       "release_notes": null,
       "signature": null,
@@ -303,8 +304,8 @@
         "kind": "official",
         "url": null
       },
-      "summary": "搜索公开来源并提取网页正文",
-      "version": "0.1.0"
+      "summary": "搜索公开来源并阅读网页图文",
+      "version": "0.2.0"
     }
   ],
   "schema_version": 1

@@ -445,11 +445,14 @@ class Material(SDKModel):
     url: str | None = Field(default=None, min_length=1)
     published_at: str | None = None
     sources: FrozenList[MaterialSource] | None = Field(default=None, min_length=1, max_length=10)
+    images: FrozenList[AssetRef] = Field(default_factory=FrozenList, max_length=20)
 
     @model_validator(mode="after")
     def check_sources(self):
         if (self.url is None) == (self.sources is None):
             raise ValueError("material requires exactly one of url and sources")
+        if self.images and self.url is None:
+            raise ValueError("material images require a single source URL")
         return self
 
 
