@@ -66,6 +66,7 @@
 | `tasks` | 否 | 任务取消、截止时间与并发设置，子字段见下 |
 | `ledger` | 否 | 账本内容保留设置，子字段见下 |
 | `task_reactions` | 否 | 任务状态回应设置（kernel-spec §13.5），子字段见下 |
+| `speech` | 否 | 说话设置（speech-style-spec §3.3，B16），子字段见下 |
 
 **A3.2 新配置**（按 `agent-spec.md` 第 14 节同步）：
 
@@ -103,6 +104,7 @@
 | `task_reactions.emojis` | `{accepted, running, done, failed}` | 👌、⏳、✅、❌ | 各为非空字符串，由平台插件映射为平台表情 |
 | `task_reactions.min_interval_seconds` | 整数 | 2 | 0–30 |
 | `proactive.tools` | `{工具名: {daily: 整数}}` | 空（主动开口不用能力） | 工具名必须是已装配的能力工具，不能以 `core_` 开头；`daily` 1–200（proactive-spec §4，SDK 0.18） |
+| `speech.casual` | 布尔 | `true` | 设为 `false` 时固定开头中没有说话规则（speech-style-spec §3.3，B16） |
 
 实例 `limits.max_task_seconds` 见第 2 节。
 
