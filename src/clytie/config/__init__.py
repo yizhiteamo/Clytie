@@ -859,6 +859,7 @@ def load_home(
             "boundary",
             "context",
             "audio",
+            "speech",
             "memory",
             "delivery",
             "tasks",

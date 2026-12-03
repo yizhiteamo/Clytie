@@ -474,6 +474,13 @@
       },
       "additionalProperties": false
     },
+    "speech": {
+      "type": "object",
+      "properties": {
+        "casual": {"type": "boolean", "default": true}
+      },
+      "additionalProperties": false
+    },
     "audio": {
       "type": "object",
       "properties": {
