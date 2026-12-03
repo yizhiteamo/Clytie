@@ -1,12 +1,19 @@
 """Host-only verification for images returned with single-source material."""
 
+from contextvars import ContextVar
 from functools import partial
 
 from pydantic import Field
 
+from clytie.sdk import Cancelled
 from clytie.sdk.types import ToolResult
 
 from .invocations import current_writes
+from .support import timed
+
+# The kernel may cap a tool or reuse an earlier task deadline.
+tool_deadline = ContextVar("tool_deadline", default=None)
+RESULT_RESERVE_S = 1
 
 
 class HostedToolResult(ToolResult):
@@ -34,32 +41,52 @@ def inspect_image(store, cid, ref, limit):
     return normalize_image(store.read_resolved(resolved), limit, flatten_apng=True)
 
 
-async def verify_material(host, runtime, frame, result):
+async def verify_material(host, runtime, frame, result, deadline):
     sources = result.material.images
     writes = current_writes(runtime.companion_id, runtime.manifest.id)
     if frame is None or writes is None or any(writes.get(ref.asset_id) != ref for ref in sources):
         raise ValueError("invalid_material_image_source")
-    frame.check()
+    kernel_deadline = tool_deadline.get()
+    if kernel_deadline is not None:
+        deadline = min(deadline, kernel_deadline)
+    deadline -= RESULT_RESERVE_S
     fetcher = host.material_image_fetcher(frame.cid)
     store = host.asset_store
     refs, first_frames = [], []
     for ref in sources:
         try:
+            frame.check()
+            remaining = deadline - host.clock.monotonic()
+            if remaining <= 0:
+                break
             inspect = partial(inspect_image, store, frame.cid, ref, fetcher.max_bytes)
-            # The kernel's tool deadline covers both the slot wait and the decoder.
-            image = await fetcher.inspect_outgoing(inspect, frame.call.cancel, timeout_s=None)
+            image = await fetcher.inspect_outgoing(inspect, frame.call.cancel, timeout_s=remaining)
             if image.first_frame:
-                ref = await store.put(
-                    frame.cid, image.data, image.media_type, "material_image", inbound_only=True
+                remaining = deadline - host.clock.monotonic()
+                if remaining <= 0:
+                    break
+                ref = await timed(
+                    store.put(
+                        frame.cid, image.data, image.media_type, "material_image", inbound_only=True
+                    ),
+                    host.clock,
+                    remaining,
                 )
+            frame.check()
             refs.append(ref.model_copy(update={"media_type": image.media_type}))
             first_frames.append(image.first_frame)
+        except Cancelled:
+            if frame.call.cancel.reason != "deadline":
+                raise
+            break
+        except TimeoutError:
+            break
         except Exception:
             # A corrupt or unavailable image does not invalidate the page's text.
             continue
-        finally:
-            frame.check()
 
+    if frame.call.cancel.reason != "deadline":
+        frame.check()
     rejected = len(sources) - len(refs)
     content = result.content
     if rejected:

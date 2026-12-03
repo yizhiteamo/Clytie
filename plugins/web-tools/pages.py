@@ -353,6 +353,7 @@ async def get_page(ctx, url, maximum, timeout):
 
 
 async def fetch(ctx, url, *, metadata=False):
+    read_deadline = ctx.clock.monotonic() + 30
     if not valid_url(url):
         raise WebError("blocked_address")
     maximum = 512 * 1024 if metadata else 3 * 1024 * 1024
@@ -409,11 +410,16 @@ async def fetch(ctx, url, *, metadata=False):
     if not text.strip() and not urls:
         raise WebError("empty")
     maximum = ctx.config.get("read_url", {}).get("max_images", 4)
-    images = await download_images(ctx, urls[:maximum])
-    return Material(
-        title=title,
-        url=final_url,
-        text=text.strip() or "网页中只有图片。",
-        published_at=published,
-        images=images,
-    ), len(urls)
+    candidates = urls[:maximum]
+    images = await download_images(ctx, candidates, read_deadline)
+    return (
+        Material(
+            title=title,
+            url=final_url,
+            text=text.strip() or "网页中只有图片。",
+            published_at=published,
+            images=images,
+        ),
+        len(urls),
+        len(candidates),
+    )

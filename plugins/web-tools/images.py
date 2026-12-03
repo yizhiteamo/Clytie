@@ -42,10 +42,13 @@ def media_type(data):
     return None
 
 
-async def download_images(ctx, urls):
+async def download_images(ctx, urls, read_deadline):
     if not urls:
         return []
-    deadline = ctx.clock.monotonic() + 15
+    started = ctx.clock.monotonic()
+    deadline = min(read_deadline, started + 15)
+    if deadline <= started:
+        return []
     slots = asyncio.Semaphore(4)
 
     async def download(url):
@@ -73,10 +76,15 @@ async def download_images(ctx, urls):
             return None
 
     tasks = [asyncio.create_task(download(url)) for url in urls]
+    downloads = asyncio.gather(*tasks)
+    timer = asyncio.create_task(ctx.clock.sleep(deadline - started))
     try:
-        return [ref for ref in await asyncio.gather(*tasks) if ref]
+        # Include queueing and asset writes in the same budget as the HTTP requests.
+        await asyncio.wait((downloads, timer), return_when=asyncio.FIRST_COMPLETED)
+        return [ref for task in tasks if task.done() and (ref := task.result())]
     finally:
+        timer.cancel()
         for task in tasks:
             if not task.done():
                 task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(timer, downloads, *tasks, return_exceptions=True)

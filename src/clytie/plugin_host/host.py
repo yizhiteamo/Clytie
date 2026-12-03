@@ -1124,6 +1124,8 @@ class PluginHost(MigrationMixin):
                     audio, *options = args
                     result = function(audio, **transcriber_options(runtime.manifest, *options))
                 else:
+                    if point == "tool" and method == "execute":
+                        started = self.clock.monotonic()
                     result = function(*args)
                 if (
                     point == "memory.importer"
@@ -1169,7 +1171,8 @@ class PluginHost(MigrationMixin):
                         from .material_images import verify_material
 
                         frame = current_frame(runtime.companion_id, runtime.manifest.id)
-                        result = await verify_material(self, runtime, frame, result)
+                        deadline = started + registration.declaration.get("timeout_s", 600)
+                        result = await verify_material(self, runtime, frame, result, deadline)
                 if isinstance(
                     result, ReactOnly
                 ) and "message.react" not in runtime.manifest.data.get("permissions", ()):

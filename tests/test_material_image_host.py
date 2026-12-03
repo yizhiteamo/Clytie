@@ -180,28 +180,47 @@ async def test_only_public_image_get_uses_vision_download_limit(tmp_path):
         await h.close()
 
 
-async def test_tool_deadline_cancel_during_decode_releases_no_result(tmp_path):
+@pytest.mark.parametrize("reason", ["deadline", "user", "shutdown"])
+async def test_decode_deadline_preserves_page_but_external_cancel_discards_it(
+    tmp_path, monkeypatch, reason
+):
     h, reader, _ = await setup_host(tmp_path)
     fetcher = h.material_image_fetcher("companion_a")
     started = asyncio.Event()
     cancel = CancelToken()
+    inspect = fetcher.inspect_outgoing
+    calls = 0
+
+    async def inspect_or_queue(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return await inspect(*args, **kwargs)
+        async with fetcher.slots, fetcher.slots:
+            started.set()
+            return await inspect(*args, **kwargs)
 
     async def execute(plan, inv, cancel):
-        ref = await reader.ctx.asset_writer.put(image_bytes(), "image/png", "tool")
-        started.set()
-        return page(plan, [ref])
+        refs = [
+            await reader.ctx.asset_writer.put(image_bytes(size=(width, 1)), "image/png", "tool")
+            for width in (1, 2, 3)
+        ]
+        return page(plan, refs)
 
     reader.run_tool = execute
     try:
-        async with fetcher.slots, fetcher.slots:
-            pending = asyncio.create_task(invoke(h, cancel=cancel))
-            await started.wait()
-            await h.clock.drain()
-            assert not pending.done()
-            cancel.cancel("deadline")
-            result = await pending
+        monkeypatch.setattr(fetcher, "inspect_outgoing", inspect_or_queue)
+        pending = asyncio.create_task(invoke(h, cancel=cancel))
+        await started.wait()
+        await h.clock.drain()
+        assert not pending.done()
+        cancel.cancel(reason)
+        result = await pending
+        if reason == "deadline":
+            assert result.status == "ok" and result.material.text == "page text"
+            assert len(result.material.images) == 1 and "有 2 张图没能加载" in result.content
+        else:
             assert result.status == "cancelled" and not result.material
-            assert result.error.code == "deadline"
     finally:
         await h.close()
 

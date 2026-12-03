@@ -31,9 +31,12 @@ class WebTool:
                 )
                 content = material.text
             else:
-                material, found = await fetch(self.plugin.ctx, args["url"])
+                material, found, attempted = await fetch(self.plugin.ctx, args["url"])
                 count = len(material.images)
-                content = f"页面中找到 {found} 张图，随资料附上 {count} 张，没取到 {found - count} 张。\n{material.text}"
+                content = (
+                    f"页面中找到 {found} 张图，随资料附上 {count} 张，"
+                    f"超出上限没取 {found - attempted} 张，有 {attempted - count} 张图没能加载（下载失败）。\n{material.text}"
+                )
         except WebError as exc:
             return ToolResult(
                 call_id=args["call_id"],

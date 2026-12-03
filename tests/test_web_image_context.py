@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 
 from clytie.agent.context import message
@@ -173,6 +175,41 @@ async def test_read_result_appends_images_once_or_reports_model_limit(
             if r.get("result", {}).get("material")
         )
         assert material["url"] == "https://page.example/report"
+    finally:
+        await finish(agent)
+
+
+async def test_queued_web_image_returns_page_before_kernel_deadline(tmp_path, monkeypatch):
+    agent, _, model = await make_agent(
+        tmp_path,
+        tool_round("read_url", {"url": ARTICLE["url"]}),
+        changes={"permissions": {"owner": ["*"]}},
+    )
+    waiting = asyncio.Event()
+    fetcher = agent.image_fetcher
+    inspect = fetcher.inspect_outgoing
+
+    async def observe(*args, **kwargs):
+        waiting.set()
+        return await inspect(*args, **kwargs)
+
+    try:
+        await start_web_reader(agent, monkeypatch)
+        # The effective kernel deadline can be shorter than the manifest's 35 s.
+        agent.kernel.max_task_seconds = 8
+        monkeypatch.setattr(fetcher, "inspect_outgoing", observe)
+        async with fetcher.slots, fetcher.slots:
+            await agent.receive(event(agent))
+            await waiting.wait()
+            await agent.clock.advance_and_drain(7)
+            await agent.drain()
+        (row,) = agent.ledger.rows("invocation")
+        assert (
+            row["status"] == "ok" and row["result"]["material"]["text"] == "Fictional test article."
+        )
+        assert not row["result"]["material"]["images"]
+        tool = next(m for m in model.requests[-1].messages if m.role == "tool")
+        assert "有 1 张图没能加载" in text_parts(tool.parts)
     finally:
         await finish(agent)
 

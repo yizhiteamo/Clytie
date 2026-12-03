@@ -220,7 +220,7 @@ async def test_redirected_article_images_keep_order_and_filter_decorations(site)
     assert result.material.text.count("migrating birds") == 4
     assert [ref.asset_id for ref in result.material.images] == images
     assert len(calls) == 6 and "找到 4 张" in result.content
-    assert "附上 4 张" in result.content and "没取到 0 张" in result.content
+    assert "附上 4 张" in result.content and "有 0 张图没能加载" in result.content
 
 
 @pytest.mark.parametrize(
@@ -337,7 +337,8 @@ async def test_max_images_counts_every_candidate(site, maximum, expected):
     result = await read(maximum=maximum)
     assert len(result.material.images) == expected and len(calls) == 1 + expected
     assert "找到 22 张" in result.content and f"附上 {expected} 张" in result.content
-    assert f"没取到 {22 - expected} 张" in result.content
+    assert f"超出上限没取 {22 - expected} 张" in result.content
+    assert "有 0 张图没能加载" in result.content
 
 
 async def test_failed_downloads_leave_text_and_other_images(site):
@@ -351,7 +352,7 @@ async def test_failed_downloads_leave_text_and_other_images(site):
     paths["/large"] = web.Response(body=picture() + bytes(2048))
     result = await read()
     assert result.status == "ok" and len(result.material.images) == 1
-    assert result.material.text == "样文" and "没取到 3 张" in result.content
+    assert result.material.text == "样文" and "有 3 张图没能加载（下载失败）" in result.content
     assert blocked == ["http://127.0.0.1/denied"]
     assert all(opts["timeout_s"] == 10 and "max_bytes" not in opts for _, opts in calls[1:])
     assert all(
@@ -361,13 +362,19 @@ async def test_failed_downloads_leave_text_and_other_images(site):
     )
 
 
+@pytest.mark.parametrize("page_seconds", [0, 19])
 @pytest.mark.parametrize("first_batch_succeeds", [False, True])
-async def test_image_downloads_share_four_slots_and_fifteen_seconds(site, first_batch_succeeds):
+async def test_image_downloads_share_four_slots_and_fifteen_seconds(
+    site, first_batch_succeeds, page_seconds
+):
     paths, calls, _, read = site
     clock = MockClock()
-    paths["/post"] = html(
-        "<main>图集" + "".join(f'<img src="/i{n}">' for n in range(12)) + "</main>"
-    )
+
+    async def article(request):
+        clock.advance(page_seconds)
+        return html("<main>图集" + "".join(f'<img src="/i{n}">' for n in range(12)) + "</main>")
+
+    paths["/post"] = article
     started = [asyncio.Event(), asyncio.Event()]
     release = [asyncio.Event(), asyncio.Event()]
     seen = []
@@ -393,7 +400,8 @@ async def test_image_downloads_share_four_slots_and_fifteen_seconds(site, first_
             release[0].set()
         await started[1].wait()
         assert len(calls) == 9
-        clock.advance(15 - elapsed)
+        budget = min(15, 30 - page_seconds)
+        clock.advance(budget - elapsed)
         result = await task
     finally:
         for event in release:
@@ -401,6 +409,7 @@ async def test_image_downloads_share_four_slots_and_fifteen_seconds(site, first_
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
     expected = 4 if first_batch_succeeds else 0
-    assert [options["timeout_s"] for _, options in calls[1:]] == [10] * 4 + [15 - elapsed] * 4
-    assert result.status == "ok" and len(result.material.images) == expected
-    assert f"没取到 {12 - expected} 张" in result.content
+    assert [options["timeout_s"] for _, options in calls[1:]] == [10] * 4 + [budget - elapsed] * 4
+    assert result.status == "ok" and result.material.text == "图集"
+    assert len(result.material.images) == expected
+    assert f"有 {12 - expected} 张图没能加载（下载失败）" in result.content

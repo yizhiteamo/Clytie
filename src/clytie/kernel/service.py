@@ -7,7 +7,7 @@ from contextvars import ContextVar
 from datetime import datetime, timedelta
 
 from clytie.backup.coordination import run_sync
-from clytie.plugin_host.material_images import HostedToolResult
+from clytie.plugin_host.material_images import HostedToolResult, tool_deadline
 from clytie.plugin_host.support import HostLog
 from clytie.sdk import CancelToken
 from clytie.sdk.types import BusEvent, Denial, Invocation, TaskSummary, ToolResult
@@ -356,7 +356,12 @@ class Kernel:
         state["executing"] = True
 
         async def execute_capability():
-            result = await capability.execute(plan, invocation, token.child())
+            remaining = (deadline_at - self.clock.now()).total_seconds()
+            binding = tool_deadline.set(self.clock.monotonic() + remaining)
+            try:
+                result = await capability.execute(plan, invocation, token.child())
+            finally:
+                tool_deadline.reset(binding)
             if light and result.assets:
                 return ToolResult(
                     call_id=call.call_id,
@@ -367,15 +372,15 @@ class Kernel:
                 )
             return result
 
-        with record_scope(trace):
-            task = asyncio.create_task(execute_capability())
-        self.tasks[trace] = task
         deadline_at = (
             datetime.fromisoformat(r["deadline"])
             if r["deadline"]
             else datetime.fromisoformat(inv["claimed_at"])
             + timedelta(seconds=min(seconds, self.max_task_seconds))
         )
+        with record_scope(trace):
+            task = asyncio.create_task(execute_capability())
+        self.tasks[trace] = task
         deadline = asyncio.create_task(self.clock.sleep_until(deadline_at))
         cancelled = asyncio.create_task(token.wait())
         settled = False
