@@ -26,6 +26,7 @@ from clytie.kernel.service import record_scope
 from clytie.kernel.task_card import render_task_card
 from clytie.memory.context import MEMORY_TOOLS
 from clytie.plugin_host.invocations import Frame
+from clytie.plugin_host.material_images import HostedToolResult
 from clytie.plugin_host.memory import bind_scene
 from clytie.plugin_host.registry import requires_sdk_at_least
 from clytie.sdk import CancelToken, ProactiveSubmission
@@ -52,10 +53,10 @@ from .addressed import ConversationMessages
 from .appearance import VIEW, Appearance, load_appearance, reference_message, self_check
 from .audio import VoiceIntake
 from .context import Context, message
-from .image_context import ImageContext, view_tool
+from .image_context import ImageContext, Slot, view_tool, web_message, web_slots
 from .image_inputs import InvalidImageInput, resolve_image_inputs
 from .judgment import AttentionJudgments
-from .materials import NOTICE, RECALL, Materials
+from .materials import NOTICE, RECALL, Materials, source_host
 from .persona import Persona
 from .plugin_models import PluginModels
 from .policy import CATEGORIES, Boundary, Outbound, Protection, fast_cancel, text_parts
@@ -119,6 +120,16 @@ class ReplyContext:
     reply_refs: dict
     messages: list[ChatMessage] = field(default_factory=list)
     prompt_task_ack: bool = False
+    pending_web: dict[int, tuple[list[Slot], bool]] = field(default_factory=dict)
+    web_messages: dict[int, list[Slot]] = field(default_factory=dict)
+
+    def add_web_images(self, tool_message, invocation_id, host, assets, first_frames):
+        fresh = invocation_id not in self.images.web_reads
+        if fresh:
+            self.images.web_reads[invocation_id] = web_slots(
+                invocation_id, host, assets, first_frames
+            )
+        self.pending_web[id(tool_message)] = (self.images.web_reads[invocation_id], fresh)
 
     def model_messages(self):
         if not self.prompt_task_ack:
@@ -134,23 +145,70 @@ class ReplyContext:
         return messages
 
     def render_images(self, limit, selected_refs):
-        # Only explicit image selections can change the initial prefix. Preserve
-        # tool exchanges and replace their supplemental images within the new budget.
-        history = [m for m in self.messages[len(self.source) :] if m.role != "user"]
+        # Picks and web reads can displace older images. Keep each previous
+        # web supplement at its original position beside its tool exchange.
+        history = self.messages[len(self.source) :]
         prefix = list(self.source)
         had_attachments = bool(self.images.attached)
         self.images.limit = limit - len(selected_refs)
         outgoing_pick = self.images.apply(prefix, main_reply=True)
         self.images.limit = limit
-        if had_attachments:
+        if had_attachments or (self.messages and self.pending_web):
             # Keep first-round state. A first-ever attachment (an outgoing
             # image picked by the model) introduces the image safety reminder.
             prefix[-1] = self.messages[len(self.source) - 1]
-        self.messages = [*prefix, *history]
+        self.messages = [*prefix, *self._tool_history(history)]
         if outgoing_pick is not None:
             self.messages.append(outgoing_pick)
         if selected_refs:
             self.messages.append(reference_message(selected_refs))
+
+    def _tool_history(self, history):
+        rendered = []
+        previous_web = self.web_messages
+        self.web_messages = {}
+
+        def append_web(slots):
+            m = web_message(slots, self.images)
+            rendered.append(m)
+            self.web_messages[id(m)] = slots
+
+        for m in history:
+            if id(m) in previous_web:
+                append_web(previous_web[id(m)])
+            elif id(m) in self.pending_web:
+                slots, _ = self.pending_web[id(m)]
+                attached = [
+                    str(self.images.numbers[s.key]) for s in slots if s.key in self.images.attached
+                ]
+                note = (
+                    f"本轮附上了网页中的 {len(attached)} 张图："
+                    + "、".join("#" + n for n in attached)
+                    if attached
+                    else "本轮图片名额已满，网页图片保留编号。"
+                )
+                rendered.append(m.model_copy(update={"parts": [*m.parts, TextPart(text=note)]}))
+            elif m.role != "user":
+                rendered.append(m)
+        for slots, fresh in self.pending_web.values():
+            if fresh:
+                append_web(slots)
+        self.pending_web.clear()
+        retained = {}
+        for key in self.images.picked:
+            slot = self.images.slots[key]
+            if (
+                slot.web_host
+                and key in self.images.attached
+                and key[0] not in self.images.web_reads
+            ):
+                retained.setdefault(key[0], []).append(slot)
+        shown = {slot.key for group in self.web_messages.values() for slot in group}
+        for group in retained.values():
+            missing = [slot for slot in group if slot.key not in shown]
+            if missing:
+                append_web(missing)
+        return rendered
 
 
 def invalid_argument_location(schema, error):
@@ -206,6 +264,7 @@ class Capability:
         self.material_budget = material_budget
         self.image_reader, self.image_frame = image_reader, image_frame
         self.images = FrozenList()
+        self.prepared_assets = {}
 
     def idempotency_key(self, call, inv):
         with bind_scene(inv.conversation.scene, inv.conversation.conversation_id):
@@ -226,6 +285,7 @@ class Capability:
             inv,
             method="prepare",
             image_frame=self.image_frame,
+            prepared_assets=self.prepared_assets,
             scene=inv.conversation.scene,
             conversation_id=inv.conversation.conversation_id,
         )
@@ -243,17 +303,44 @@ class Capability:
             cancel,
             method="execute",
             image_frame=self.image_frame,
+            prepared_assets=self.prepared_assets,
             scene=inv.conversation.scene,
             conversation_id=inv.conversation.conversation_id,
         )
         material = result.material
-        if material and material.url and len(material.text) > self.material_budget:
+        if (
+            material
+            and material.url
+            and material.text
+            and max(len(result.content), len(material.text)) > self.material_budget
+        ):
             marker = "[已截断]"
-            text = material.text[: max(0, self.material_budget - len(marker))] + marker
+            prefix, found, suffix = result.content.partition(material.text)
+            if not found:
+                prefix = ""
+                # A tool may supply a summary separately from the page text.
+                # The host appended its verification result on the last line.
+                suffix = (
+                    "\n" + result.content.rsplit("\n", 1)[-1]
+                    if isinstance(result, HostedToolResult) and result.rejected_images
+                    else ""
+                )
+            budget = self.material_budget
+            suffix = suffix[-budget:] if budget else ""
+            prefix = prefix[: max(0, budget - len(suffix) - len(marker))]
+            available = budget - len(prefix) - len(suffix)
+            text = material.text
+            retained = (
+                text
+                if len(text) <= budget
+                else text[: max(0, budget - len(marker))] + marker[:budget]
+            )
+            if len(text) > available:
+                text = text[: max(0, available - len(marker))] + marker[:available]
             result = result.model_copy(
                 update={
-                    "material": material.model_copy(update={"text": text}),
-                    "content": text,
+                    "material": material.model_copy(update={"text": retained}),
+                    "content": prefix + text + suffix,
                 }
             )
         return result
@@ -1583,8 +1670,9 @@ class Agent:
             snapshot.render_images(limit, ())
         else:
             images = snapshot.images
-            if images.next_picks or selected_refs:
-                images.picked = images.next_picks
+            if images.next_picks or selected_refs or snapshot.pending_web:
+                if images.next_picks or selected_refs:
+                    images.picked = images.next_picks
                 images.next_picks = []
                 snapshot.render_images(limit, selected_refs)
         if (
@@ -1841,11 +1929,31 @@ class Agent:
                         content = content[:budget] + "[已截断]"
                     if result.material:
                         content = NOTICE + "\n" + content
-                    snapshot.messages.append(
-                        ChatMessage(
-                            role="tool", tool_call_id=call.call_id, parts=[TextPart(text=content)]
-                        )
+                    if isinstance(result, HostedToolResult) and result.rejected_images:
+                        warning = f"有 {result.rejected_images} 张图没能加载"
+                        if warning not in content:
+                            content += "\n" + warning
+                    photos = (
+                        result.material.images if result.status == "ok" and result.material else ()
                     )
+                    if photos and not self.features.supports_images:
+                        content += f"\n网页里有 {len(photos)} 张图，当前模型看不到图片"
+                    tool_message = ChatMessage(
+                        role="tool", tool_call_id=call.call_id, parts=[TextPart(text=content)]
+                    )
+                    snapshot.messages.append(tool_message)
+                    if (
+                        photos
+                        and self.features.supports_images
+                        and isinstance(result, HostedToolResult)
+                    ):
+                        snapshot.add_web_images(
+                            tool_message,
+                            result.invocation_id,
+                            source_host(result.material.url),
+                            photos,
+                            result.first_frames,
+                        )
             if proactive and not text:
 
                 def audit_proactive_decline():
@@ -2179,6 +2287,12 @@ class Agent:
             )
         if isinstance(result, dict):
             if result["result"]:
+                if "invocation_id" in result:
+                    return HostedToolResult(
+                        **{**result["result"], "call_id": call.call_id},
+                        invocation_id=result["invocation_id"],
+                        first_frames=tuple(result["material_first_frames"]),
+                    )
                 return ToolResult.model_validate(result["result"]).model_copy(
                     update={"call_id": call.call_id}
                 )

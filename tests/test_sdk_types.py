@@ -299,6 +299,20 @@ def test_material_requires_exactly_one_source_representation():
             t.Material(text="sample", title="Fictional", **fields)
 
 
+def test_material_images_are_ordered_bounded_and_single_source_only():
+    src = {"title": "Fictional", "url": "https://fictional.example/"}
+    assets = [
+        t.AssetRef(asset_id=f"{i:064x}", media_type="image/png", size=i, origin="fixture")
+        for i in range(21)
+    ]
+    assert list(t.Material(**src, text="sample").images) == []
+    assert list(t.Material(**src, text="sample", images=assets[:20]).images) == assets[:20]
+    with pytest.raises(ValidationError):
+        t.Material(**src, text="sample", images=assets)
+    with pytest.raises(ValidationError):
+        t.Material(title="Search", text="sample", sources=[src], images=assets[:1])
+
+
 def test_nested_containers_are_immutable_and_detached():
     incoming = {"items": [{"name": "fictional"}]}
     call = t.ToolCall(call_id="fake-call", tool="echo-tool", arguments=incoming)

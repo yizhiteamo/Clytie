@@ -68,7 +68,7 @@ class ImageFetcher:
         finally:
             self.slots.release()
 
-    async def inspect_outgoing(self, inspect, cancel):
+    async def inspect_outgoing(self, inspect, cancel, *, timeout_s=IMAGE_TIMEOUT_S):
         """Keep active Pillow workers within the fetcher's shared decoder limit."""
         cancel.raise_if_cancelled()
         started = False
@@ -81,12 +81,11 @@ class ImageFetcher:
                 return await asyncio.to_thread(inspect)
 
         worker = asyncio.create_task(in_slot())
-        timer = asyncio.create_task(self.clock.sleep(IMAGE_TIMEOUT_S))
         cancelled = asyncio.create_task(cancel.wait())
+        timer = asyncio.create_task(self.clock.sleep(timeout_s)) if timeout_s is not None else None
+        pending = [worker, cancelled] + ([timer] if timer else [])
         try:
-            done, _ = await asyncio.wait(
-                (worker, timer, cancelled), return_when=asyncio.FIRST_COMPLETED
-            )
+            done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
             cancel.raise_if_cancelled()
             if timer in done:
                 raise TimeoutError
@@ -95,9 +94,10 @@ class ImageFetcher:
             # Cancelling a running thread's awaiter would release its slot too soon.
             if not started:
                 worker.cancel()
-            timer.cancel()
+            if timer is not None:
+                timer.cancel()
             cancelled.cancel()
-            cleanup = asyncio.gather(worker, timer, cancelled, return_exceptions=True)
+            cleanup = asyncio.gather(*pending, return_exceptions=True)
             self.workers.add(cleanup)
             cleanup.add_done_callback(self.workers.discard)
 
@@ -113,7 +113,12 @@ REFERENCE_ATTACHMENT_BYTES = 20 * 1024 * 1024
 
 
 def normalize_image(
-    data: bytes, max_bytes: int, *, clean_png: bool = False, static_only: bool = False
+    data: bytes,
+    max_bytes: int,
+    *,
+    clean_png: bool = False,
+    static_only: bool = False,
+    flatten_apng: bool = False,
 ) -> InboundImage:
     """Run in the fetch worker. Validate pixels before publishing any inbound asset."""
     if len(data) > max_bytes:
@@ -142,7 +147,9 @@ def normalize_image(
             if image.width * image.height > MAX_IMAGE_PIXELS:
                 raise ValueError("too_many_pixels" if clean_png else "failed")
             if index == 0:
-                animated = fmt in {"GIF", "WEBP"} and image.is_animated
+                animated = (
+                    fmt in {"GIF", "WEBP"} or (fmt == "PNG" and flatten_apng)
+                ) and image.is_animated
                 if static_only and animated:
                     raise ValueError("unsupported")
             image.load()

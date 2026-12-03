@@ -17,7 +17,12 @@ class InvalidImageInput(ValueError):
 def _verify_sources(ledger, selected):
     for number, slot in selected:
         record, index = slot.key
-        if slot.outgoing:
+        if slot.web_host:
+            invocation = ledger.get("invocation", record)
+            material = ((invocation or {}).get("result") or {}).get("material") or {}
+            refs = material.get("images") or []
+            asset = refs[index] if index < len(refs) else {}
+        elif slot.outgoing:
             intent = ledger.get("intent", record)
             parts = (intent or {}).get("parts") or []
             asset = (parts[index].get("asset") or {}) if index < len(parts) else {}

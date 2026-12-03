@@ -7,6 +7,7 @@ from contextvars import ContextVar
 from datetime import datetime, timedelta
 
 from clytie.backup.coordination import run_sync
+from clytie.plugin_host.material_images import HostedToolResult, tool_deadline
 from clytie.plugin_host.support import HostLog
 from clytie.sdk import CancelToken
 from clytie.sdk.types import BusEvent, Denial, Invocation, TaskSummary, ToolResult
@@ -355,7 +356,12 @@ class Kernel:
         state["executing"] = True
 
         async def execute_capability():
-            result = await capability.execute(plan, invocation, token.child())
+            remaining = (deadline_at - self.clock.now()).total_seconds()
+            binding = tool_deadline.set(self.clock.monotonic() + remaining)
+            try:
+                result = await capability.execute(plan, invocation, token.child())
+            finally:
+                tool_deadline.reset(binding)
             if light and result.assets:
                 return ToolResult(
                     call_id=call.call_id,
@@ -366,15 +372,15 @@ class Kernel:
                 )
             return result
 
-        with record_scope(trace):
-            task = asyncio.create_task(execute_capability())
-        self.tasks[trace] = task
         deadline_at = (
             datetime.fromisoformat(r["deadline"])
             if r["deadline"]
             else datetime.fromisoformat(inv["claimed_at"])
             + timedelta(seconds=min(seconds, self.max_task_seconds))
         )
+        with record_scope(trace):
+            task = asyncio.create_task(execute_capability())
+        self.tasks[trace] = task
         deadline = asyncio.create_task(self.clock.sleep_until(deadline_at))
         cancelled = asyncio.create_task(token.wait())
         settled = False
@@ -453,7 +459,11 @@ class Kernel:
                     error={"code": type(exc).__name__, "message": ""},
                 )
             settled = True
-            await finalization.persist(self.ledger.finish_invocation, inv["invocation_id"], result)
+            finished = await finalization.persist(
+                self.ledger.finish_invocation, inv["invocation_id"], result
+            )
+            if finished and isinstance(result, HostedToolResult) and result.first_frames:
+                result = result.model_copy(update={"invocation_id": inv["invocation_id"]})
             return result
         except asyncio.CancelledError:
             # task.result() 的取消仍由原有分支处理；这里只收尾外部取消。
@@ -472,11 +482,17 @@ class Kernel:
 
     def _existing(self, inv):
         r = self.ledger.get("record", inv["trace_id"])
-        return dict(
+        existing = dict(
             status="in_progress" if inv["status"] not in EXEC_TERMINAL else inv["status"],
             task_id=r["task_id"],
             result=inv["result"],
         )
+        if ((inv["result"] or {}).get("material") or {}).get("images"):
+            existing.update(
+                invocation_id=inv["invocation_id"],
+                material_first_frames=inv["material_first_frames"],
+            )
+        return existing
 
     async def seal(self, trace, status, intents=(), error=None):
         if any(i.kind == "react" and i.intent_id not in self._reaction_exceptions for i in intents):

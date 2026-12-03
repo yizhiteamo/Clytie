@@ -6,7 +6,7 @@ import wave
 
 import pytest
 
-from clytie.kernel.ledger import encode
+from clytie.kernel.ledger import SCHEMA_VERSION, encode
 from clytie.kernel.migration import LedgerRuntime
 from clytie.sdk import AudioTooLong, MediaTooLarge, Transcript
 from clytie.sdk.behavior import Skip
@@ -142,7 +142,7 @@ async def test_audio_migration_preserves_media_without_backfilling_old_voice(tmp
             "duration_s": None,
         }
         assert ledger.get("inbound_media", encode([incoming.event_id, 0])) is None
-        assert ledger.db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert ledger.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         assert list(runtime.snapshots.base.glob("*/snapshot.enc"))
     finally:
         runtime.close()

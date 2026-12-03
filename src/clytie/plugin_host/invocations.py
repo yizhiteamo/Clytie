@@ -11,9 +11,25 @@ from dataclasses import dataclass, field
 from functools import partial
 
 from clytie.sdk.context import ServiceCall
-from clytie.sdk.types import AssetRef, CurrentAppearance
+from clytie.sdk.types import AssetRef, CurrentAppearance, Plan
 
-_frame = ContextVar("plugin_invocation", default=(None, False))
+from .registry import requires_sdk_at_least
+
+_frame = ContextVar("plugin_invocation", default=(None, False, None))
+
+
+@dataclass
+class ToolAssetWrites:
+    cid: str
+    pid: str
+    refs: dict[str, AssetRef] | None
+
+
+def current_writes(cid, pid):
+    writes = _frame.get()[2]
+    if writes is not None and (writes.cid, writes.pid) == (cid, pid):
+        return writes.refs
+    return None
 
 
 @dataclass
@@ -69,18 +85,21 @@ class Frame:
 
 
 def current_frame(cid, pid, *, for_assets=False):
-    frame, preparing = _frame.get()
+    frame, preparing, _ = _frame.get()
     if preparing and not for_assets:
         return None
     return frame if frame and (frame.cid, frame.pid) == (cid, pid) else None
 
 
 @contextmanager
-def bind(frame, *, preparing=False):
-    token = _frame.set((frame, preparing))
+def bind(frame, *, preparing=False, writes=None):
+    token = _frame.set((frame, preparing, writes))
     try:
         yield
     finally:
+        if writes is not None:
+            # Inherited tasks cannot add receipts once their stage has returned.
+            writes.refs = None
         if frame is not None and not preparing:
             frame.close()
         _frame.reset(token)
@@ -135,7 +154,17 @@ async def transfer(value, source, target, assets, *, products=None):
 
 
 async def dispatch(
-    host, runtime, registration, point, args, method, scene, conversation_id, caller, image_frame
+    host,
+    runtime,
+    registration,
+    point,
+    args,
+    method,
+    scene,
+    conversation_id,
+    caller,
+    image_frame,
+    prepared_assets,
 ):
     cid, pid = runtime.companion_id, runtime.manifest.id
     invoke = partial(host._invoke, runtime, registration, point)
@@ -151,13 +180,24 @@ async def dispatch(
             image_frame.check()
         elif inv.images:
             raise PermissionError("invalid_image_grant")
+        receipts = dict(prepared_assets or {}) if method == "execute" else {}
+        if prepared_assets is not None:
+            prepared_assets.clear()
+        writes = None
+        if "assets.write" in runtime.granted_permissions and requires_sdk_at_least(
+            runtime.manifest, "0.31"
+        ):
+            writes = ToolAssetWrites(cid, pid, receipts)
         if method == "prepare":
-            with bind(image_frame, preparing=True):
-                return await invoke(args, method, scene, conversation_id)
+            with bind(image_frame, preparing=True, writes=writes):
+                plan = await invoke(args, method, scene, conversation_id)
+            if prepared_assets is not None and isinstance(plan, Plan):
+                prepared_assets.update(receipts)
+            return plan
         call = ServiceCall(inv.trace_id, inv.actor, inv.conversation, args[2])
         frame = image_frame or Frame(cid, pid, call)
         frame.call = call
-        with bind(frame):
+        with bind(frame, writes=writes):
             result = await invoke(args, method, scene, conversation_id)
             return frame.tool_result(result)
     contextual = point == "service" and registration.declaration.get("context")

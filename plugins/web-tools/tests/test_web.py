@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from clytie.sdk import CancelToken
+from clytie.sdk.testing import MockClock
 from clytie.sdk.testing.samples import sample_invocation
 from clytie.sdk.types import HttpResponse, ToolCall
 
@@ -52,9 +53,7 @@ async def run(name, args, *replies, local_tz=timezone.utc):
         config={"backend": "openai", "model": "fictional", "credential": "search_key"},
         http=http,
         credentials=SimpleNamespace(read=credential),
-        clock=SimpleNamespace(
-            now=lambda: datetime(2026, 1, 4, 16, tzinfo=timezone.utc), local_tz=local_tz
-        ),
+        clock=MockClock(datetime(2026, 1, 4, 16, tzinfo=timezone.utc), local_tz=local_tz),
     )
     await plugin.start(ctx)
     tool = plugin.create_read() if name == "read_url" else plugin.create_search()

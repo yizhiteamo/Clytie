@@ -9,7 +9,7 @@ from .plugin import PluginUnavailable
 from .transcriber import AudioTooLong, Transcriber
 from .types import QUOTA_UNKNOWN, ChannelState, ProactiveOutcome, ProactiveSubmission, Transcript
 
-__version__ = "0.30.0"
+__version__ = "0.31.0"
 __all__ = [
     "BackupEntry",
     "BackupProvider",

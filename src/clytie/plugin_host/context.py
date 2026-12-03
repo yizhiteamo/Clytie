@@ -1,6 +1,7 @@
 """仅暴露声明且授权的方法；外部能力由本体注入。"""
 
 import re
+from functools import partial
 from random import Random
 from types import SimpleNamespace
 
@@ -15,7 +16,7 @@ from clytie.sdk.types import (
     ProcessResult,
 )
 
-from .invocations import AppearanceReader, current_frame
+from .invocations import AppearanceReader, current_frame, current_writes
 from .memory import memory_view
 from .support import json_copy, timed
 from .surface import surface
@@ -28,11 +29,16 @@ class BackendUnavailable(ValueError):
 
 
 class AssetWriter:
-    def __init__(self, backend):
+    def __init__(self, backend, cid, pid):
         self._backend = backend
+        self._cid, self._pid = cid, pid
 
     async def put(self, data, media_type, origin):
-        return AssetRef.model_validate(await self._backend.put(bytes(data), media_type, origin))
+        ref = AssetRef.model_validate(await self._backend.put(bytes(data), media_type, origin))
+        writes = current_writes(self._cid, self._pid)
+        if writes is not None:
+            writes[ref.asset_id] = ref
+        return ref
 
 
 class Peer:
@@ -257,9 +263,17 @@ class Subprocess:
         )
 
 
+def tool_image_limit(host, cid, pid):
+    frame = current_frame(cid, pid)
+    if frame is not None and frame.active and frame.parent is None:
+        return host.material_image_fetcher(cid).max_bytes
+    return None
+
+
 class Http:
-    def __init__(self, backend, clock):
+    def __init__(self, backend, clock, image_limit=None):
         self._backend, self._clock = backend, clock
+        self._image_limit = image_limit
 
     async def request(
         self,
@@ -275,6 +289,13 @@ class Http:
         from .http import ResponseTooLarge, media_download_limit
 
         media_limit = media_download_limit.get()
+        if self._image_limit is not None and method.upper() == "GET":
+            accept = next((v for k, v in (headers or {}).items() if k.lower() == "accept"), "")
+            types = {item.strip().lower() for item in accept.split(",")}
+            if types <= {"image/png", "image/jpeg", "image/webp", "image/gif"}:
+                limit = self._image_limit()
+                if limit is not None:
+                    media_limit = min(limit, media_limit) if media_limit is not None else limit
         if max_bytes is None:
             max_bytes = media_limit if media_limit is not None else 20 * 1024 * 1024
         elif media_limit is not None:
@@ -405,11 +426,20 @@ def build_context(host, runtime, config, backends, *, permissions=None, migratio
         if name == "subprocess":
             backend = Subprocess(backend, runtime.storage.path, host.clock, runtime.processes)
         elif name == "http":
-            backend = Http(backend, host.clock)
+            from .registry import requires_sdk_at_least
+
+            image_limit = None
+            if (
+                permission == "network.public"
+                and "assets.write" in granted
+                and requires_sdk_at_least(manifest, "0.31")
+            ):
+                image_limit = partial(tool_image_limit, host, runtime.companion_id, manifest.id)
+            backend = Http(backend, host.clock, image_limit)
         elif name == "model":
             backend = Model(backend, host.log)
         elif name == "asset_writer":
-            backend = AssetWriter(backend)
+            backend = AssetWriter(backend, runtime.companion_id, manifest.id)
         elif name == "peer":
             backend = Peer(backend)
         elif name == "proactive":

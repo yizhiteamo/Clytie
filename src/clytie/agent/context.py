@@ -568,6 +568,7 @@ class Context:
                 if not (i.get("result") or {}).get("material")
             ]
         result.append(message("system", "最近任务：" + json.dumps(summaries, ensure_ascii=False)))
+        material_offsets = []
         reference = (materials or Materials()).render(
             ledger,
             conversation,
@@ -575,8 +576,12 @@ class Context:
             agent.clock.now(),
             agent.config.get("context", {}),
             memory_trace,
+            image_offsets=material_offsets
+            if main_reply and images and agent.features.supports_images
+            else None,
         )
         if reference:
+            reference_index = len(result)
             result.append(message("user", reference))
         groups = {}
         for row in ledger.rows("intent"):
@@ -726,6 +731,8 @@ class Context:
                     message("system", "这条消息用你的内部名字叫你。在这里不要说出这个名字。")
                 )
             state[-1] = state[-1].model_copy(update={"cache_breakpoint": True})
+            if material_offsets:
+                images.register(state[reference_index - 1], material_offsets)
             return [
                 message("system", persona).model_copy(update={"cache_breakpoint": True}),
                 *window.messages,

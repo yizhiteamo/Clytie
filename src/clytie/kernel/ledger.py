@@ -7,12 +7,13 @@ from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from uuid import uuid4
 
+from clytie.plugin_host.material_images import HostedToolResult
 from clytie.sdk.types import ProactiveOutcome
 from clytie.storage.owner import before_storage_commit
 
 from .projection import redact, visible
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 EXEC_TERMINAL = {"ok", "error", "denied", "cancelled", "interrupted"}
 INTENT_TERMINAL = {"sent", "failed", "unknown"}
 TABLES = {"inbound", "inbound_media", "record", "invocation", "intent", "attempt", "dedupe"}
@@ -77,6 +78,11 @@ def encode(value):
 
 def dump(value):
     return value.model_dump(mode="json")
+
+
+def material_image_first_frames(row):
+    """First-frame flags in the same order as the verified material images."""
+    return tuple(row.get("material_first_frames", ()))
 
 
 class Ledger:
@@ -586,6 +592,7 @@ class Ledger:
                 result=None,
                 error=None,
                 asset_ids=[],
+                material_first_frames=[],
                 claimed_at=self.now(),
                 started_at=None,
                 finished_at=None,
@@ -623,14 +630,33 @@ class Ledger:
     def finish_invocation(self, invocation_id, result):
         with self.transaction():
             inv = self.get("invocation", invocation_id)
+            first_frames = ()
+            if isinstance(result, HostedToolResult):
+                first_frames = result.first_frames
+                self.audit(
+                    "tool.material_images",
+                    trace_id=inv["trace_id"],
+                    accepted=len(first_frames),
+                    rejected=result.rejected_images,
+                    source_bytes=result.source_image_bytes,
+                    first_frames=sum(first_frames),
+                )
             if inv["status"] in EXEC_TERMINAL:
-                self.audit("late_result", trace_id=inv["trace_id"], content=dump(result))
+                if isinstance(result, HostedToolResult) or (
+                    result.material and result.material.images
+                ):
+                    # Only delivery products still need references after a late page read.
+                    content = result.model_dump(mode="json", include={"status", "assets"})
+                else:
+                    content = dump(result)
+                self.audit("late_result", trace_id=inv["trace_id"], content=content)
                 return False
             inv.update(
                 status=result.status,
                 result=dump(result),
                 error=dump(result.error) if result.error else None,
                 asset_ids=[a.asset_id for a in result.assets],
+                material_first_frames=list(first_frames),
                 finished_at=self.now(),
             )
             self.put("invocation", invocation_id, inv)
@@ -916,6 +942,7 @@ class Ledger:
                     inv["args"], dirty = None, True
                 if expired(inv["finished_at"]) and inv["result"] is not None:
                     inv["result"], dirty = None, True
+                    inv["material_first_frames"] = []
                     if inv["error"]:
                         inv["error"]["message"] = None
                 if dirty:

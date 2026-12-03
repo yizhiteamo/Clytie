@@ -201,6 +201,7 @@ class PluginHost(MigrationMixin):
         self.recollection_models = {}
         self.plugin_models = {}
         self.service_agents = {}
+        self._image_fetchers = {}
         self.events, self.failures = [], []
         self.snapshots = UpgradeSnapshots(self.home, clock, self.log)
         self.operations = Operations(self.home, self.log, self.clock)
@@ -220,6 +221,16 @@ class PluginHost(MigrationMixin):
         if cid not in self.upload_stores:
             self.upload_stores[cid] = Uploads(self.home, cid, self.clock)
         return self.upload_stores[cid]
+
+    def material_image_fetcher(self, cid):
+        from clytie.agent.vision import REFERENCE_ATTACHMENT_BYTES, ImageFetcher
+
+        agent = self.service_agents.get(cid)
+        if agent is not None:
+            return agent.image_fetcher
+        if cid not in self._image_fetchers:
+            self._image_fetchers[cid] = ImageFetcher(self.clock, REFERENCE_ATTACHMENT_BYTES)
+        return self._image_fetchers[cid]
 
     def configure(
         self,
@@ -1051,6 +1062,7 @@ class PluginHost(MigrationMixin):
         conversation_id=None,
         service_caller=None,
         image_frame=None,
+        prepared_assets=None,
     ):
         from .invocations import dispatch
 
@@ -1079,6 +1091,7 @@ class PluginHost(MigrationMixin):
                 conversation_id,
                 service_caller,
                 image_frame,
+                prepared_assets,
             )
         )
         runtime.calls.add(task)
@@ -1111,6 +1124,8 @@ class PluginHost(MigrationMixin):
                     audio, *options = args
                     result = function(audio, **transcriber_options(runtime.manifest, *options))
                 else:
+                    if point == "tool" and method == "execute":
+                        started = self.clock.monotonic()
                     result = function(*args)
                 if (
                     point == "memory.importer"
@@ -1148,13 +1163,16 @@ class PluginHost(MigrationMixin):
                     else:
                         result = await result
                 result = validate_result(point, method, result)
-                if (
-                    point == "tool"
-                    and method == "execute"
-                    and registration.declaration.get("light")
-                    and result.assets
-                ):
-                    raise ValueError("light tools cannot return assets")
+                if point == "tool" and method == "execute":
+                    if registration.declaration.get("light") and result.assets:
+                        raise ValueError("light tools cannot return assets")
+                    if result.material and result.material.images:
+                        from .invocations import current_frame
+                        from .material_images import verify_material
+
+                        frame = current_frame(runtime.companion_id, runtime.manifest.id)
+                        deadline = started + registration.declaration.get("timeout_s", 600)
+                        result = await verify_material(self, runtime, frame, result, deadline)
                 if isinstance(
                     result, ReactOnly
                 ) and "message.react" not in runtime.manifest.data.get("permissions", ()):
@@ -1344,6 +1362,7 @@ class PluginHost(MigrationMixin):
             )
         try:
             cancel.raise_if_cancelled()
+            prepared_assets = {}
             plan = await self.invoke(
                 companion_id,
                 reg.plugin_id,
@@ -1352,6 +1371,7 @@ class PluginHost(MigrationMixin):
                 call,
                 inv,
                 method="prepare",
+                prepared_assets=prepared_assets,
                 scene=inv.conversation.scene,
                 conversation_id=inv.conversation.conversation_id,
             )
@@ -1368,6 +1388,7 @@ class PluginHost(MigrationMixin):
                 inv,
                 cancel,
                 method="execute",
+                prepared_assets=prepared_assets,
                 scene=inv.conversation.scene,
                 conversation_id=inv.conversation.conversation_id,
             )
