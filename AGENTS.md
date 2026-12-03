@@ -159,6 +159,7 @@ Codex 向用户报告进度时固定为四项，每项一两句，总共不超�
 | `docs/architecture/comic-spec.md` | C 漫画工具与漫画简报：`comic-maker` 插件、角色表、字体库、`appearance.read`、能力之间的服务调用 |
 | `docs/architecture/proactive-spec.md` | B8 主动私聊与睡眠作息：`proactive-chat` 插件、主动开口使用能力、暂停主动聊天、B8b 已确认的方向 |
 | `docs/architecture/prompt-cache-spec.md` | B13 让提示缓存生效：装配顺序、聊天记录窗口按段推进、写法稳定、工具列表稳定、缓存断点、`openai-api` 的 `prompt_cache` |
+| `docs/architecture/speech-style-spec.md` | B16 说话风格：本体的说话规则和开关、主人纠正说法时记下、上线前后的统计 |
 | `docs/architecture/task-feedback-spec.md` | B15 看不到任务表情时先说一句：按会话类型声明表情回应、本轮状态提示、接单时发出 |
 | `docs/architecture/image-input-spec.md` | V3 插件使用聊天中的图片：`media.inbound.read`、`image_input`、临时引用、需要确认的权限、改图带图 |
 | `docs/architecture/ability-spec.md` | B14 能力感知：清单的 `ability`、本体能力、谁能用、私人能力、"你会做的事"、SDK 版本范围 |
@@ -172,6 +173,7 @@ Codex 向用户报告进度时固定为四项，每项一两句，总共不超�
 | `docs/design/webui.md` | WebUI |
 | `docs/design/affect.md` | 情感模块 |
 | `docs/design/lessons.md` | 必须防止复发的设计问题 |
+| `docs/design/persona-writing.md` | 人设写作指南：写什么、分层和私密段落、说话样例、篇幅、迁移时删掉的旧内容 |
 | `docs/plugins/catalog.md` | 预设的官方插件（可调整） |
 | `docs/plugins/sleep.md` | 睡眠作息插件（行为插件的参考设计） |
 | `docs/plugins/qq-onebot-compat.md` | qq-onebot 的 OneBot 兼容契约：参考资料范围、标准之外的扩展、收据与返回码 |
