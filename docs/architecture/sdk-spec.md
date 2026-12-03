@@ -670,3 +670,9 @@ backup.snapshot 的 capture 不得重入被捕获屏障暂停的本体存储队�
 
 - `ChannelFeatures` 新增 `react_kinds: FrozenList[Literal["private", "group"]] | None = None`：能显示表情回应的会话类型。`None` 时按 `supports_react` 对所有会话生效，行为不变（task-feedback-spec §3）。
 - 新增字段有默认值，已有插件不用修改。决策记录见 ADR 0050。
+
+### SDK 0.31 资料可以带图（B17，2026-12-03）
+
+- `ToolResult.material` 新增可选字段 `images: FrozenList[AssetRef]`：资料附带的图片，最多 20 张，只能用在单一来源的资料上，必须是本次调用中由这个插件写入资产库的（web-images-spec §3）。
+- 它不是发出去的产物，和 `assets` 分开；轻量能力的 `assets` 仍须为空，但可以带 `material.images`。
+- 都是新增，已有插件不用修改。用到 `material.images` 的插件，`requires.sdk` 下限为 0.31。决策记录见 ADR 0051。
