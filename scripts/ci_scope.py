@@ -9,7 +9,9 @@ import sys
 from pathlib import Path
 
 # 测试读取仓库文档时，要写完整的字面路径，不要分段拼接。
-TEST_DOCUMENTS = frozenset({"docs/architecture/agent-spec.md"})
+TEST_DOCUMENTS = frozenset(
+    {"docs/architecture/agent-spec.md", "docs/architecture/speech-style-spec.md"}
+)
 
 
 def classify_files(files):
