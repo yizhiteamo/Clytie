@@ -9,6 +9,7 @@ from clytie.api.memory import MemoryAPI
 from clytie.memory.store import MemoryStore
 from clytie.sdk.testing import MockClock
 
+from .process_timeouts import PROCESS_WAIT_TIMEOUT
 from .test_config import make_home
 
 
@@ -120,9 +121,11 @@ async def test_real_memory_api_file_kill_recovers_audit_without_reexecution(
         stderr=asyncio.subprocess.PIPE,
     )
     try:
-        assert (await timed(process.stdout.readline(), SystemClock(), 30)).strip() == b"ready"
+        assert (
+            await timed(process.stdout.readline(), SystemClock(), PROCESS_WAIT_TIMEOUT)
+        ).strip() == b"ready"
         process.kill()
-        await timed(process.wait(), SystemClock(), 30)
+        await timed(process.wait(), SystemClock(), PROCESS_WAIT_TIMEOUT)
         published = not (operation == "export" and stage == "public_replaced")
         recovered = Journal.load(journal.path, clock)
         result = recovered.recover()

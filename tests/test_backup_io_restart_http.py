@@ -20,6 +20,7 @@ from clytie.supervisor.entry import status
 
 from .host_helpers import SOURCE, plugin
 from .management_integration_helpers import arguments, home_with_importer, until
+from .process_timeouts import PROCESS_WAIT_TIMEOUT
 
 
 def fictional_home(tmp_path):
@@ -153,7 +154,7 @@ async def test_real_daemon_restart_blocks_orphan_io_but_other_companion_chats(tm
             assert reply.status == 200, reply.json
             return reply.json["result"]
 
-        for _ in range(300):
+        for _ in range(PROCESS_WAIT_TIMEOUT * 10):
             if (await current())["companions"]["companion_a"]["state"] == "running":
                 break
             await clock.sleep(0.1)

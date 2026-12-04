@@ -8,6 +8,8 @@ from clytie.backup.io_channel import IoChannel
 from clytie.backup.io_control import IoControl
 from clytie.backup.worker import Controls
 
+from .process_timeouts import PROCESS_WAIT_TIMEOUT
+
 
 def attach_test_capture_channel(supervisor, runtime=None):
     import asyncio
@@ -379,7 +381,7 @@ async def test_cancel_during_live_copy_finishes_chat_and_releases_resources(
 
     def copied():
         loop.call_soon_threadsafe(entered.set)
-        assert resume.wait(30), "copy did not receive its release signal"
+        assert resume.wait(PROCESS_WAIT_TIMEOUT), "copy did not receive its release signal"
 
     monkeypatch.setattr(runtime_capture, "capture_group", capture_view)
     try:
@@ -436,7 +438,11 @@ async def test_cancel_during_live_copy_finishes_chat_and_releases_resources(
         assert worker is not None and process is not None, evidence()
         progress = asyncio.create_task(entered.wait())
         try:
-            await asyncio.wait((progress, worker), timeout=30, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait(
+                (progress, worker),
+                timeout=PROCESS_WAIT_TIMEOUT,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
             assert entered.is_set() and not worker.done(), evidence()
         finally:
             progress.cancel()

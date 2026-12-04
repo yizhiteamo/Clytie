@@ -6,12 +6,14 @@ from clytie.api.client import Client, detached_start
 from clytie.clock import SystemClock
 from clytie.supervisor.entry import status
 
+from .process_timeouts import PROCESS_WAIT_TIMEOUT
+
 
 async def stop_home(home, client, clock):
     if status(home)["running"]:
         response = await client.request("POST", "/api/v1/supervisor/stop", json={"confirm": True})
         assert response.status == 200
-        for _ in range(300):
+        for _ in range(PROCESS_WAIT_TIMEOUT * 10):
             if not status(home)["running"]:
                 break
             await clock.sleep(0.1)
@@ -42,7 +44,7 @@ async def test_real_maintenance_empty_or_invalid_home_never_starts_business(tmp_
     finally:
         if status(home)["running"]:
             await client.request("POST", "/api/v1/supervisor/stop", json={"confirm": True})
-            for _ in range(300):
+            for _ in range(PROCESS_WAIT_TIMEOUT * 10):
                 if not status(home)["running"]:
                     break
                 await clock.sleep(0.1)

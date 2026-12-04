@@ -13,6 +13,8 @@ from clytie.clock import SystemClock
 from clytie.plugin_host.support import timed
 from clytie.sdk.testing import MockClock
 
+from .process_timeouts import PROCESS_WAIT_TIMEOUT
+
 
 def worker_evidence(workers, operation_id, started, *, process=None):
     waited = asyncio.get_running_loop().time() - started
@@ -223,7 +225,7 @@ def test_child_eof_before_delivery_never_starts_restore(tmp_path, monkeypatch):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
-    output, _ = process.communicate(b"", timeout=30)
+    output, _ = process.communicate(b"", timeout=PROCESS_WAIT_TIMEOUT)
     assert process.returncode == 0
     assert json.loads(output.splitlines()[-1])["type"] == "result"
     value = BackupJournal.load(journal.path, MockClock()).value

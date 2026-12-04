@@ -13,6 +13,8 @@ from clytie.clock import SystemClock
 from clytie.config import load_home
 from clytie.supervisor.entry import status
 
+from .process_timeouts import PROCESS_WAIT_TIMEOUT
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -52,7 +54,7 @@ async def test_real_detach_api_stop_and_duplicate(tmp_path):
         if status(home)["running"]:
             result = await client.request("POST", "/api/v1/supervisor/stop", json={"confirm": True})
             assert result.status == 200, result.json
-            for _ in range(300):
+            for _ in range(PROCESS_WAIT_TIMEOUT * 10):
                 if not status(home)["running"]:
                     break
                 await clock.sleep(0.1)
@@ -93,7 +95,7 @@ async def running_api(home):
     finally:
         if status(home)["running"]:
             await client.request("POST", "/api/v1/supervisor/stop", json={"confirm": True})
-            for _ in range(300):
+            for _ in range(PROCESS_WAIT_TIMEOUT * 10):
                 if not status(home)["running"]:
                     break
                 await clock.sleep(0.1)
@@ -157,7 +159,10 @@ async def test_first_plugin_enable_is_saved_and_survives_companion_restart(
     path = home / "companions/companion_a/companion.yaml"
     assert "echo-tool" not in yaml.safe_load(path.read_bytes())["plugins"]
     route = "/api/v1/companions/companion_a"
-    async with wait_for_home_processes(home, 30) as remember, running_api(home) as client:
+    async with (
+        wait_for_home_processes(home, PROCESS_WAIT_TIMEOUT) as remember,
+        running_api(home) as client,
+    ):
         remember()
         plan = await client.request(
             "POST", route + "/plugins/plan", json={"op": "enable", "target": "echo-tool"}

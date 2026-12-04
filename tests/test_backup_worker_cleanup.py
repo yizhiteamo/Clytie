@@ -8,6 +8,8 @@ from clytie.backup.workers import BackupWorkers
 from clytie.clock import SystemClock
 from clytie.plugin_host.support import timed
 
+from .process_timeouts import PROCESS_WAIT_TIMEOUT
+
 
 async def test_cancelled_receiver_drains_pipe_and_waits_for_actual_worker_exit(
     tmp_path, monkeypatch
@@ -57,10 +59,12 @@ journal.phase('cancelled')
     receiver = None
     try:
         await workers.execute("create", {"scope": "instance"}, operation_id)
-        await timed(until(lambda: (tmp_path / "acquired").exists()), clock, 30)
+        await timed(until(lambda: (tmp_path / "acquired").exists()), clock, PROCESS_WAIT_TIMEOUT)
         receiver = workers.tasks[operation_id]
         receiver.cancel()
-        await timed(until(lambda: (tmp_path / "input-closed").exists()), clock, 30)
+        await timed(
+            until(lambda: (tmp_path / "input-closed").exists()), clock, PROCESS_WAIT_TIMEOUT
+        )
         assert not receiver.done(), "receiver exited before the real worker"
         assert operation_id in workers.tasks and operation_id in workers.processes
         assert spawned[0].returncode is None
@@ -70,7 +74,7 @@ journal.phase('cancelled')
         assert not receiver.done(), "a repeated cancellation abandoned cleanup"
         (tmp_path / "allow-exit").touch()
         with pytest.raises(asyncio.CancelledError):
-            await timed(asyncio.shield(receiver), clock, 30)
+            await timed(asyncio.shield(receiver), clock, PROCESS_WAIT_TIMEOUT)
         assert spawned[0].returncode == 0
         assert spawned[0].stdout.at_eof()
         assert not workers.tasks and not workers.processes and not workers.controls
@@ -79,10 +83,12 @@ journal.phase('cancelled')
     finally:
         (tmp_path / "allow-exit").touch()
         if receiver is not None and not receiver.done():
-            await timed(asyncio.gather(receiver, return_exceptions=True), clock, 30)
+            await timed(
+                asyncio.gather(receiver, return_exceptions=True), clock, PROCESS_WAIT_TIMEOUT
+            )
         if spawned:
             process = spawned[0]
             process.stdin.close()
-            await timed(process.stdout.read(), clock, 30)
-            await timed(process.wait(), clock, 30)
+            await timed(process.stdout.read(), clock, PROCESS_WAIT_TIMEOUT)
+            await timed(process.wait(), clock, PROCESS_WAIT_TIMEOUT)
             await process.stdin.wait_closed()
