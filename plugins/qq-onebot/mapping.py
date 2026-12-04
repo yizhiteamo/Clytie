@@ -179,6 +179,27 @@ def normalize_event(ctx, payload, expected_account, *, mention_accounts=None):
     ), count
 
 
+async def encode_media(ctx, ref, kind, media_limits):
+    try:
+        info = await ctx.assets.info(ref.asset_id)
+    except (KeyError, PermissionError, OSError):
+        raise ValueError("invalid_request") from None
+    if info != ref:
+        raise ValueError("invalid_request")
+    limit = media_limits.get(kind)
+    if limit is None or info.size > limit["max_bytes"] or info.media_type not in limit["formats"]:
+        raise ValueError("media_limit")
+    try:
+        content = await ctx.assets.read(info.asset_id)
+    except (KeyError, PermissionError, OSError):
+        raise ValueError("invalid_request") from None
+    if len(content) > limit["max_bytes"]:
+        raise ValueError("media_limit")
+    if len(content) != info.size or hashlib.sha256(content).hexdigest() != info.asset_id:
+        raise ValueError("invalid_request")
+    return "base64://" + base64.b64encode(content).decode("ascii")
+
+
 async def encode_parts(ctx, intent, media_limits, max_images_per_message=1):
     """完整编码后才交给发送器；无法编码的任一段会拒绝整个意图。"""
     segments = []
@@ -218,34 +239,18 @@ async def encode_parts(ctx, intent, media_limits, max_images_per_message=1):
         elif kind in {"image", "audio", "video"}:
             if part.asset is None:
                 raise ValueError("invalid_request")
-            try:
-                info = await ctx.assets.info(part.asset.asset_id)
-            except (KeyError, PermissionError, OSError):
-                raise ValueError("invalid_request") from None
-            if info != part.asset:
-                raise ValueError("invalid_request")
-            limit = media_limits.get(kind)
-            if (
-                limit is None
-                or info.size > limit["max_bytes"]
-                or info.media_type not in limit["formats"]
-            ):
-                raise ValueError("media_limit")
             if kind == "image":
                 image_count += 1
-                image_bytes += info.size
-                if image_count > max_images_per_message or image_bytes > limit["max_bytes"]:
+                image_bytes += part.asset.size
+                limit = media_limits.get(kind)
+                if (
+                    limit is None
+                    or image_count > max_images_per_message
+                    or image_bytes > limit["max_bytes"]
+                ):
                     raise ValueError("media_limit")
-            try:
-                content = await ctx.assets.read(info.asset_id)
-            except (KeyError, PermissionError, OSError):
-                raise ValueError("invalid_request") from None
-            if len(content) > limit["max_bytes"]:
-                raise ValueError("media_limit")
-            if len(content) != info.size or hashlib.sha256(content).hexdigest() != info.asset_id:
-                raise ValueError("invalid_request")
+            data = {"file": await encode_media(ctx, part.asset, kind, media_limits)}
             kind = "record" if kind == "audio" else kind
-            data = {"file": "base64://" + base64.b64encode(content).decode("ascii")}
         else:
             raise ValueError("invalid_request")
         segments.append({"type": kind, "data": data})

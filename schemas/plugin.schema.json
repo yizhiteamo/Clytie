@@ -921,6 +921,7 @@
           "memory.read.private",
           "memory.write",
           "message.proactive",
+          "feed.submit",
           "message.react",
           "peer",
           "model.invoke",

@@ -78,7 +78,7 @@ class SDKModel(BaseModel):
 
 
 class ProactiveSubmission(SDKModel):
-    status: Literal["accepted", "paused", "busy"]
+    status: Literal["accepted", "paused", "busy", "not_admitted"]
     trace_id: TraceId | None = None
 
     @model_validator(mode="after")
@@ -571,7 +571,22 @@ class Tick(SDKModel):
     missed: int
 
 
+FeedVisibility = Literal["public", "friends", "self"]
+
+
+class FeedFeatures(SDKModel):
+    max_chars: int = Field(ge=1, strict=True)
+    max_images: int = Field(ge=0, strict=True)
+    visibilities: FrozenList[FeedVisibility] = Field(min_length=1)
+
+
+class FeedStats(SDKModel):
+    sent_today: int = Field(ge=0, strict=True)
+    last_sent_at: UTCDateTime | None = None
+
+
 class ChannelFeatures(SDKModel):
+    feed: FeedFeatures | None = None
     supports_history: bool = False
     supports_media_fetch: bool = False
     supports_audio_fetch: bool = False

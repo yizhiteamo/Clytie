@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -32,7 +33,7 @@ from clytie.plugin_host.registry import requires_sdk_at_least
 from clytie.sdk import CancelToken, ProactiveSubmission
 from clytie.sdk.behavior import Defer, Ignore, Judge, Judgment, Mode, ReactOnly, Respond, Skip
 from clytie.sdk.channel import channel_state
-from clytie.sdk.context import ServiceCall, validate_proactive
+from clytie.sdk.context import ServiceCall, validate_feed, validate_proactive
 from clytie.sdk.immutable import FrozenList
 from clytie.sdk.types import (
     Budget,
@@ -53,6 +54,10 @@ from .addressed import ConversationMessages
 from .appearance import VIEW, Appearance, load_appearance, reference_message, self_check
 from .audio import VoiceIntake
 from .context import Context, message
+from .feed import INSTRUCTION as FEED_INSTRUCTION
+from .feed import FeedScene, owner_tool, prepare_post
+from .feed import audit as audit_feed
+from .feed import tool_specs as feed_tool_specs
 from .image_context import ImageContext, Slot, view_tool, web_message, web_slots
 from .image_inputs import InvalidImageInput, resolve_image_inputs
 from .judgment import AttentionJudgments
@@ -366,6 +371,16 @@ class Agent:
             config, instance, channels=kernel.delivery.channels, clock=kernel.clock
         )
         kernel.delivery.admission = self.admission
+        kernel.delivery.feed_config = config.get("feed")
+        if kernel.delivery.feed_config:
+            kernel.delivery.feed_platform_plugin = next(
+                (
+                    b["plugin"]
+                    for b in config["channels"]
+                    if b["account"] == config["feed"]["account"]
+                ),
+                None,
+            )
         self.ledger, self.clock, self.cid = kernel.ledger, kernel.clock, kernel.ledger.companion_id
         self.log = kernel.log
         self.proactive_pause = ProactivePause(host.home, self.cid, self.clock)
@@ -753,6 +768,19 @@ class Agent:
         if not self.features.supports_tools:
             return [], "\n".join(lines)
         specs.extend(self.memory.specifications(None if proactive else actor))
+        if (
+            not proactive
+            and actor is not None
+            and actor.role == "owner"
+            and actor.actor_id == self.admission.owner
+            and (feed := self.config.get("feed"))
+            and self.kernel.delivery.feed_allowed(feed["account"], feed["visibility"])
+        ):
+            specs.extend(
+                feed_tool_specs(
+                    self.kernel.delivery.channels[feed["account"]].features().feed.max_images
+                )
+            )
         if not proactive and await self.cancellable(conversation):
             specs.append(CANCEL_TASK)
         boundary = self.boundary_tool()
@@ -1440,9 +1468,15 @@ class Agent:
         stable_tools = (
             not rewrite and manifest is not None and requires_sdk_at_least(manifest, "0.27")
         )
+        model_tools = specs
+        if stable_tools and not isinstance(conversation, FeedScene):
+            model_tools = self.scene_tools(hide_private=hide_private)
+            feed_tools = [s for s in specs if s.name in {"core_post_feed", "core_delete_feed"}]
+            if feed_tools:
+                model_tools = sorted([*model_tools, *feed_tools], key=lambda s: s.name)
         request = ModelRequest(
             messages=messages,
-            tools=self.scene_tools(hide_private=hide_private) if stable_tools else specs,
+            tools=model_tools,
             callable_tools=[spec.name for spec in specs] if stable_tools else None,
             trace_id=trace,
             budget=Budget(
@@ -1924,6 +1958,15 @@ class Agent:
                     if result.status == "ok" and result.assets:
                         result_assets.append(result.assets)
                     content = result.content
+                    if (
+                        result.assets
+                        and isinstance(result, HostedToolResult)
+                        and result.invocation_id
+                        and any(s.name == "core_post_feed" for s in specs)
+                    ):
+                        numbers = images.register_products(result.invocation_id, result.assets)
+                        if numbers:
+                            content += "\n本次生成的图片：" + "、".join(f"#{n}" for n in numbers)
                     budget = self.config.get("context", {}).get("material_budget_chars", 6000)
                     if len(content) > budget and call.tool != RECALL.name:
                         content = content[:budget] + "[已截断]"
@@ -1954,7 +1997,8 @@ class Agent:
                             photos,
                             result.first_frames,
                         )
-            if proactive and not text:
+            writing_feed = isinstance(conversation, FeedScene)
+            if proactive and (not text or (writing_feed and not text.strip())):
 
                 def audit_proactive_decline():
                     with self.ledger.transaction():
@@ -1963,10 +2007,21 @@ class Agent:
                             return
                         row["proactive_result"] = "declined"
                         self.ledger.put("record", trace, row)
-                        self.ledger.audit("proactive_declined", trace_id=trace)
+                        self.ledger.audit(
+                            "feed.declined" if writing_feed else "proactive_declined",
+                            trace_id=trace,
+                        )
 
                 await self.kernel.persist(trace, audit_proactive_decline)
                 await self.finish(trace, "ok", [])
+                return
+            if writing_feed:
+                assets = [
+                    a for group in result_assets for a in group if a.media_type.startswith("image/")
+                ]
+                intent = await prepare_post(self, trace, text, assets, token)
+                token.raise_if_cancelled()
+                await self.finish(trace, "ok", [intent])
                 return
             intents = await self.outgoing(
                 trace,
@@ -1999,8 +2054,9 @@ class Agent:
             await self.kernel.seal(trace, "error", error={"code": code, "message": ""})
         except Exception as exc:
             code = (
-                "outbound_blocked"
-                if str(exc) == "outbound_blocked"
+                str(exc)
+                if str(exc)
+                in {"outbound_blocked", "not_admitted", "feed_rewrite_failed", "feed_too_long"}
                 else "model_error"
                 if isinstance(exc, (TimeoutError, RuntimeError))
                 else "agent_error"
@@ -2010,6 +2066,12 @@ class Agent:
             def audit_failure():
                 with self.ledger.transaction():
                     self.ledger.audit("agent.failed", trace_id=trace, code=code)
+                    if isinstance(conversation, FeedScene):
+                        self.ledger.audit(
+                            "feed.blocked" if code == "outbound_blocked" else "feed.failed",
+                            trace_id=trace,
+                            reason=code,
+                        )
 
             await self.kernel.persist(trace, audit_failure)
             intents = []
@@ -2158,6 +2220,8 @@ class Agent:
                 error={"code": "invalid_arguments", "message": ""},
             )
         if call.tool.startswith("core_"):
+            if call.tool in {"core_post_feed", "core_delete_feed"}:
+                return await owner_tool(self, trace, actor, call, images, token)
             if call.tool in {"core_remember", "core_forget", "core_recall"}:
                 return await self.memory.execute(
                     trace,
@@ -2532,6 +2596,79 @@ class Agent:
     async def finish(self, trace, status, intents, error=None):
         await self.kernel.seal(trace, status, intents, error)
         await self.kernel.delivery.deliver(trace, finalization=self.kernel.finalizations.get(trace))
+
+    async def submit_feed(self, *, topic, reason, tools=False, plugin_id=None):
+        config = self.config.get("feed")
+        if config is None:
+            raise ValueError("feed_not_configured")
+        validate_feed(topic=topic, reason=reason, tools=tools)
+        if self.admission.mode not in {"registered", "owner_present"}:
+            return ProactiveSubmission(status="not_admitted")
+        delivery = self.kernel.delivery
+        if (
+            self.shutting_down
+            or delivery.session_ending
+            or delivery.silenced
+            or (await self.proactive_pause.status())["paused"]
+        ):
+            return ProactiveSubmission(status="paused")
+        account = config["account"]
+        if not delivery.feed_allowed(account, config["visibility"]):
+            return ProactiveSubmission(status="not_admitted")
+        if channel_state(delivery.channels[account]).status != "online":
+            return ProactiveSubmission(status="busy")
+        finalization = OwnedFinalization(delivery)
+
+        async def accept():
+            trace = None
+            handed = False
+            try:
+                record = await self.kernel.open_record(
+                    feed=config, proactive=True, proactive_plugin=plugin_id
+                )
+                if record is None:
+                    return ProactiveSubmission(status="busy")
+                trace = record["trace_id"]
+                self._bind_finalization(trace, finalization)
+                reason_code = (
+                    reason if re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", reason) else "plugin_request"
+                )
+                await self.kernel.persist(
+                    trace,
+                    partial(audit_feed, self.ledger),
+                    trace,
+                    "feed.submitted",
+                    reason=reason_code,
+                )
+                target = FeedScene(config["scene"], account)
+
+                async def write():
+                    with bind_scene(target.scene, writing_feed=True):
+                        await self._run(
+                            trace,
+                            target,
+                            None,
+                            [],
+                            proactive=True,
+                            proactive_tools=tools,
+                            extra=FEED_INSTRUCTION + "\n话题：" + topic,
+                        )
+
+                future = await self.kernel.submit(trace, None, write)
+                self.track(self._settle_record(trace, finalization, future))
+                handed = True
+                return ProactiveSubmission(status="accepted", trace_id=trace)
+            finally:
+                if not handed:
+                    try:
+                        if trace:
+                            await self.kernel.seal(
+                                trace, "error", error={"code": "feed_failed", "message": ""}
+                            )
+                    finally:
+                        finalization.release()
+
+        return await self._intake(accept(), finalization)
 
     async def submit(
         self,

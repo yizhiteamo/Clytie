@@ -15,6 +15,7 @@ class Slot:
     animated: bool
     outgoing: bool
     web_host: str | None = None
+    product: bool = False
 
 
 def web_slots(invocation_id, host, assets, first_frames):
@@ -62,6 +63,21 @@ class ImageContext:
         self.picked = []
         self.next_picks = []
         self.web_reads = {}
+        self.feed_refs = {}
+        self.products = {}
+
+    def register_products(self, invocation_id, assets):
+        numbers = []
+        for index, ref in enumerate(assets):
+            if not ref.media_type.startswith("image/"):
+                continue
+            key = (invocation_id, index, "product")
+            slot = Slot(key, "", 2, "ok", ref, False, True, product=True)
+            self.products[key] = self.slots[key] = slot
+            if key not in self.numbers:
+                self.numbers[key] = len(self.numbers) + 1
+            numbers.append(self.numbers[key])
+        return numbers
 
     def register(self, message, offsets):
         if offsets:
@@ -77,7 +93,13 @@ class ImageContext:
         numbered = self.slots.values()
         if not main_reply:
             numbered = sorted(numbered, key=lambda s: (s.at, s.key))
-        self.numbers = {s.key: n for n, s in enumerate(numbered, 1)}
+        if self.products:
+            self.slots.update(self.products)
+            for key in self.slots:
+                if key not in self.numbers:
+                    self.numbers[key] = len(self.numbers) + 1
+        else:
+            self.numbers = {s.key: n for n, s in enumerate(numbered, 1)}
         # Equal timestamps still have a conversation order. Keep original part
         # order within one source, including a long message's continuation.
         source_order = {key: i for i, key in enumerate(dict.fromkeys(s.key[0] for s in slots))}
@@ -188,7 +210,7 @@ class ImageContext:
         return any(s.asset and k not in self.attached for k, s in self.slots.items())
 
     def choose(self, numbers):
-        by_number = {n: k for k, n in self.numbers.items()}
+        by_number = {self.numbers[k]: k for k in self.slots}
         if not isinstance(numbers, (list, tuple)) or not 1 <= len(numbers) <= min(10, self.limit):
             return False
         if any(

@@ -149,6 +149,7 @@ class PluginHost(MigrationMixin):
         self.credentials = {}
         self.accounts = {}
         self.proactive_backends = {}
+        self.feed_backends = {}
         self.upload_stores = {}
 
         def resolve_backends(cid, pid):
@@ -159,6 +160,11 @@ class PluginHost(MigrationMixin):
                 **(backends(cid, pid) if backends is not None else {}),
             }
             manifest = self.manifests.get(pid)
+            if cid in self.feed_backends and "feed" not in result:
+                submit, outcome, stats = self.feed_backends[cid]
+                result["feed"] = SimpleNamespace(
+                    submit=partial(submit, pid), result=partial(outcome, pid), stats=stats
+                )
             if cid in self.proactive_backends and "proactive" not in result:
                 submit, outcome = self.proactive_backends[cid]
                 result["proactive"] = SimpleNamespace(

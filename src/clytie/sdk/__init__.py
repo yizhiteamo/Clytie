@@ -7,9 +7,17 @@ from .clock import Clock
 from .context import CredentialUnavailable, PluginContext, ProcessHandle, WebSocketClosed
 from .plugin import PluginUnavailable
 from .transcriber import AudioTooLong, Transcriber
-from .types import QUOTA_UNKNOWN, ChannelState, ProactiveOutcome, ProactiveSubmission, Transcript
+from .types import (
+    QUOTA_UNKNOWN,
+    ChannelState,
+    FeedFeatures,
+    FeedStats,
+    ProactiveOutcome,
+    ProactiveSubmission,
+    Transcript,
+)
 
-__version__ = "0.31.0"
+__version__ = "0.32.0"
 __all__ = [
     "BackupEntry",
     "BackupProvider",
@@ -20,6 +28,8 @@ __all__ = [
     "PluginUnavailable",
     "ChannelUnavailable",
     "ChannelState",
+    "FeedFeatures",
+    "FeedStats",
     "Transcriber",
     "AudioTooLong",
     "MediaTooLarge",

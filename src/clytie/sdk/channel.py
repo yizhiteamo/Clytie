@@ -6,7 +6,7 @@ from typing import Protocol, runtime_checkable
 
 from .cancellation import CancelToken
 from .plugin import PluginUnavailable
-from .types import ChannelFeatures, DeliveryIntent, EventEnvelope, Receipt
+from .types import AssetRef, ChannelFeatures, DeliveryIntent, EventEnvelope, FeedVisibility, Receipt
 
 
 @runtime_checkable
@@ -39,6 +39,21 @@ class ChannelUnavailable(PluginUnavailable):
 
 class MediaTooLarge(Exception):
     """平台返回的媒体内容超过本次请求的字节上限。"""
+
+
+class FeedChannel(Channel, Protocol):
+    """声明 feed 的平台提供的可选扩展。"""
+
+    async def post_feed(
+        self,
+        intent_id: str,
+        text: str,
+        images: list[AssetRef],
+        visibility: FeedVisibility,
+        cancel: CancelToken,
+    ) -> Receipt: ...
+
+    async def delete_feed(self, intent_id: str, post_id: str, cancel: CancelToken) -> Receipt: ...
 
 
 class HistoryChannel(Channel, Protocol):

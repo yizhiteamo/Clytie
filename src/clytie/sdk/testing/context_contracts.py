@@ -9,6 +9,7 @@ from clytie.sdk.immutable import thaw
 from clytie.sdk.types import (
     ApiResponse,
     AssetRef,
+    FeedStats,
     HttpResponse,
     MemoryRecord,
     ModelTurn,
@@ -264,6 +265,22 @@ async def assert_proactive_contract(proactive, parts):
             pass
         else:
             raise AssertionError("invalid proactive submission accepted")
+
+
+async def assert_feed_contract(feed):
+    """使用已配置、可接受提交的假后端检查动态接口。"""
+    before = await feed.stats()
+    assert isinstance(before, FeedStats)
+    assert_roundtrip(before)
+    submission = await feed.submit(topic="fictional topic", reason="contract", tools=True)
+    assert isinstance(submission, ProactiveSubmission) and submission.status == "accepted"
+    assert (await feed.result(submission.trace_id)).status == "pending"
+    assert (await feed.result("f" * 32)).status == "not_found"
+    await rejects_async(
+        ValueError, lambda: feed.submit(topic="fiction", reason="contract", tools=1)
+    )
+    assert await feed.stats() == before
+    await assert_task_cancellation(feed.stats)
 
 
 async def assert_subprocess_contract(process):

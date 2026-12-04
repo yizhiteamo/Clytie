@@ -462,8 +462,16 @@ class Kernel:
             finished = await finalization.persist(
                 self.ledger.finish_invocation, inv["invocation_id"], result
             )
-            if finished and isinstance(result, HostedToolResult) and result.first_frames:
+            if (
+                finished
+                and isinstance(result, HostedToolResult)
+                and (result.first_frames or result.assets)
+            ):
                 result = result.model_copy(update={"invocation_id": inv["invocation_id"]})
+            elif finished and result.assets:
+                result = HostedToolResult(
+                    **result.model_dump(mode="python"), invocation_id=inv["invocation_id"]
+                )
             return result
         except asyncio.CancelledError:
             # task.result() 的取消仍由原有分支处理；这里只收尾外部取消。
@@ -492,6 +500,8 @@ class Kernel:
                 invocation_id=inv["invocation_id"],
                 material_first_frames=inv["material_first_frames"],
             )
+        elif (inv["result"] or {}).get("assets"):
+            existing.update(invocation_id=inv["invocation_id"], material_first_frames=[])
         return existing
 
     async def seal(self, trace, status, intents=(), error=None):

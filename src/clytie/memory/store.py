@@ -214,6 +214,8 @@ class MemoryStore:
         ]
 
     def visible(self, record, scene, conversation_id, permissions=None):
+        from clytie.plugin_host.memory import in_feed
+
         if record.retracted or scene == "stranger_private":
             return False
         if permissions is not None:
@@ -221,6 +223,12 @@ class MemoryStore:
                 return False
             if record.visibility == "private" and "memory.read.private" not in permissions:
                 return False
+        if in_feed():
+            # 写动态沿用对外投影中的档案、群来源等限制，只进一步收紧私聊可见等级。
+            origin = origins.resolve(self, record)
+            if record.visibility != "public" or not origin or origin[1]["scene"] != "owner_private":
+                return False
+            conversation_id = None
         private = self.config.get("memory", {}).get("private_scenes", ["owner_private"])
         internal = self.config.get("names", {}).get("internal_scenes", ["owner_private"])
         if record.visibility == "private" and scene not in private:

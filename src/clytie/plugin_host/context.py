@@ -5,10 +5,11 @@ from functools import partial
 from random import Random
 from types import SimpleNamespace
 
-from clytie.sdk.context import ServiceUnavailable, validate_proactive
+from clytie.sdk.context import ServiceUnavailable, validate_feed, validate_proactive
 from clytie.sdk.immutable import FrozenDict
 from clytie.sdk.types import (
     AssetRef,
+    FeedStats,
     HttpResponse,
     ModelTurn,
     ProactiveOutcome,
@@ -77,6 +78,22 @@ class Proactive:
 
     async def result(self, trace_id):
         return ProactiveOutcome.model_validate(await self._backend.result(trace_id))
+
+
+class Feed:
+    def __init__(self, backend):
+        self._backend = backend
+
+    async def submit(self, *, topic, reason, tools=False):
+        validate_feed(topic=topic, reason=reason, tools=tools)
+        result = await self._backend.submit(topic=topic, reason=reason, tools=tools)
+        return ProactiveSubmission.model_validate(result)
+
+    async def result(self, trace_id):
+        return ProactiveOutcome.model_validate(await self._backend.result(trace_id))
+
+    async def stats(self):
+        return FeedStats.model_validate(await self._backend.stats())
 
 
 class Context(SimpleNamespace):
@@ -415,6 +432,7 @@ def build_context(host, runtime, config, backends, *, permissions=None, migratio
         "network": "http",
         "network.public": "http",
         "message.proactive": "proactive",
+        "feed.submit": "feed",
         "subprocess": "subprocess",
     }
     for permission, name in options.items():
@@ -444,6 +462,8 @@ def build_context(host, runtime, config, backends, *, permissions=None, migratio
             backend = Peer(backend)
         elif name == "proactive":
             backend = Proactive(backend)
+        elif name == "feed":
+            backend = Feed(backend)
         values[name] = backend
     if "network" in granted:
         if "websocket" not in backends:
@@ -491,6 +511,7 @@ def build_context(host, runtime, config, backends, *, permissions=None, migratio
         "asset_writer": ("put",),
         "peer": ("send", "request"),
         "proactive": ("submit", "result"),
+        "feed": ("submit", "result", "stats"),
         "identity": (
             "resolve_actor",
             "resolve_conversation",

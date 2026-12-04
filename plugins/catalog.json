@@ -270,7 +270,7 @@
         "url": null
       },
       "summary": "正向文本 WebSocket、可信账号核验与明确发送收据。",
-      "version": "0.5.0"
+      "version": "0.6.0"
     },
     {
       "category": "behavior",
@@ -286,6 +286,24 @@
         "url": null
       },
       "summary": "按聊天语境分段、引用与间隔发送。",
+      "version": "0.1.0"
+    },
+    {
+      "category": "behavior",
+      "conflicts": [],
+      "dependencies": {},
+      "id": "social-feed",
+      "name": "她的动态",
+      "permissions": [
+        "feed.submit"
+      ],
+      "release_notes": null,
+      "signature": null,
+      "source": {
+        "kind": "official",
+        "url": null
+      },
+      "summary": "在活跃时间内提醒伴侣写动态。",
       "version": "0.1.0"
     },
     {
