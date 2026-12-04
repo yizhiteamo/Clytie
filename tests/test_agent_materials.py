@@ -1,10 +1,13 @@
 import pytest
+import yaml
 
 from clytie.agent.policy import text_parts
 from clytie.sdk.types import ModelTurn
 
 from .host_helpers import enable
-from .test_agent import event, finish, make_agent
+from .test_agent import ScriptModel, event, finish, make_agent
+from .test_config import write_yaml
+from .test_storage_agent_lifecycle import inbound, private_home
 
 
 def tool_round(name, arguments):
@@ -33,6 +36,61 @@ ARTICLE = {
     "url": "https://fictional.example/",
     "text": "fictional text " * 12 + "final-marker",
 }
+
+
+async def test_recall_read_page_with_storage_owner_and_wait_stop(tmp_path, monkeypatch):
+    from clytie.plugin_host.http import HttpBackend
+    from clytie.sdk.testing import MockClock
+    from clytie.sdk.types import HttpResponse
+    from clytie.supervisor.companion import Companion
+
+    async def fake_get(self, method, url, **kwargs):
+        assert method == "GET" and url == ARTICLE["url"]
+        return HttpResponse(
+            status=200,
+            headers={"content-type": "text/plain"},
+            body=ARTICLE["text"].encode(),
+        )
+
+    monkeypatch.setattr(HttpBackend, "request", fake_get)
+    home = private_home(tmp_path)
+    path = home / "companions/companion_a/companion.yaml"
+    config = yaml.safe_load(path.read_text(encoding="utf-8"))
+    config["plugins"]["web-tools"] = {
+        "enabled": True,
+        "config": {"model": "fictional", "credential": "offline"},
+    }
+    write_yaml(path, config)
+    runtime = Companion(home, "companion_a", MockClock())
+    await runtime.start()
+    try:
+        agent, owner = runtime.agent, runtime.storage_owner
+        model = ScriptModel(tool_round("read_url", {"url": ARTICLE["url"]}))
+        agent.features = model.features()
+        monkeypatch.setattr(agent.model, "generate", model.generate)
+        await agent.receive(inbound(runtime))
+        await agent.drain()
+        assert ARTICLE["text"] in context_text(model.requests[-1])
+
+        runtime.clock.advance(16 * 60)
+        before = len(model.requests)
+        model.turns.append(tool_round("core_recall_material", {"number": 1}))
+        reservations = set(owner._finalizers)
+        try:
+            await agent.receive(inbound(runtime))
+            await agent.drain()
+            assert "core_recall_material" in model.requests[before].callable_tools
+            assert ARTICLE["text"] not in context_text(model.requests[before])
+            results = [m for m in model.requests[-1].messages if m.role == "tool"]
+            assert [text_parts(m.parts).splitlines()[-1] for m in results] == [ARTICLE["text"]]
+            assert owner._finalizers == reservations
+        finally:
+            # A broken recall can strand its reservation and block the fixture's shutdown.
+            for token in owner._finalizers - reservations:
+                owner.release_finalizer(token, executor_finished=True, obligations_complete=True)
+    finally:
+        await runtime.stop("wait")
+    assert owner.status()["finalizers"] == 0
 
 
 @pytest.mark.parametrize("excluded", [False, True])

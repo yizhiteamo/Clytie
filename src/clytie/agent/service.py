@@ -56,7 +56,7 @@ from .context import Context, message
 from .image_context import ImageContext, Slot, view_tool, web_message, web_slots
 from .image_inputs import InvalidImageInput, resolve_image_inputs
 from .judgment import AttentionJudgments
-from .materials import NOTICE, RECALL, Materials, source_host
+from .materials import NOTICE, RECALL, Materials, recall_material, source_host
 from .persona import Persona
 from .plugin_models import PluginModels
 from .policy import CATEGORIES, Boundary, Outbound, Protection, fast_cancel, text_parts
@@ -1871,7 +1871,7 @@ class Agent:
                     token.raise_if_cancelled()
                     if call.tool == RECALL.name and RECALL in specs:
                         result = await self.kernel.persist(
-                            trace, self._recall_material, trace, materials, call
+                            trace, self._recall_material, trace, materials.ids, call
                         )
                     elif call.tool == VIEW.name and VIEW in specs:
                         valid = not call.arguments
@@ -2304,9 +2304,9 @@ class Agent:
             )
         return result
 
-    def _recall_material(self, trace, materials, call):
+    def _recall_material(self, trace, ids, call):
         with self.ledger.transaction():
-            result = materials.recall(self.ledger, call)
+            result = recall_material(self.ledger, ids, call)
             number = call.arguments.get("number")
             self.ledger.audit(
                 "core.tool",

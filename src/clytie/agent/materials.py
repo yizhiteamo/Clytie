@@ -94,24 +94,25 @@ class Materials:
                     offset += 1 + len(entries[-1])
         return NOTICE + "\n" + "\n".join(entries) if entries else ""
 
-    def recall(self, ledger, call):
-        number = call.arguments.get("number")
-        if (
-            set(call.arguments) != {"number"}
-            or type(number) is not int
-            or not self.ids
-            or not 1 <= number <= len(self.ids)
-        ):
-            text = "资料编号无效。"
-        else:
-            row = ledger.get("invocation", self.ids[number - 1])
-            material = ((row or {}).get("result") or {}).get("material")
-            if material:
-                return ToolResult(
-                    call_id=call.call_id,
-                    status="ok",
-                    data={},
-                    content=NOTICE + "\n" + material["title"] + "\n" + material["text"],
-                )
-            text = "这份资料已清除。"
-        return ToolResult(call_id=call.call_id, status="error", data={}, content=text)
+
+def recall_material(ledger, ids, call):
+    number = call.arguments.get("number")
+    if (
+        set(call.arguments) != {"number"}
+        or type(number) is not int
+        or not ids
+        or not 1 <= number <= len(ids)
+    ):
+        text = "资料编号无效。"
+    else:
+        row = ledger.get("invocation", ids[number - 1])
+        material = ((row or {}).get("result") or {}).get("material")
+        if material:
+            return ToolResult(
+                call_id=call.call_id,
+                status="ok",
+                data={},
+                content=NOTICE + "\n" + material["title"] + "\n" + material["text"],
+            )
+        text = "这份资料已清除。"
+    return ToolResult(call_id=call.call_id, status="error", data={}, content=text)
