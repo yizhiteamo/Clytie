@@ -82,6 +82,7 @@
 | `core_view_appearance` | 模型支持图片，上下文已附图片，有可用形象参考图，且图片上限至少为 2 | 对照当前或旧形象，至少保留一张待对比图片（appearance-spec §7） |
 | `core_recall_material` | 上下文中有资料摘要行时 | 按 `[资料N]` 取回那份资料的全文（content-spec §7，B9a） |
 | `core_report_boundary` | 说话人不是主人、也不是同部署的伴侣时 | 登记一次越界请求（第 7.2 节） |
+| `core_post_feed` / `core_delete_feed` | 本批次说话人为主人，且伴侣配置了 `feed` | 主人要求时发一条动态、删一条动态（feed-spec §5，D1） |
 
 - 本体工具的调用**不算能力调用**：不领取幂等键，不把记录升级为 task，不触发任务状态回应和任务单。调用和结果写入审计。
 - 本体工具不受 `permissions` 配置控制，按上表的条件提供。

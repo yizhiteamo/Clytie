@@ -160,6 +160,7 @@ Codex 向用户报告进度时固定为四项，每项一两句，总共不超�
 | `docs/architecture/comic-spec.md` | C 漫画工具与漫画简报：`comic-maker` 插件、角色表、字体库、`appearance.read`、能力之间的服务调用 |
 | `docs/architecture/proactive-spec.md` | B8 主动私聊与睡眠作息：`proactive-chat` 插件、主动开口使用能力、暂停主动聊天、B8b 已确认的方向 |
 | `docs/architecture/prompt-cache-spec.md` | B13 让提示缓存生效：装配顺序、聊天记录窗口按段推进、写法稳定、工具列表稳定、缓存断点、`openai-api` 的 `prompt_cache` |
+| `docs/architecture/feed-spec.md` | D1 她的动态：平台的发动态能力（SDK 0.32）、在对外场景中写动态、主人让她发和删、最近的动态、`social-feed` 插件 |
 | `docs/architecture/speech-style-spec.md` | B16 说话风格：本体的说话规则和开关、主人纠正说法时记下、上线前后的统计 |
 | `docs/architecture/task-feedback-spec.md` | B15 看不到任务表情时先说一句：按会话类型声明表情回应、本轮状态提示、接单时发出 |
 | `docs/architecture/image-input-spec.md` | V3 插件使用聊天中的图片：`media.inbound.read`、`image_input`、临时引用、需要确认的权限、改图带图 |
