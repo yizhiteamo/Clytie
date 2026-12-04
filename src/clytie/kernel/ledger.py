@@ -11,7 +11,7 @@ from clytie.plugin_host.material_images import HostedToolResult
 from clytie.sdk.types import FeedStats, ProactiveOutcome
 from clytie.storage.owner import before_storage_commit
 
-from .projection import redact, visible
+from .projection import capability_origin, redact, visible
 
 SCHEMA_VERSION = 5
 EXEC_TERMINAL = {"ok", "error", "denied", "cancelled", "interrupted"}
@@ -461,6 +461,7 @@ class Ledger:
                 record["proactive_plugin"] = proactive_plugin
             if feed is not None:
                 record["feed"] = True
+                record["origin"] = "proactive"
             if prepared_trace:
                 record["model_calls"] = 1
                 for group in partial_groups:
@@ -619,7 +620,7 @@ class Ledger:
             self.put("record", trace, r)
             invocation = dict(
                 invocation_id=uuid4().hex,
-                origin="proactive" if r.get("proactive") else "message",
+                origin=capability_origin(r),
                 trace_id=trace,
                 plugin_id=plugin_id,
                 tool=call.tool,
@@ -645,7 +646,9 @@ class Ledger:
                     invocation_id=invocation["invocation_id"],
                 )
             if r.get("proactive"):
-                self.audit("proactive.tool", trace_id=trace, tool=call.tool, origin="proactive")
+                self.audit(
+                    "proactive.tool", trace_id=trace, tool=call.tool, origin=capability_origin(r)
+                )
             self.put("invocation", invocation["invocation_id"], invocation)
         return invocation, first
 

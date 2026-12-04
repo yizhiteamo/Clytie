@@ -5,6 +5,14 @@ from clytie.config import load_home
 from .test_config import make_home, write_yaml
 
 
+def test_real_conversation_ids_cannot_use_virtual_feed_prefix(tmp_path):
+    home, repo, instance, _ = make_home(tmp_path)
+    instance["conversations"]["feed:example"] = instance["conversations"].pop("test_group")
+    write_yaml(home / "clytie.local.yaml", instance)
+    report = load_home(home, repo_root=repo)
+    assert any(issue.pointer == "/conversations/feed:example" for issue in report.errors)
+
+
 def test_feed_defaults_apply_only_to_configured_companions(tmp_path):
     home, repo, _, companion = make_home(tmp_path)
     assert "feed" not in load_home(home, repo_root=repo).plugin_configs["companion_a"]["config"]

@@ -62,6 +62,7 @@
     },
     "conversations": {
       "type": "object",
+      "propertyNames": {"not": {"pattern": "^feed:"}},
       "patternProperties": {
         "^x-": {}
       },

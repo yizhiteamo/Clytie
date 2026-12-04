@@ -2,6 +2,7 @@
 
 ## SDK 0.32.0（她的动态）
 
+- `Invocation.origin`、`task.started.origin` 和 `TaskSummary.origin` 新增 `feed`，旧插件可以忽略该取值。写动态时说话人为空，能力和服务收到编号为 `feed:<account>` 的虚拟群会话。此编号可用于隔离插件数据，禁止作为聊天投递目标。
 - 平台可用 `ChannelFeatures.feed` 声明字数、图片张数和可见范围，提供 `post_feed`、`delete_feed`，返回 `Receipt`。旧平台默认没有动态能力。
 - 申请普通权限 `feed.submit` 的插件可通过 `ctx.feed.submit` 提交写动态的话题，通过 `result` 查询自己的提交，通过 `stats` 获取实例时区当天发出的数量及最近发出时间。测试会话模式下提交返回 `not_admitted`。
 

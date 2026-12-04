@@ -22,6 +22,7 @@ from clytie.config import thaw
 from clytie.config.tool_parameters import parameter_nodes
 from clytie.kernel.delivery import OwnedFinalization
 from clytie.kernel.events import background
+from clytie.kernel.feed import feed_conversation
 from clytie.kernel.ledger import EXEC_TERMINAL
 from clytie.kernel.service import record_scope
 from clytie.kernel.task_card import render_task_card
@@ -36,6 +37,7 @@ from clytie.sdk.channel import channel_state
 from clytie.sdk.context import ServiceCall, validate_feed, validate_proactive
 from clytie.sdk.immutable import FrozenList
 from clytie.sdk.types import (
+    Actor,
     Budget,
     ChatMessage,
     Conversation,
@@ -689,11 +691,26 @@ class Agent:
             and (actor.role == "owner" or actor.actor_id not in scope.get("exclude", ()))
         )
 
+    def proactive_actor(self, conversation):
+        if isinstance(conversation, FeedScene):
+            if self.admission.owner:
+                return Actor(
+                    actor_id=self.admission.owner, role="owner", channel_id=conversation.channel_id
+                )
+            return None
+        if conversation.kind == "private":
+            return self.admission.private_actors.get(conversation.conversation_id)
+        return None
+
     def service_allowed(self, call, tool):
         actor = call.actor
         if actor is None:
-            actor = self.admission.private_actors.get(call.conversation.conversation_id)
-            if call.conversation.kind != "private" or actor is None or actor.role != "owner":
+            conversation = call.conversation
+            config = self.config.get("feed")
+            if config and conversation == feed_conversation(config["account"], config["scene"]):
+                conversation = FeedScene(config["scene"], config["account"])
+            actor = self.proactive_actor(conversation)
+            if actor is None or actor.role != "owner":
                 return False
             declaration = self.declarations().get(tool)
             if declaration is None or (self.protection.active and declaration[1].get("heavy")):
@@ -737,7 +754,7 @@ class Agent:
         limits = self.config.get("proactive", {}).get("tools", {})
         counts = {}
         if proactive:
-            actor = self.admission.private_actors.get(conversation.conversation_id)
+            actor = self.proactive_actor(conversation)
             if actor is None or actor.role != "owner":
                 return [], "主动能力只可用于已登记的主人私聊"
             counts = await run_sync(self.ledger, self.ledger.proactive_counts)
@@ -1676,9 +1693,7 @@ class Agent:
         specs, states = await self.tools(
             conversation, actor, proactive, proactive_tools=proactive_tools
         )
-        scope_actor = (
-            self.admission.private_actors.get(conversation.conversation_id) if proactive else actor
-        )
+        scope_actor = self.proactive_actor(conversation) if proactive else actor
         limit = self.config.get("vision", {}).get("max_images", 30)
         if snapshot is None:
             images = ImageContext(limit)
@@ -1711,6 +1726,7 @@ class Agent:
                 snapshot.render_images(limit, selected_refs)
         if (
             materials.has_summary
+            and not isinstance(conversation, FeedScene)
             and self.features.supports_tools
             and (not proactive or proactive_tools)
             and self.scope_allows(scope_actor, RECALL.name, conversation)
@@ -1959,10 +1975,14 @@ class Agent:
                         result_assets.append(result.assets)
                     content = result.content
                     if (
-                        result.assets
+                        result.status == "ok"
+                        and result.assets
                         and isinstance(result, HostedToolResult)
                         and result.invocation_id
-                        and any(s.name == "core_post_feed" for s in specs)
+                        and (
+                            isinstance(conversation, FeedScene)
+                            or any(s.name == "core_post_feed" for s in specs)
+                        )
                     ):
                         numbers = images.register_products(result.invocation_id, result.assets)
                         if numbers:
@@ -2016,9 +2036,7 @@ class Agent:
                 await self.finish(trace, "ok", [])
                 return
             if writing_feed:
-                assets = [
-                    a for group in result_assets for a in group if a.media_type.startswith("image/")
-                ]
+                assets = [slot.asset for slot in images.products.values()]
                 intent = await prepare_post(self, trace, text, assets, token)
                 token.raise_if_cancelled()
                 await self.finish(trace, "ok", [intent])
@@ -2169,9 +2187,7 @@ class Agent:
         images=None,
         on_accepted=None,
     ):
-        permission_actor = (
-            self.admission.private_actors.get(conversation.conversation_id) if proactive else actor
-        )
+        permission_actor = self.proactive_actor(conversation) if proactive else actor
         if not self.scope_allows(permission_actor, call.tool, conversation):
             return ToolResult(
                 data={},
@@ -2256,12 +2272,18 @@ class Agent:
             await self.kernel.persist(trace, audit_core_tool)
             return ToolResult(data={}, call_id=call.call_id, status="ok", content=content)
         reg = next(r for r in self.host.registrations(self.cid, "tool") if r.key == call.tool)
+        writing_feed = isinstance(conversation, FeedScene)
+        plugin_conversation = (
+            feed_conversation(conversation.channel_id, conversation.scene)
+            if writing_feed
+            else conversation
+        )
         inv = Invocation(
             companion_id=self.cid,
             actor=actor,
-            conversation=conversation,
+            conversation=plugin_conversation,
             trace_id=trace,
-            origin="proactive" if proactive else "message",
+            origin="feed" if writing_feed else "proactive" if proactive else "message",
         )
         image_reader = None
         image_frame = None
@@ -2300,7 +2322,7 @@ class Agent:
             image_frame = Frame(
                 self.cid,
                 reg.plugin_id,
-                ServiceCall(trace, actor, conversation, token),
+                ServiceCall(trace, actor, plugin_conversation, token),
                 tool_registration=reg,
             )
             await self.kernel.persist(trace, self._audit_input_images, trace, call.tool, numbers)
@@ -2613,10 +2635,15 @@ class Agent:
         ):
             return ProactiveSubmission(status="paused")
         account = config["account"]
+        channel = delivery.channels.get(account)
+        if (
+            channel is None
+            or channel_state(channel).status != "online"
+            or delivery.channel_errors.get(account) == "auth_invalid"
+        ):
+            return ProactiveSubmission(status="busy")
         if not delivery.feed_allowed(account, config["visibility"]):
             return ProactiveSubmission(status="not_admitted")
-        if channel_state(delivery.channels[account]).status != "online":
-            return ProactiveSubmission(status="busy")
         finalization = OwnedFinalization(delivery)
 
         async def accept():

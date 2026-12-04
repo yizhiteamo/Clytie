@@ -3,6 +3,8 @@
 from copy import deepcopy
 from types import SimpleNamespace
 
+from clytie.kernel.feed import FEED_PREFIX
+
 REASONS = (
     "not_test_conversation",
     "not_registered",
@@ -12,6 +14,7 @@ REASONS = (
     "unknown_kind",
     "owner_absent",
     "membership_unknown",
+    "virtual_conversation",
 )
 
 
@@ -80,6 +83,8 @@ class Admission:
                     )
 
     def reason(self, conversation, sender):
+        if (conversation.conversation_id or "").startswith(FEED_PREFIX):
+            return "virtual_conversation"
         if conversation.kind not in {"private", "group"}:
             return "unknown_kind"
         if conversation.kind == "private" and (
@@ -165,6 +170,8 @@ class Admission:
         return reason is None
 
     async def allows_delivery_checked(self, intent, inbound):
+        if (intent.conversation_id or "").startswith(FEED_PREFIX):
+            return False
         if self.allows_delivery(intent, inbound):
             return True
         if self.mode != "owner_present":
@@ -208,6 +215,8 @@ class Admission:
         return reason is None
 
     def allows_delivery(self, intent, inbound):
+        if (intent.conversation_id or "").startswith(FEED_PREFIX):
+            return False
         target = self.conversations.get(intent.conversation_id)
         sender = None
         if inbound:

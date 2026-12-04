@@ -14,9 +14,10 @@ from clytie.sdk.types import BusEvent, Denial, Invocation, TaskSummary, ToolResu
 
 from .delivery import Delivery, OwnedFinalization
 from .events import EventBus, background
+from .feed import feed_conversation
 from .ledger import EXEC_TERMINAL, dump
-from .projection import visible
-from .query import record_timings, task_origin
+from .projection import capability_origin, visible
+from .query import record_timings
 from .queue import ConversationQueue
 from .reactions import Reactions
 
@@ -256,14 +257,19 @@ class Kernel:
         on_accepted=None,
     ):
         r = await finalization.persist(self.ledger.get, "record", trace)
-        origin = task_origin(r)
+        origin = capability_origin(r)
         invocation = invocation.model_copy(
-            update={"origin": origin, "actor": None if origin == "proactive" else r["requester"]}
+            update={"origin": origin, "actor": r["requester"] if origin == "message" else None}
         )
         principal = invocation.actor
         if (
-            origin == "proactive"
-            and invocation.conversation.kind == "private"
+            (
+                (origin == "proactive" and invocation.conversation.kind == "private")
+                or (
+                    origin == "feed"
+                    and invocation.conversation == feed_conversation(r["channel_id"], r["scene"])
+                )
+            )
             and permission_actor is not None
             and permission_actor.role == "owner"
         ):
@@ -332,7 +338,7 @@ class Kernel:
                     tool=r["tool"],
                     actor_id=invocation.actor.actor_id if invocation.actor else None,
                     origin=origin,
-                    conversation_id=r["conversation_id"],
+                    conversation_id=invocation.conversation.conversation_id,
                 ),
             )
             await self.reactions.request(trace, "accepted", finalization=finalization)
@@ -564,8 +570,10 @@ class Kernel:
             tool=r["tool"],
             status="error" if r["exec_status"] == "interrupted" else r["exec_status"],
             actor_id=(r["requester"] or {}).get("actor_id"),
-            origin=task_origin(r),
-            conversation_id=r["conversation_id"],
+            origin=capability_origin(r),
+            conversation_id=feed_conversation(r["channel_id"], r["scene"]).conversation_id
+            if r.get("feed")
+            else r["conversation_id"],
             scene=r["scene"],
             started_at=r["started_at"] or r["claimed_at"],
             finished_at=r["finished_at"],

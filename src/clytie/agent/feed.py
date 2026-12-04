@@ -31,6 +31,7 @@ class FeedScene:
     scene: str
     channel_id: str
     conversation_id: None = None
+    kind = "group"
 
 
 def tool_specs(max_images):

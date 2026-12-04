@@ -23,6 +23,8 @@ from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from referencing import Registry
 from referencing.exceptions import NoSuchResource, Unresolvable
 
+from clytie.kernel.feed import FEED_PREFIX
+
 from .assets import AssetDeclarationError, resolved_dependencies, validate_asset_schema
 from .audio import transcription_hints
 from .permissions import pending_permissions, permission_notice
@@ -693,6 +695,13 @@ def load_home(
     conversations = _entries(instance.get("conversations"))
     conversation_identities = set()
     for name, conversation in conversations.items():
+        if name.startswith(FEED_PREFIX):
+            reader.issue(
+                instance_file,
+                ("conversations", name),
+                "conversation ID outside reserved feed: prefix",
+                name,
+            )
         if not isinstance(conversation, dict):
             continue
         identity = tuple(conversation.get(k) for k in ("channel", "kind", "platform_id"))

@@ -93,11 +93,12 @@ class Plugin:
             self.state["queue"].append({"kind": "minimum", "at": instant.isoformat()})
             self.state["queue"].sort(key=self.at)
 
-    async def reconcile(self, now, stats):
+    async def reconcile(self, now):
         pending = self.state["pending"]
         outcome = await self.ctx.feed.result(pending["trace"])
         if outcome.status == "pending":
             return
+        stats = await self.ctx.feed.stats()
         self.state["pending"] = None
         if outcome.status == "declined":
             self.state["declined"] += 1
@@ -107,6 +108,7 @@ class Plugin:
             elif outcome.status != "not_found":
                 self.schedule_minimum(now + self.retry)
         await self.save()
+        return stats
 
     async def on_tick(self, tick):
         async with self.lock:
@@ -117,11 +119,12 @@ class Plugin:
             self.refresh(now)
             if self.state["day"] != old_day:
                 await self.save()
-            stats = await self.ctx.feed.stats()
             if self.state["pending"]:
-                await self.reconcile(now, stats)
-                if self.state["pending"]:
+                stats = await self.reconcile(now)
+                if stats is None:
                     return
+            else:
+                stats = await self.ctx.feed.stats()
             queue = self.state["queue"]
             while queue and self.at(queue[0]) <= now:
                 slot = queue.pop(0)

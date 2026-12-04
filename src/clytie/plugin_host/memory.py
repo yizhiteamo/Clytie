@@ -25,7 +25,10 @@ _current: ContextVar[_Scope | None] = ContextVar("plugin_call_scene", default=No
 def bind_scene(
     scene="public_group", conversation_id=None, *, consolidator=None, writing_feed=False
 ):
-    scope = _Scope(scene, conversation_id, consolidator, writing_feed=writing_feed or in_feed())
+    writing_feed = writing_feed or in_feed()
+    scope = _Scope(
+        scene, None if writing_feed else conversation_id, consolidator, writing_feed=writing_feed
+    )
     token = _current.set(scope)
     try:
         yield

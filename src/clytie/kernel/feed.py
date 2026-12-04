@@ -4,7 +4,15 @@ import json
 from datetime import datetime
 from typing import Literal
 
-from clytie.sdk.types import DeliveryIntent, FeedVisibility
+from clytie.sdk.types import Conversation, DeliveryIntent, FeedVisibility
+
+FEED_PREFIX = "feed:"
+
+
+def feed_conversation(account, scene):
+    return Conversation(
+        conversation_id=FEED_PREFIX + account, channel_id=account, kind="group", scene=scene
+    )
 
 
 class FeedIntent(DeliveryIntent):

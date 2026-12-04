@@ -3,6 +3,12 @@
 from copy import deepcopy
 
 
+def capability_origin(record):
+    if record.get("feed"):
+        return "feed"
+    return "proactive" if record.get("proactive") else "message"
+
+
 def redact(value, schema):
     if not isinstance(schema, dict):
         return deepcopy(value)

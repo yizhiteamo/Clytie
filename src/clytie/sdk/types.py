@@ -412,10 +412,13 @@ class ModelTurn(SDKModel):
     error: ErrorInfo | None = None
 
 
+TaskOrigin = Literal["message", "proactive", "feed"]
+
+
 class Invocation(SDKModel):
     companion_id: str
     actor: Actor | None
-    origin: Literal["message", "proactive"] = "message"
+    origin: TaskOrigin = "message"
     conversation: Conversation
     trace_id: TraceId
     task_id: TaskId | None = None
@@ -773,7 +776,7 @@ class TaskStartedPayload(SDKModel):
     trace_id: TraceId
     tool: str
     actor_id: str | None
-    origin: Literal["message", "proactive"] = "message"
+    origin: TaskOrigin = "message"
     conversation_id: str
 
 
@@ -783,7 +786,7 @@ class TaskSummary(SDKModel):
     tool: str
     status: Literal["ok", "error", "denied", "cancelled"]
     actor_id: str | None
-    origin: Literal["message", "proactive"] = "message"
+    origin: TaskOrigin = "message"
     conversation_id: str
     scene: str
     started_at: UTCDateTime

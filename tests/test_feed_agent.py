@@ -314,6 +314,22 @@ async def test_feed_projection_is_shared_by_injection_recall_and_plugin_view(set
         assert {row.content for row in normal} == {labels[0], labels[1], labels[3]}
 
 
+@pytest.mark.parametrize("finish_reason", ["error", "deadline"])
+async def test_failed_feed_sees_no_chat_history_and_sends_no_fallback(setup_agent, finish_reason):
+    agent, channel, model = await setup_agent(
+        stop("ordinary reply"), {"finish": finish_reason, "text": "discard"}
+    )
+    await agent.receive(event(agent, "fictional owner chat marker"))
+    await agent.drain()
+    chat_count = len(channel.sent)
+    submission = await submit(agent)
+    await agent.drain()
+    assert "fictional owner chat marker" not in str(model.requests[-1].messages)
+    assert "ordinary reply" not in str(model.requests[-1].messages)
+    assert not channel.posts and len(channel.sent) == chat_count
+    assert agent.ledger.feed_result("social-feed", submission.trace_id).status == "failed"
+
+
 async def test_only_one_feed_can_be_written_and_unknown_is_counted(setup_agent):
     import asyncio
 
@@ -379,5 +395,136 @@ async def test_owner_publishes_current_image_by_number(tmp_path, monkeypatch, so
 
         assert image.asset_id == hashlib.sha256(expected).hexdigest()
         assert (body, visibility) == ("paper", "public")
+    finally:
+        await finish(agent)
+
+
+async def test_feed_capability_origin_assets_events_and_shared_allowance(setup_agent, monkeypatch):
+    from clytie.plugin_host.memory import memory_view
+    from clytie.sdk.types import ToolResult
+
+    from .test_vision_image import encoded_image
+
+    agent, channel, model = await setup_agent(
+        tool("echo", text="paper"), stop("collection"), proactive={"tools": {"echo": {"daily": 1}}}
+    )
+    capability = agent.host.registrations(agent.cid, "tool")[0].implementation
+    for level in ["public", "relationship", "private"]:
+        write(agent, "garden blossom " + level, visibility=level, explicit=True)
+    projected = memory_view(agent.memory.store, {"memory.read.private"})
+    products = [
+        await agent.host.asset_store.put(
+            agent.cid, encoded_image("PNG", color=color), "image/png", "fixture"
+        )
+        for color in ["red", "green", "blue"]
+    ]
+    seen = []
+
+    async def execute(plan, inv, cancel):
+        visible = await projected.search("blossom")
+        assert [item.content for item in visible] == ["garden blossom public"]
+        seen.append(inv)
+        return ToolResult(
+            call_id="fake-call", status="ok", content="drawn", data={}, assets=products
+        )
+
+    monkeypatch.setattr(capability, "execute", execute)
+    agent.config["tool_scopes"] = {"echo": {"group": ["owner"], "private": ["owner"]}}
+    trace = (await submit(agent, tools=True)).trace_id
+    await agent.drain()
+    assert len(seen) == 1
+    inv = seen[0]
+    assert inv.origin == "feed" and inv.actor is None
+    assert inv.conversation.model_dump() == dict(
+        conversation_id="feed:fake", kind="group", channel_id="fake", scene="public_group"
+    )
+    assert channel.posts == [("collection", products[:2], "public")]
+    assert not channel.reacts and not channel.sent
+    events = [e for e in agent.kernel.events if e.name.startswith("task.")]
+    assert [e.name for e in events] == ["task.started", "task.completed"]
+    assert all(
+        e.payload["origin"] == "feed"
+        and e.payload["actor_id"] is None
+        and e.payload["conversation_id"] == "feed:fake"
+        for e in events
+    )
+    assert agent.ledger.get("record", trace)["conversation_id"] is None
+    assert agent.ledger.rows("invocation")[0]["origin"] == "feed"
+    assert any(a.get("omitted") == 1 for a in agent.ledger.rows("audit"))
+    await agent.submit("owner_private", topic="again", reason="fixture", tools=True)
+    await agent.drain()
+    assert "proactive_limit" in str(model.requests[-1].messages)
+    assert "echo" not in model.requests[-1].callable_tools
+
+
+async def test_feed_excludes_private_only_tools_and_virtual_group_delivery(setup_agent):
+    from clytie.sdk.types import DeliveryIntent
+
+    agent, channel, model = await setup_agent(stop(""), proactive={"tools": {"echo": {"daily": 1}}})
+    agent.config["tool_scopes"] = {"echo": {"group": [], "private": ["owner"]}}
+    trace = (await submit(agent, tools=True)).trace_id
+    await agent.drain()
+    assert set(model.requests[0].callable_tools) == {"core_recall"}
+    target = "feed:fake"
+    agent.admission.mode = "owner_present"
+    incoming = event(agent, scene="public_group", cid=target, mention=True)
+    assert not await agent.admission.accept_checked(incoming)
+    intent = DeliveryIntent(
+        trace_id=trace,
+        intent_id="d" * 32,
+        companion_id=agent.cid,
+        channel_id="fake",
+        conversation_id=target,
+        kind="reply",
+        parts=[],
+    )
+    assert not await agent.admission.allows_delivery_checked(intent, incoming.model_dump())
+    assert not agent.admission.observed_groups and not (channel.posts or channel.sent)
+    # 即使插件构造了指向该编号的普通交付意图，最终出站也拒绝。
+    record = await agent.kernel.open_record(conversation=incoming.conversation)
+    intent = intent.model_copy(update={"trace_id": record["trace_id"]})
+    await agent.finish(record["trace_id"], "ok", [intent])
+    assert agent.ledger.get("intent", intent.intent_id)["error"]["code"] == "not_admitted"
+    assert not channel.sent
+
+
+@pytest.mark.parametrize("group_roles", [["owner"], []])
+async def test_feed_service_inherits_virtual_group_and_owner_scope(tmp_path, group_roles):
+    from clytie.sdk.types import ToolResult
+
+    from .test_invocation_services import assembled
+
+    agent, channel, caller, provider = await assembled(
+        tmp_path, tool("compose_fixture", text="fiction"), stop("")
+    )
+    feed = FeedChannel(agent.clock)
+    agent.kernel.delivery.channels["fake"] = feed
+    agent.config["feed"] = agent.kernel.delivery.feed_config = dict(
+        account="fake", scene="public_group", visibility="public", max_chars=100
+    )
+    agent.config["proactive"] = {"tools": {"compose_fixture": {"daily": 1}}}
+    agent.config["tool_scopes"] = {"render_fixture": {"group": group_roles, "private": ["owner"]}}
+    seen = []
+    outcomes = []
+
+    async def render(method, payload, call):
+        seen.append(call)
+        return {"ok": True}
+
+    async def compose(plan, inv, cancel):
+        outcomes.append(await caller.ctx.services.get("fixture.render").call("render", {}))
+        return ToolResult(call_id=plan.data["call_id"], status="ok", content="ready", data={})
+
+    caller.run_tool, provider.handle = compose, render
+    try:
+        await submit(agent, tools=True)
+        await agent.drain()
+        assert outcomes == ([{"ok": True}] if group_roles else [{"error": "denied"}])
+        assert len(seen) == bool(group_roles)
+        if seen:
+            assert seen[0].actor is None
+            assert seen[0].conversation.conversation_id == "feed:fake"
+            assert seen[0].conversation.kind == "group"
+        assert not (feed.posts or channel.sent or feed.sent)
     finally:
         await finish(agent)
