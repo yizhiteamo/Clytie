@@ -67,6 +67,7 @@
 | `ledger` | 否 | 账本内容保留设置，子字段见下 |
 | `task_reactions` | 否 | 任务状态回应设置（kernel-spec §13.5），子字段见下 |
 | `speech` | 否 | 说话设置（speech-style-spec §3.3，B16），子字段见下 |
+| `feed` | 否 | 她的动态（feed-spec §8，D1），子字段见下；不写时没有动态 |
 
 **A3.2 新配置**（按 `agent-spec.md` 第 14 节同步）：
 
@@ -105,6 +106,10 @@
 | `task_reactions.min_interval_seconds` | 整数 | 2 | 0–30 |
 | `proactive.tools` | `{工具名: {daily: 整数}}` | 空（主动开口不用能力） | 工具名必须是已装配的能力工具，不能以 `core_` 开头；`daily` 1–200（proactive-spec §4，SDK 0.18） |
 | `speech.casual` | 布尔 | `true` | 设为 `false` 时固定开头中没有说话规则（speech-style-spec §3.3，B16） |
+| `feed.account` | 账号引用 | 无，写了 `feed` 段时必填 | `channels[].account` 之一，平台插件必须支持 `feed`（feed-spec §8，D1） |
+| `feed.visibility` | `public` / `friends` / `self` | `public` | 平台支持的可见范围之一 |
+| `feed.scene` | 场景名 | `public_group` | 必须是对外场景 |
+| `feed.max_chars` | 整数 | 300 | 1–2000 |
 
 实例 `limits.max_task_seconds` 见第 2 节。
 
