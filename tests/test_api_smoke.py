@@ -13,6 +13,7 @@ from clytie.clock import SystemClock
 from clytie.config import load_home
 from clytie.supervisor.entry import status
 
+from .daemon_ports import configure_test_api_port
 from .process_timeouts import PROCESS_WAIT_TIMEOUT
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,13 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 async def test_real_detach_api_stop_and_duplicate(tmp_path):
     home = tmp_path / "fictional-home"
     shutil.copytree(ROOT / "examples/home", home)
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    path = home / "clytie.local.yaml"
-    config = yaml.safe_load(path.read_text(encoding="utf-8"))
-    config["api"] = {"port": port}
-    path.write_text(yaml.safe_dump(config, allow_unicode=True), encoding="utf-8")
+    port = configure_test_api_port(home)
     clock = SystemClock()
     client = Client(home)
     try:
@@ -86,6 +81,7 @@ async def wait_running(client, clock):
 
 @asynccontextmanager
 async def running_api(home):
+    configure_test_api_port(home)
     client, clock = Client(home), SystemClock()
     try:
         started = await detached_start(home, clock)
@@ -147,15 +143,9 @@ async def wait_for_home_processes(home, timeout):
         )
 
 
-async def test_first_plugin_enable_is_saved_and_survives_companion_restart(
-    short_tmp_path, unused_tcp_port
-):
+async def test_first_plugin_enable_is_saved_and_survives_companion_restart(short_tmp_path):
     home = short_tmp_path / "home"
     shutil.copytree(ROOT / "examples/home", home)
-    instance = home / "clytie.local.yaml"
-    config = yaml.safe_load(instance.read_bytes())
-    config["api"] = {"port": unused_tcp_port}
-    instance.write_text(yaml.safe_dump(config), encoding="utf-8")
     path = home / "companions/companion_a/companion.yaml"
     assert "echo-tool" not in yaml.safe_load(path.read_bytes())["plugins"]
     route = "/api/v1/companions/companion_a"
@@ -205,14 +195,10 @@ async def test_real_two_companion_enable_uninstall_race(tmp_path):
     config["id"] = config["names"]["internal"] = "companion_b"
     config["channels"][0]["account"] = "second_bot"
     (second / "companion.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
     file = home / "clytie.local.yaml"
     config = yaml.safe_load(file.read_text(encoding="utf-8"))
     config["companions"].append("companion_b")
     config["accounts"]["second_bot"] = {"channel": "fake-channel", "account": "1000000004"}
-    config["api"] = {"port": port}
     file.write_text(yaml.safe_dump(config, allow_unicode=True), encoding="utf-8")
     async with running_api(home) as client:
 

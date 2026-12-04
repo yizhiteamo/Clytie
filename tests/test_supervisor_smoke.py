@@ -10,6 +10,8 @@ from clytie.clock import SystemClock
 from clytie.plugin_host.support import timed
 from clytie.supervisor.processes import ProcessLauncher
 
+from .daemon_ports import configure_test_api_port
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -77,10 +79,8 @@ async def wait_until(predicate, clock, timeout=25):
         await clock.sleep(0.05)
 
 
-async def test_real_frontend_disappears_daemon_stops(tmp_path, unused_tcp_port):
+async def test_real_frontend_disappears_daemon_stops(tmp_path):
     import subprocess
-
-    import yaml
 
     from clytie.supervisor.common import read
     from clytie.supervisor.entry import status
@@ -89,10 +89,7 @@ async def test_real_frontend_disappears_daemon_stops(tmp_path, unused_tcp_port):
     home = tmp_path / "fictional-home"
     shutil.copytree(ROOT / "examples/home", home)
     clock = SystemClock()
-    config_file = home / "clytie.local.yaml"
-    config = yaml.safe_load(config_file.read_bytes())
-    config["api"] = {"port": unused_tcp_port}
-    config_file.write_text(yaml.safe_dump(config), encoding="utf-8")
+    configure_test_api_port(home)
     with (tmp_path / "frontend-output.txt").open("wb") as output:
         executable, env = python_process()
         front = subprocess.Popen(

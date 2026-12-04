@@ -18,6 +18,7 @@ from clytie.plugin_host.locking import process_identity
 from clytie.supervisor.common import read
 from clytie.supervisor.entry import status
 
+from .daemon_ports import configure_test_api_port
 from .host_helpers import SOURCE, plugin
 from .management_integration_helpers import arguments, home_with_importer, until
 from .process_timeouts import PROCESS_WAIT_TIMEOUT
@@ -63,10 +64,8 @@ def fictional_home(tmp_path):
     path = home / "clytie.local.yaml"
     config = yaml.safe_load(path.read_text(encoding="utf-8"))
     config["companions"] = ["companion_a"]
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        config["api"] = {"port": sock.getsockname()[1]}
     path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    configure_test_api_port(home)
     return home, source
 
 
@@ -188,16 +187,9 @@ async def test_real_daemon_restart_blocks_orphan_io_but_other_companion_chats(tm
         # diagnostics observed EADDRINUSE with the instance lock released. Keep
         # the product's explicit-port refusal and use a new fictional endpoint.
         previous_port = config["api"]["port"]
-        with socket.socket() as first, socket.socket() as second:
-            first.bind(("127.0.0.1", 0))
-            second.bind(("127.0.0.1", 0))
-            config["api"]["port"] = next(
-                port
-                for port in (first.getsockname()[1], second.getsockname()[1])
-                if port != previous_port
-            )
-        assert config["api"]["port"] != previous_port
         config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+        port = configure_test_api_port(home)
+        assert port != previous_port
         restarted = await detached_start(home, clock)
         assert restarted["ok"], startup_observation(home, restarted)
         result = await current()

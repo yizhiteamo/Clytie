@@ -21,6 +21,7 @@ from clytie.sdk.types import ApiResponse
 from clytie.supervisor.common import read, write
 from clytie.supervisor.entry import status
 
+from .daemon_ports import configure_test_api_port
 from .process_timeouts import PROCESS_WAIT_TIMEOUT
 
 
@@ -239,7 +240,6 @@ async def test_real_windows_read_denial_then_release_without_permission_changes(
         pipe.close()
 
 
-@pytest.mark.xdist_group("default_api_ports")
 @pytest.mark.parametrize(
     "failure", ["denied", "io_error", "cancel", "confirm_write", "health_denied"]
 )
@@ -252,8 +252,8 @@ async def test_real_read_failure_closes_pipe_and_safely_exits(tmp_path, monkeypa
     # Use an approved stop budget shorter than the OS observation bound. A forced
     # stop is still a test failure, not a way to make the exit assertion pass.
     config["supervisor"] = {"stop": {"timeout_seconds": 10}}
-    # Let the daemon bind its own available port and publish it in api.json.
     config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    configure_test_api_port(home)
     target = home / "run/api.json"
     injected = []
 

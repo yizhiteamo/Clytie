@@ -12,6 +12,7 @@ from clytie.backup.restore import digest, identity
 from clytie.backup.storage import BackupStorage
 from clytie.clock import SystemClock
 
+from .daemon_ports import configure_test_api_port
 from .management_integration_helpers import until
 from .process_timeouts import PROCESS_WAIT_TIMEOUT
 from .test_backup_maintenance import stop_home
@@ -50,6 +51,7 @@ async def test_real_maintenance_preview_blocks_other_process_rotation(tmp_path, 
     _, package, key, _, _ = configured_package(fixture, monkeypatch)
     source_home, management_home = tmp_path / "source_home", tmp_path / "maintenance"
     management_home.mkdir()
+    configure_test_api_port(management_home)
     clock = SystemClock()
     store = BackupStorage(source_home, clock)
     rows = []
