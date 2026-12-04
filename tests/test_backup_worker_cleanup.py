@@ -15,7 +15,7 @@ async def test_cancelled_receiver_drains_pipe_and_waits_for_actual_worker_exit(
     tmp_path, monkeypatch
 ):
     clock = SystemClock()
-    workers = BackupWorkers(tmp_path, clock)
+    workers = BackupWorkers(tmp_path, clock, startup_timeout=PROCESS_WAIT_TIMEOUT)
     operation_id = "a" * 32
     spawned = []
     spawn = asyncio.create_subprocess_exec

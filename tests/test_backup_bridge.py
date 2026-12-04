@@ -123,7 +123,9 @@ async def test_real_worker_bridge_captures_and_seals_live_audit(tmp_path):
     audit = Audit(home, clock)
     audit.append("test_event")
     supervisor = SimpleNamespace(children={}, rows={}, audit=audit, backup_io=IoControl(clock))
-    workers = BackupWorkers(home, clock, capture_handler=CaptureBridge(supervisor))
+    workers = BackupWorkers(
+        home, clock, capture_handler=CaptureBridge(supervisor), startup_timeout=PROCESS_WAIT_TIMEOUT
+    )
     try:
         await workers.execute("create", {"scope": "instance"}, "d" * 32)
         evidence = await completed_creation(workers, "d" * 32)
@@ -157,7 +159,9 @@ async def test_bridge_online_failure_cannot_select_offline(tmp_path):
         backup_io=IoControl(clock),
     )
     attach_test_capture_channel(supervisor)
-    workers = BackupWorkers(home, clock, capture_handler=CaptureBridge(supervisor))
+    workers = BackupWorkers(
+        home, clock, capture_handler=CaptureBridge(supervisor), startup_timeout=PROCESS_WAIT_TIMEOUT
+    )
     try:
         await workers.execute("create", {"scope": "instance"}, "e" * 32)
         result = await completed(workers, "e" * 32)
@@ -227,7 +231,7 @@ async def test_controller_shutdown_creates_once_after_worker_cancel_drain(tmp_pa
         companions=["companion_a"],
         escalation=asyncio.Event(),
     )
-    workers = BackupWorkers(home, clock)
+    workers = BackupWorkers(home, clock, startup_timeout=PROCESS_WAIT_TIMEOUT)
     controller = BackupController(
         supervisor, workers, {"backup": {"schedule": {"catch_up": False}}}
     )
@@ -295,7 +299,12 @@ def live_backup_workers(owner):
         backup_io=IoControl(owner.clock),
     )
     sessions = attach_test_capture_channel(supervisor, owner)
-    workers = BackupWorkers(owner.home, owner.clock, capture_handler=CaptureBridge(supervisor))
+    workers = BackupWorkers(
+        owner.home,
+        owner.clock,
+        capture_handler=CaptureBridge(supervisor),
+        startup_timeout=PROCESS_WAIT_TIMEOUT,
+    )
     return workers, sessions, calls
 
 

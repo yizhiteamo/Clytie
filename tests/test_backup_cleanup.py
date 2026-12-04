@@ -73,7 +73,7 @@ async def test_real_cleanup_workers_plan_apply_and_duplicate(tmp_path):
     from clytie.backup.workers import BackupWorkers
 
     manager, record, old, saved = fixture(tmp_path)
-    workers = BackupWorkers(manager.home, manager.clock)
+    workers = BackupWorkers(manager.home, manager.clock, startup_timeout=PROCESS_WAIT_TIMEOUT)
     plan_id, apply_id = uuid4().hex, uuid4().hex
     await workers.execute(
         "cleanup_plan",
@@ -86,14 +86,14 @@ async def test_real_cleanup_workers_plan_apply_and_duplicate(tmp_path):
     )
     assert (await completed(workers, plan_id))["phase"] == "committed"
     assert CleanupService(manager.home, manager.clock).operation(plan_id)["allowed"]
-    workers = BackupWorkers(manager.home, manager.clock)
+    workers = BackupWorkers(manager.home, manager.clock, startup_timeout=PROCESS_WAIT_TIMEOUT)
     await workers.execute("cleanup_apply", {"plan_id": plan_id}, apply_id)
     result = await completed(workers, apply_id)
     assert result["result"]["verification"] == "passed"
     assert not old.exists()
-    duplicate = await BackupWorkers(manager.home, manager.clock).execute(
-        "cleanup_apply", {"plan_id": plan_id}, apply_id
-    )
+    duplicate = await BackupWorkers(
+        manager.home, manager.clock, startup_timeout=PROCESS_WAIT_TIMEOUT
+    ).execute("cleanup_apply", {"plan_id": plan_id}, apply_id)
     assert duplicate == result
 
 
