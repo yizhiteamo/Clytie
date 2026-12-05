@@ -60,7 +60,13 @@ class Companion:
         self._storage_close_stage = None
         self._last_close_counts = {}
         self.on_storage_close = None
-        self._health_data = {"inflight_tasks": 0, "sending": 0, "storage_observed_at": None}
+        self._health_data = {
+            "chats": {"running": 0, "queued": 0},
+            "tasks": {"running": 0, "queued": 0},
+            "inflight_tasks": 0,
+            "sending": 0,
+            "storage_observed_at": None,
+        }
         self._memory_notices = set()
         self.agent = self.kernel = None
         self.channels, self.feeds = {}, []
@@ -487,6 +493,7 @@ class Companion:
                 await asyncio.gather(escalation, return_exceptions=True)
         if mode == "cancel" or self.escalated.is_set():
             agent.voice.stop()
+            kernel.task_slots.stop_waiters()
             # The host owns this path; do not apply conversation visibility to shutdown.
             for record in await self._stop_persist(kernel.ledger.rows, "record"):
                 if record["exec_status"] in EXEC_TERMINAL:

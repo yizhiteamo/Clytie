@@ -16,6 +16,15 @@ class CatchUpNote:
     truncated: str
     retry: bool = False
 
+    def combined(self, other):
+        return CatchUpNote(
+            self.historical | other.historical,
+            tuple(dict.fromkeys((*self.source_ids, *other.source_ids))),
+            max(self.before_count, other.before_count),
+            self.truncated or other.truncated,
+            self.retry or other.retry,
+        )
+
     @property
     def instructions(self):
         return (

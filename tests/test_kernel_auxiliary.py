@@ -154,7 +154,7 @@ def test_task_card_names_helpers_defaults_and_rounding():
 
 
 async def test_cancelled_queued_record_is_never_executed(tmp_path):
-    kernel, channel, clock = setup(tmp_path, config={"tasks": {"max_concurrent": 1}})
+    kernel, channel, clock = setup(tmp_path, config={"agent": {"max_concurrent_chats": 1}})
     r, inv, event = await new_record(kernel)
     other, _, _ = await new_record(kernel, name="other")
     gate, ran = asyncio.Event(), []

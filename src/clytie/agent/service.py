@@ -80,6 +80,7 @@ from .prewrite import Prewrites
 from .proactive_pause import ProactivePause
 from .reply_references import parse_reply
 from .safety_belt import SafetyBelt
+from .task_context import TaskHistory
 from .vision import ImageFetcher
 
 CANCEL_TASK = ToolSpec(
@@ -135,6 +136,7 @@ class ReplyContext:
     images: ImageContext
     reply_refs: dict
     messages: list[ChatMessage] = field(default_factory=list)
+    task_history: TaskHistory = field(default_factory=TaskHistory)
     prompt_task_ack: bool = False
     pending_web: dict[int, tuple[list[Slot], bool]] = field(default_factory=dict)
     web_messages: dict[int, list[Slot]] = field(default_factory=dict)
@@ -204,7 +206,7 @@ class ReplyContext:
                     else "本轮图片名额已满，网页图片保留编号。"
                 )
                 rendered.append(m.model_copy(update={"parts": [*m.parts, TextPart(text=note)]}))
-            elif m.role != "user":
+            elif m.role != "user" or id(m) in self.task_history.message_ids:
                 rendered.append(m)
         for slots, fresh in self.pending_web.values():
             if fresh:
@@ -430,6 +432,7 @@ class Agent:
         self.shutting_down = False
         self.prewrites = Prewrites(self)
         self.opening = {}
+        self.queued_replies = {}
         self.proactive_writing = {}
         self.plugin_models = PluginModels(self)
         kernel.config = config
@@ -905,7 +908,7 @@ class Agent:
 
         finalization.on_complete(forget)
 
-    async def _settle_record(self, trace, finalization, future):
+    async def _settle_record(self, trace, finalization, future, *, batch=None):
         try:
             await asyncio.shield(future)
         except asyncio.CancelledError:
@@ -916,7 +919,11 @@ class Agent:
             )
             raise
         finally:
-            finalization.release()
+            try:
+                if batch and batch.get("draft"):
+                    await self.prewrites.discard(batch, "stopped")
+            finally:
+                finalization.release()
 
     def _inbound_blocked(self):
         return (
@@ -1121,9 +1128,15 @@ class Agent:
         allowed = await self.kernel.allow_reaction_exception(
             trace, intent, permissions=("message.react",)
         )
-        await self.kernel.seal(trace, "ok", [intent] if allowed else [])
         if allowed:
-            await self.kernel.delivery.deliver(trace, finalization=finalization)
+            await self.kernel.delivery.deliver(
+                trace,
+                finalization=finalization,
+                intents=[intent],
+                register=lambda: self.kernel.seal(trace, "ok", [intent]),
+            )
+        else:
+            await self.kernel.seal(trace, "ok", [])
 
     async def attention(self, key, *, judgment=None, registration=None):
         batch = self.batches[key]
@@ -1299,6 +1312,53 @@ class Agent:
                 return False
             return True
 
+        key = (event.conversation.conversation_id, event.message.sender.actor_id)
+        queued = self.queued_replies.get(key)
+        note = batch.get("catch_up")
+        cancel = (
+            None
+            if note and event.event_id in note.historical
+            else fast_cancel(event.message, self.cancel_words())
+        )
+        extra = ""
+        if queued and not batch.get("reaction"):
+            # The pending reply is itself a valid cancellation target. Resolve the
+            # control before joining so that the current-trace exclusion stays correct.
+            if cancel is not None and await finalization.persist(should_open):
+                with record_scope(None):
+                    extra = "取消结果：" + await self.cancel(event, cancel)
+
+            def join_if_allowed():
+                if reason is not None or not should_open():
+                    return None
+                return self.ledger.merge_queued(
+                    queued["trace"],
+                    [e.event_id for e in batch["events"] if e.event_id not in sources],
+                    list(dict.fromkeys(sources.values())),
+                    discard_prewrite=bool(queued.get("draft")),
+                )
+
+            async with queued["merge_lock"]:
+                joined = await finalization.persist(join_if_allowed)
+                if joined:
+                    queued["events"].extend(batch["events"])
+                    queued["respond"] = opinion if isinstance(opinion, Respond) else None
+                    if note := batch.get("catch_up"):
+                        prior = queued.get("catch_up")
+                        queued["catch_up"] = prior.combined(note) if prior else note
+                    await self.prewrites.discard(queued, "merged_rewrite", audited=True)
+                    if extra:
+                        queued["extra"] = "\n".join(filter(None, (queued["extra"], extra)))
+            if joined is not False:
+                if joined is None and reason is None:
+                    await finalization.persist(
+                        self._ignore_unhandled, [e.event_id for e in batch["events"]]
+                    )
+                await self.prewrites.discard(batch, reason or "batch_changed")
+                for responsibility in batch["finalizations"]:
+                    responsibility.release()
+                return queued["trace"] if joined else None
+
         prepared_round = None
         draft = batch.get("draft")
         if draft and not (isinstance(opinion, Skip) or already_paused or self.shutting_down):
@@ -1329,7 +1389,6 @@ class Agent:
                 {
                     "prepared_trace": draft.trace,
                     "watermark": draft.watermark,
-                    "partial_groups": draft.use.partial_groups,
                 }
                 if prepared_round
                 else {}
@@ -1346,14 +1405,9 @@ class Agent:
             return None
         if prepared_round and record["trace_id"] != draft.trace:
             await self.prewrites.discard(batch, "stale")
-            prepared_round = None
         trace = record["trace_id"]
         batch["trace"] = trace
         self._bind_finalization(trace, finalization)
-        if prepared_round:
-            self.prewrites.adopt(batch)
-            if draft.use.memories:
-                await self.memory.reinforce_used(draft.use.memories)
         await finalization.persist(
             self.ledger.merge,
             [e.event_id for e in batch["events"][:-1] if e.event_id not in sources],
@@ -1366,34 +1420,50 @@ class Agent:
             return trace
         for responsibility in batch["finalizations"][1:]:
             responsibility.release()
-        extra = ""
-        note = batch.get("catch_up")
-        cancel = (
-            None
-            if note and event.event_id in note.historical
-            else fast_cancel(event.message, self.cancel_words())
-        )
-        # 在同会话队列前执行控制动作，否则无法取消队首正在运行的聊天。
-        if cancel is not None:
+        if cancel is not None and not extra:
             with record_scope(trace):
                 extra = "取消结果：" + await self.cancel(event, cancel)
-        future = await self.kernel.submit(
-            trace,
-            event.message.sender,
-            lambda: self.run(
+        batch["extra"] = extra
+        batch["respond"] = opinion if isinstance(opinion, Respond) else None
+        batch["merge_lock"] = asyncio.Lock()
+
+        def forget():
+            if self.queued_replies.get(key) is batch:
+                self.queued_replies.pop(key)
+
+        async def run():
+            # A committed join may still be appending its events on the event loop.
+            async with batch["merge_lock"]:
+                forget()
+            prepared = None
+            if pending_draft := batch.get("draft"):
+                # Its first call finished before we opened the record. Keeping the
+                # result on the draft lets a queued merge release its media immediately.
+                prepared = pending_draft.task.result()
+                if pending_draft.use.partial_groups:
+                    await finalization.persist(
+                        self.ledger.mark_partial_groups, pending_draft.use.partial_groups
+                    )
+                self.prewrites.adopt(batch)
+                if pending_draft.use.memories:
+                    await self.memory.reinforce_used(pending_draft.use.memories)
+            return await self.run(
                 trace,
                 event.conversation,
                 event.message.sender,
                 batch["events"],
                 mode=batch["mode"],
-                prepared_round=prepared_round,
-                respond=opinion if isinstance(opinion, Respond) else None,
-                extra=extra,
-                catch_up=note,
-            ),
-        )
+                prepared_round=prepared,
+                respond=batch["respond"],
+                extra=batch["extra"],
+                catch_up=batch.get("catch_up"),
+            )
+
+        self.queued_replies[key] = batch
+        finalization.on_complete(forget)
+        future = await self.kernel.submit(trace, event.message.sender, run)
         batch["queued"] = True
-        self.track(self._settle_record(trace, finalization, future))
+        self.track(self._settle_record(trace, finalization, future, batch=batch))
         return trace
 
     def cancel_words(self):
@@ -1682,6 +1752,7 @@ class Agent:
         if snapshot is None:
             images = ImageContext(limit)
             reply_refs = {}
+            task_history = TaskHistory()
             context = await self.context.build(
                 conversation,
                 actor,
@@ -1696,10 +1767,11 @@ class Agent:
                 catch_up=catch_up,
                 reply_refs=reply_refs,
                 main_reply=True,
+                task_history=task_history,
                 available_tools=set() if exhausted else {spec.name for spec in specs},
                 **({"use": use} if use is not None else {}),
             )
-            snapshot = ReplyContext(context, images, reply_refs)
+            snapshot = ReplyContext(context, images, reply_refs, task_history=task_history)
             snapshot.render_images(limit, ())
         else:
             images = snapshot.images
@@ -1708,6 +1780,13 @@ class Agent:
                     images.picked = images.next_picks
                 images.next_picks = []
                 snapshot.render_images(limit, selected_refs)
+            if not isinstance(conversation, FeedScene):
+                await self.context.append_task_history(
+                    snapshot,
+                    trace,
+                    conversation,
+                    number=conversation.kind == "group" and not proactive,
+                )
         if (
             materials.has_summary
             and not isinstance(conversation, FeedScene)
@@ -1787,15 +1866,18 @@ class Agent:
                     task_ack=True,
                 )
                 if intents:
-                    await self.kernel.persist(
-                        trace, self.ledger.register_intents, trace, intents, task_ack=True
-                    )
                     ack_reason = "sent"
                     snapshot.messages[assistant_index] = snapshot.messages[
                         assistant_index
                     ].model_copy(update={"parts": [p for intent in intents for p in intent.parts]})
                     await self.kernel.delivery.deliver(
-                        trace, finalization=self.kernel.finalizations.get(trace), task_ack=True
+                        trace,
+                        finalization=self.kernel.finalizations.get(trace),
+                        task_ack=True,
+                        intents=intents,
+                        register=lambda: self.kernel.persist(
+                            trace, self.ledger.register_intents, trace, intents, task_ack=True
+                        ),
                     )
                     return
                 ack_reason = "outbound_blocked" if intents is None else "no_text"
@@ -2325,6 +2407,18 @@ class Agent:
             image_reader=image_reader,
             image_frame=image_frame,
         )
+
+        def recheck():
+            reason = self.reason(permission_actor, call.tool, conversation)
+            if reason is None and not any(
+                current is reg for current in self.host.registrations(self.cid, "tool")
+            ):
+                # A newly enabled implementation cannot execute its predecessor's plan.
+                reason = "disabled"
+            if proactive and call.tool not in self.config.get("proactive", {}).get("tools", {}):
+                reason = reason or "permission"
+            return Denial(reason_code=reason, message_for_model=REASONS[reason]) if reason else None
+
         try:
             result = await self.kernel.execute(
                 trace,
@@ -2334,6 +2428,7 @@ class Agent:
                 inv,
                 permission_actor=permission_actor,
                 on_accepted=on_accepted,
+                recheck=recheck,
                 schema=schema,
                 timeout_s=reg.declaration.get("timeout_s"),
                 light=reg.declaration.get("light", False),
@@ -2452,6 +2547,8 @@ class Agent:
             selected = focus
             if conversation.kind == "group" and not proactive and refs is not None:
                 text, selected = parse_reply(text, focus, refs)
+                if record["task_id"] and events and not task_ack:
+                    selected = focus or events[-1].message.ref
             interleaved = 0
             if selected:
                 position = await self.kernel.persist(
@@ -2607,9 +2704,11 @@ class Agent:
         return await self.host.behavior(self.cid, "before_send", intents, scene=conversation.scene)
 
     async def finish(self, trace, status, intents, error=None):
-        await self.kernel.seal(trace, status, intents, error)
         return await self.kernel.delivery.deliver(
-            trace, finalization=self.kernel.finalizations.get(trace)
+            trace,
+            finalization=self.kernel.finalizations.get(trace),
+            intents=intents,
+            register=lambda: self.kernel.seal(trace, status, intents, error),
         )
 
     async def submit_feed(self, *, topic, reason, tools=False, plugin_id=None):

@@ -43,6 +43,7 @@ class RenderedWindow:
     authors: list
     targets: str
     shown_keys: set
+    last_time: datetime | None
 
 
 def layout(history, batch, start, preceding, group):
@@ -168,4 +169,4 @@ def render_window(history, batch, *, group, number, limits, refs, images, catch_
             for line in preceding
         ]
         target_text += "\n当时在聊的：" + "、".join(context_refs)
-    return RenderedWindow(messages, authors, target_text, set(positions))
+    return RenderedWindow(messages, authors, target_text, set(positions), previous)

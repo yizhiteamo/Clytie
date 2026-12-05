@@ -33,40 +33,31 @@ async def test_private_queued_while_previous_reply_is_running(tmp_path, two_queu
         await agent.receive(event(agent, "fictional A"))
         await entered.wait()
         agent.clock.advance(1)
-        await agent.receive(event(agent, "fictional B"))
+        trace = await agent.receive(event(agent, "fictional B"))
         if two_queued:
             agent.clock.advance(1)
             queued = event(agent, "fictional C")
             await agent.receive(queued)
-            assert agent.ledger.get("inbound", queued.event_id)["state"] == "processing"
+            assert agent.ledger.get("inbound", queued.event_id)["merged_into"] == trace
         agent.clock.advance(1)
         release.set()
         await agent.drain()
-        a, b = model.requests[:2]
+        a, b = model.requests
         assert_prefix(a, b)
-        assert bodies(b)[-1] == ("user", "fictional B")
-        assert ("assistant", "fictional A reply") in bodies(b)
+        expected = [
+            ("user", "fictional A"),
+            ("assistant", "fictional A reply"),
+            ("user", "fictional B"),
+        ]
         if two_queued:
-            c = model.requests[2]
-            assert ("user", "fictional C") in bodies(b)
-            assert bodies(c)[-1] == ("user", "fictional C")
-            b_prefix, _ = split_request(b)
-            first_c = next(
-                i for i, m in enumerate(b_prefix) if "fictional C" in text_parts(m.parts)
-            )
-            assert list(c.messages[:first_c]) == b_prefix[:first_c]
+            expected.append(("user", "fictional C"))
+        assert bodies(b) == expected
         await ordinary(agent, event(agent, "fictional next"))
         next_round = model.requests[-1]
+        assert_prefix(b, next_round)
+        assert bodies(next_round)[: len(expected)] == expected
         if two_queued:
-            assert list(next_round.messages[: first_c + 1]) == b_prefix[: first_c + 1]
             assert bodies(next_round).count(("user", "fictional C")) == 1
-        else:
-            assert_prefix(b, next_round)
-            assert bodies(next_round)[:3] == [
-                ("user", "fictional A"),
-                ("assistant", "fictional A reply"),
-                ("user", "fictional B"),
-            ]
         await ordinary(agent, event(agent, "fictional last"))
         assert_prefix(next_round, model.requests[-1])
     finally:

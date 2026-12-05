@@ -5,6 +5,7 @@ import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta
+from uuid import uuid4
 
 from clytie.backup.coordination import run_sync
 from clytie.plugin_host.material_images import HostedToolResult, tool_deadline
@@ -18,7 +19,7 @@ from .feed import feed_conversation
 from .ledger import EXEC_TERMINAL, dump
 from .projection import capability_origin, visible
 from .query import record_timings
-from .queue import ConversationQueue
+from .queue import ConversationQueue, TaskSlots
 from .reactions import Reactions
 
 _current_trace = ContextVar("kernel_current_trace", default=None)
@@ -58,8 +59,9 @@ class Kernel:
         self.subscribers, self.events, self.tokens, self.tasks = [], [], {}, {}
         self.bus = event_bus or EventBus(clock, self.log, lambda cid, e: self.subscribers)
         self.queue = ConversationQueue(
-            clock, maximum=self.config.get("tasks", {}).get("max_concurrent", 2)
+            clock, maximum=self.config.get("agent", {}).get("max_concurrent_chats", 3)
         )
+        self.task_slots = TaskSlots(clock, self.config.get("tasks", {}).get("max_concurrent", 2))
         self.queued = {}
         self.finalizations = {}
         self.grace = self.config.get("tasks", {}).get("cancel_grace_seconds", 5)
@@ -79,6 +81,7 @@ class Kernel:
         self.duplicates = 0
         self.conversation_scenes = {}
         self.record_tasks = {}
+        self.history_starts = {}
 
     async def start(self):
         interrupted = await run_sync(self.ledger, self.ledger.restart)
@@ -98,18 +101,27 @@ class Kernel:
             with self.ledger.transaction():
                 record = self.ledger.get("record", trace)
                 if record["exec_status"] in EXEC_TERMINAL or record["cancelled"]:
-                    return False
+                    return None
                 record.update(exec_status="running", execution_started_at=self.ledger.now())
                 self.ledger.put("record", trace, record)
-                return True
+                return self.ledger.history_watermark(record["conversation_id"])
 
         async def run():
             if finalization is not None:
                 finalization.track(asyncio.current_task())
-            if not await self.persist(trace, begin):
+            start = await self.persist(trace, begin)
+            if start is None:
                 return None
-            with record_scope(trace):
-                return await operation()
+            self.history_starts[trace] = start
+            try:
+                with record_scope(trace):
+                    return await operation()
+            except BaseException:
+                # Storage failure can prevent sealing an aborted worker's record.
+                self.task_slots.release(trace)
+                raise
+            finally:
+                self.history_starts.pop(trace, None)
 
         future = self.queue.submit(
             record["conversation_id"], actor, run, reserved=record.get("proactive", False)
@@ -207,6 +219,7 @@ class Kernel:
         proactive_limit=None,
         permission_actor=None,
         on_accepted=None,
+        recheck=None,
     ):
         finalization = finalization or self.finalizations.get(trace)
         operation = finalization or OwnedFinalization(self.delivery)
@@ -214,30 +227,64 @@ class Kernel:
 
         def cancel():
             state["cancelled"] = True
+            self.task_slots.cancel_wait(trace)
             if state["executing"]:
                 state["task"].cancel()
                 return True
             return False
 
         follow = operation.follow if finalization is not None else operation.run
-        return await follow(
-            self._execute(
-                trace,
-                plugin_id,
-                call,
-                capability,
-                invocation,
-                finalization=operation,
-                state=state,
-                schema=schema,
-                timeout_s=timeout_s,
-                light=light,
-                proactive_limit=proactive_limit,
-                permission_actor=permission_actor,
-                on_accepted=on_accepted,
-            ),
-            cancel=cancel,
-        )
+
+        async def invoke():
+            returned = False
+            try:
+                result = await self._execute(
+                    trace,
+                    plugin_id,
+                    call,
+                    capability,
+                    invocation,
+                    finalization=operation,
+                    state=state,
+                    schema=schema,
+                    timeout_s=timeout_s,
+                    light=light,
+                    proactive_limit=proactive_limit,
+                    permission_actor=permission_actor,
+                    on_accepted=on_accepted,
+                    recheck=recheck,
+                )
+                returned = True
+                return result
+            finally:
+                # Standalone calls have no submitted record worker to unwind.
+                if (
+                    (not returned or state["cancelled"])
+                    and state.get("enrolled")
+                    and trace not in self.queued
+                ):
+                    self.task_slots.release(trace)
+
+        return await follow(invoke(), cancel=cancel)
+
+    async def _acquire_task_slot(self, trace, grant, token, state, finalization):
+        if not grant.done() and not state["cancelled"]:
+            cancelled = asyncio.create_task(token.wait())
+            try:
+                await asyncio.wait((grant, cancelled), return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                cancelled.cancel()
+                await asyncio.gather(cancelled, return_exceptions=True)
+        if token.cancelled or state["cancelled"] or not grant.done():
+            self.task_slots.release(trace)
+            return False
+        if grant.result() is None:
+            token.cancel("cancelled")
+            return False
+        acquired = await finalization.persist(self.ledger.acquire_task_slot, trace, *grant.result())
+        if not acquired:
+            self.task_slots.release(trace)
+        return acquired
 
     async def _execute(
         self,
@@ -255,6 +302,7 @@ class Kernel:
         proactive_limit=None,
         permission_actor=None,
         on_accepted=None,
+        recheck=None,
     ):
         r = await finalization.persist(self.ledger.get, "record", trace)
         origin = capability_origin(r)
@@ -274,10 +322,16 @@ class Kernel:
             and permission_actor.role == "owner"
         ):
             principal = permission_actor
-        if principal is None or not self.permissions(principal, call.tool):
-            return Denial(reason_code="permission", message_for_model="Permission denied")
-        if not self.quota(invocation.actor, call.tool):
-            return Denial(reason_code="quota", message_for_model="Quota insufficient")
+
+        def access_denial():
+            if principal is None or not self.permissions(principal, call.tool):
+                return Denial(reason_code="permission", message_for_model="Permission denied")
+            if not self.quota(invocation.actor, call.tool):
+                return Denial(reason_code="quota", message_for_model="Quota insufficient")
+            return None
+
+        if denial := access_denial():
+            return denial
         key = capability.idempotency_key(call, invocation)
         complete_key = [
             self.ledger.companion_id,
@@ -303,6 +357,7 @@ class Kernel:
         seconds = timeout_s or self.config.get("tasks", {}).get("default_deadline_seconds", 600)
         if seconds > self.max_task_seconds:
             self.log.warning("task.timeout_capped", tool=call.tool)
+        claim_id = uuid4().hex
         inv, first = await finalization.persist(
             self.ledger.claim_invocation,
             trace,
@@ -310,6 +365,7 @@ class Kernel:
             call,
             key,
             timeout=min(seconds, self.max_task_seconds),
+            invocation_id=claim_id,
             schema=schema or {},
             proactive_limit=proactive_limit,
             light=light,
@@ -319,17 +375,26 @@ class Kernel:
                 reason_code="proactive_limit", message_for_model="今天主动用这个能力的次数用完了"
             )
 
+        if inv["invocation_id"] != claim_id:
+            return await finalization.persist(self._existing, inv)
+        token = self.tokens.setdefault(trace, CancelToken())
+        if first:
+            self.queue.release(r["conversation_id"], self.queued.get(trace))
+            grant = self.task_slots.request(trace, invocation.actor)
+            state["enrolled"] = True
+            queued = not grant.done()
+
         def store_plan():
             with self.ledger.transaction():
+                if first and queued:
+                    self.ledger.audit("task.slot_wait", trace_id=trace, wait_seconds=0)
                 current = self.ledger.get("invocation", inv["invocation_id"])
                 current["plan"] = {"summary": plan.summary}
                 self.ledger.put("invocation", inv["invocation_id"], current)
 
         await finalization.persist(store_plan)
-        if not await finalization.persist(self.ledger.start_invocation, inv["invocation_id"]):
-            return await finalization.persist(self._existing, inv)
-        r = await finalization.persist(self.ledger.get, "record", trace)
         if first:
+            r = await finalization.persist(self.ledger.get, "record", trace)
             self.emit(
                 "task.started",
                 dict(
@@ -341,14 +406,30 @@ class Kernel:
                     conversation_id=invocation.conversation.conversation_id,
                 ),
             )
-            await self.reactions.request(trace, "accepted", finalization=finalization)
-        if on_accepted is not None:
+            acquisition = finalization.track(
+                asyncio.create_task(
+                    self._acquire_task_slot(trace, grant, token, state, finalization)
+                )
+            )
+            try:
+                await self.reactions.request(trace, "accepted", finalization=finalization)
+                if on_accepted is not None:
+                    await on_accepted()
+                if not await acquisition:
+                    state["cancelled"] = True
+            finally:
+                if not acquisition.done():
+                    self.task_slots.cancel_wait(trace)
+                    await asyncio.shield(acquisition)
+        elif on_accepted is not None:
             await on_accepted()
-        token = self.tokens.setdefault(trace, CancelToken())
-        invocation = Invocation.model_validate({**dump(invocation), "task_id": r["task_id"]})
-        if first:
-            await self.reactions.request(trace, "running", finalization=finalization)
-        if state["cancelled"]:
+        if not state["cancelled"] and not token.cancelled:
+            if not await finalization.persist(self.ledger.start_invocation, inv["invocation_id"]):
+                return await finalization.persist(self._existing, inv)
+            r = await finalization.persist(self.ledger.get, "record", trace)
+            if first:
+                await self.reactions.request(trace, "running", finalization=finalization)
+        if state["cancelled"] or token.cancelled:
             result = ToolResult(
                 call_id=call.call_id,
                 status="cancelled",
@@ -358,10 +439,21 @@ class Kernel:
             )
             await finalization.persist(self.ledger.finish_invocation, inv["invocation_id"], result)
             return result
+        invocation = Invocation.model_validate({**dump(invocation), "task_id": r["task_id"]})
         state["task"] = asyncio.current_task()
         state["executing"] = True
 
         async def execute_capability():
+            if first and queued:
+                denial = (recheck() if recheck is not None else None) or access_denial()
+                if denial is not None:
+                    return ToolResult(
+                        call_id=call.call_id,
+                        status="denied",
+                        content=denial.message_for_model,
+                        data={},
+                        error={"code": denial.reason_code, "message": ""},
+                    )
             remaining = (deadline_at - self.clock.now()).total_seconds()
             binding = tool_deadline.set(self.clock.monotonic() + remaining)
             try:
@@ -545,6 +637,7 @@ class Kernel:
         r = await self.persist(trace, self._complete_record, trace)
         if r is None:
             return
+        self.task_slots.release(trace)
         self.log.info(
             "record.completed",
             trace_id=trace,
@@ -659,12 +752,14 @@ class Kernel:
         target = None
         if reply_to is not None:
             ref = dump(reply_to)
-            events = {
-                e["event_id"]
+            inputs = [
+                e
                 for e in self.ledger.rows("inbound")
                 if e.get("message") and e["message"]["ref"] == ref
-            }
-            traces = {r["trace_id"] for r in records if r["source_event_id"] in events}
+            ]
+            events = {e["event_id"] for e in inputs}
+            traces = {e["merged_into"] for e in inputs if e.get("merged_into")}
+            traces.update(r["trace_id"] for r in records if r["source_event_id"] in events)
             for intent in self.ledger.rows("intent"):
                 if (
                     intent["channel_id"] != ref["channel_id"]

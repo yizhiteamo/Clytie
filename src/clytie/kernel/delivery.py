@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import nullcontext
 from datetime import datetime
+from weakref import WeakValueDictionary
 
 from clytie.assets.store import model_image_access
 from clytie.backup.coordination import run_sync
@@ -115,6 +116,12 @@ def intent_value(row):
     return model.model_validate({k: v for k, v in row.items() if k in model.model_fields})
 
 
+class ConversationDelivery:
+    def __init__(self):
+        self.register = asyncio.Lock()
+        self.send = asyncio.Lock()
+
+
 class Delivery:
     def __init__(
         self,
@@ -139,6 +146,7 @@ class Delivery:
         self.on_sent, self.on_complete = on_sent, on_complete
         self.groups, self.background = {}, set()
         self._locks = {}
+        self._conversations = WeakValueDictionary()
         self.active_tokens = {}
         self.log = log
         self.silenced = False
@@ -450,27 +458,48 @@ class Delivery:
                 return (await finalization.persist(self.ledger.get, "intent", intent_id))["status"]
             await self.clock.sleep(delay)
 
-    async def deliver(self, trace, *, finalization=None, task_ack=False):
+    async def deliver(self, trace, *, finalization=None, task_ack=False, intents=(), register=None):
         operation = finalization or OwnedFinalization(self)
         follow = operation.follow if finalization is not None else operation.run
-        return await follow(self._owned_deliver(trace, operation, task_ack), cancel=lambda: None)
+        return await follow(
+            self._owned_deliver(trace, operation, task_ack, intents, register), cancel=lambda: None
+        )
 
-    async def _owned_deliver(self, trace, finalization, task_ack):
+    async def _owned_deliver(self, trace, finalization, task_ack, intents, register):
         task = asyncio.current_task()
         self.workers.add(task)
         try:
-            return await self._deliver(trace, finalization, task_ack)
+            if intents:
+                route = (intents[0].channel_id, intents[0].conversation_id)
+            else:
+                record = await finalization.read(self.ledger.get, "record", trace)
+                route = (record["channel_id"], record["conversation_id"])
+            lane = self._conversations.setdefault(route, ConversationDelivery())
+            async with lane.register:
+                if register is not None:
+                    await register()
+                # Enqueue in registration order. Later groups can persist their intents
+                # while an earlier split waits for its next not_before.
+                sending = finalization.track(
+                    asyncio.create_task(self._deliver(lane, trace, finalization, task_ack))
+                )
+            outcomes = await sending
+            if self.on_complete and not task_ack:
+                await self.on_complete(trace)
+            return outcomes
         finally:
             self.workers.discard(task)
 
-    async def _deliver(self, trace, finalization, task_ack):
-        rows = [
-            r
-            for r in await finalization.persist(self.ledger.intents, trace)
-            if not r["status_reaction"]
-        ]
+    async def _deliver(self, lane, trace, finalization, task_ack):
+        async with lane.send:
+            rows = await finalization.read(self.ledger.intents, trace)
+            return await self._send_groups(rows, finalization, task_ack)
+
+    async def _send_groups(self, rows, finalization, task_ack):
         groups = {}
         for r in rows:
+            if r["status_reaction"]:
+                continue
             key = r["split"]["group_id"] if r["split"] else r["intent_id"]
             groups.setdefault(key, []).append(r)
         outcomes = {}
@@ -504,8 +533,6 @@ class Delivery:
                         }
                         else "skipped_after_failure"
                     )
-        if self.on_complete and not task_ack:
-            await self.on_complete(trace)
         return outcomes
 
     def feed_allowed(self, channel_id, visibility):

@@ -116,6 +116,8 @@ class Supervisor:
                 restart_count=0,
                 restart_reason=None,
                 uptime=0,
+                chats=dict(running=0, queued=0),
+                tasks=dict(running=0, queued=0),
                 inflight_tasks=0,
                 sending=0,
                 channels={},
@@ -266,6 +268,13 @@ class Supervisor:
                                     del self.problems[key]
                         row["migration_stalled"] = False
                         self.problems.pop(f"startup_stalled:{cid}", None)
+                        for field in ("chats", "tasks"):
+                            counts = msg.get(field)
+                            if isinstance(counts, dict) and all(
+                                type(counts.get(key)) is int and counts[key] >= 0
+                                for key in ("running", "queued")
+                            ):
+                                row[field] = {key: counts[key] for key in ("running", "queued")}
                         for key in ("inflight_tasks", "sending"):
                             row[key] = max(0, int(msg.get(key, 0)))
                         row["channels"] = {
@@ -437,6 +446,9 @@ class Supervisor:
                     exit_confirmed = True
             finally:
                 self._clear_channel_timers(cid)
+                if exit_confirmed:
+                    for field in ("chats", "tasks"):
+                        row[field] = {"running": 0, "queued": 0}
                 if io_session is not None:
                     self.backup_io.disconnect(io_session)
                     if exit_confirmed:

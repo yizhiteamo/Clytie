@@ -52,6 +52,12 @@
     "agent": {
       "type": "object",
       "properties": {
+        "max_concurrent_chats": {
+          "type": "integer",
+          "default": 3,
+          "minimum": 1,
+          "maximum": 10
+        },
         "max_tool_rounds": {
           "type": "integer",
           "default": 4,

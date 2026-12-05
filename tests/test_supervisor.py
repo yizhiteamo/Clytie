@@ -182,6 +182,8 @@ async def test_health_auth_quota_unknown_protocol(tmp_path):
         quota_exhausted=True,
         sending=2,
         inflight_tasks=1,
+        chats={"running": 2, "queued": 4},
+        tasks={"running": 1, "queued": 3},
     )
     await spin()
     clock.advance(5)
@@ -189,6 +191,8 @@ async def test_health_auth_quota_unknown_protocol(tmp_path):
     value = read(tmp_path / "run/health.json")
     assert value["companions"]["companion_0"]["state"] == "degraded"
     assert value["companions"]["companion_0"]["sending"] == 2
+    assert value["companions"]["companion_0"]["chats"] == {"running": 2, "queued": 4}
+    assert value["companions"]["companion_0"]["tasks"] == {"running": 1, "queued": 3}
     assert len(launcher.children) == 1
     assert any(entry[1] == "supervisor.unknown_type" for entry in svc.log.entries)
     await svc.stop()

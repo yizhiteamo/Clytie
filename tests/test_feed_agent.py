@@ -1023,3 +1023,32 @@ async def test_feed_assembles_only_available_tool_sections_in_virtual_conversati
     rendered = str(model.requests[-1].messages)
     assert "example_state" in rendered and "私聊纸船梗概" in rendered
     assert "舞台：纸港的钟楼靠风上弦。" in rendered
+
+
+async def test_feed_task_keeps_submission_pending_while_owner_chats(setup_agent, monkeypatch):
+    from .test_agent_acceptance import ECHO
+    from .test_background_task_slots import hold_capability, settled
+    from .test_task_ack import declare_heavy_echo
+
+    agent, channel, _ = await setup_agent(
+        ECHO,
+        stop("owner reply"),
+        stop("post"),
+        agent={"max_concurrent_chats": 1},
+        proactive={"tools": {"echo": {"daily": 2}}},
+    )
+    declare_heavy_echo(agent)
+    gates, release_all = hold_capability(agent, monkeypatch)
+    trace = (await submit(agent, tools=True)).trace_id
+    try:
+        await settled(agent)
+        assert trace in gates
+        chat = await agent.receive(event(agent))
+        await settled(agent)
+        assert [i.trace_id for i in channel.sent] == [chat]
+        assert agent.ledger.feed_result("social-feed", trace).status == "pending"
+        assert not channel.posts
+    finally:
+        release_all.set()
+        await agent.drain()
+    assert agent.ledger.feed_result("social-feed", trace).status == "sent"

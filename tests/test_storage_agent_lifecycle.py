@@ -195,6 +195,76 @@ async def test_record_reuses_last_slot_for_model_and_delivery(tmp_path):
                 owner.release_finalizer(token, executor_finished=True, obligations_complete=True)
 
 
+async def test_background_task_receives_intervening_reply_across_storage_owner(
+    tmp_path, monkeypatch
+):
+    from clytie.agent.policy import text_parts
+
+    from .test_agent import ScriptModel
+    from .test_task_ack import declare_heavy_echo, tool_turn
+
+    home = private_home(tmp_path)
+    path = home / "companions/companion_a/companion.yaml"
+    config = yaml.safe_load(path.read_text(encoding="utf-8"))
+    config["plugins"]["echo-tool"] = {"enabled": True, "config": {}}
+    config["task_reactions"] = {"min_interval_seconds": 0}
+    write_yaml(path, config)
+    runtime = Companion(home, "companion_a", MockClock())
+    await runtime.start()
+    owner, ledger, agent = runtime.storage_owner, runtime.kernel.ledger, runtime.agent
+    started, release = asyncio.Event(), asyncio.Event()
+    try:
+        model = ScriptModel(
+            tool_turn(""),
+            {"text": "fictional chat answer", "finish": "stop"},
+            {"text": "fictional task answer", "finish": "stop"},
+        )
+        agent.features = model.features()
+        monkeypatch.setattr(agent.model, "generate", model.generate)
+        declare_heavy_echo(agent)
+        echo = next(
+            r.implementation
+            for r in runtime.host.registrations(agent.cid, "tool")
+            if r.key == "echo"
+        )
+        execute = echo.execute
+
+        async def hold(plan, invocation, cancel):
+            started.set()
+            await release.wait()
+            return await execute(plan, invocation, cancel)
+
+        monkeypatch.setattr(echo, "execute", hold)
+        task = await agent.receive(inbound(runtime, text="fictional first question"))
+        job = runtime.kernel.queued[task]
+        entered = asyncio.create_task(started.wait())
+        try:
+            await asyncio.wait((entered, job), return_when=asyncio.FIRST_COMPLETED)
+            assert started.is_set() and not job.done()
+        finally:
+            entered.cancel()
+            await asyncio.gather(entered, return_exceptions=True)
+        assert "owner_private" not in runtime.kernel.queue.running
+        chat = await agent.receive(inbound(runtime, text="fictional second question"))
+        if chat_job := runtime.kernel.queued.get(chat):
+            await chat_job
+        assert (await run_sync(ledger, ledger.get, "record", chat))["delivery_status"] == "sent"
+        assert not job.done()
+
+        release.set()
+        await agent.drain()
+        assert (await run_sync(ledger, ledger.get, "record", task))["delivery_status"] == "sent"
+        assert len(model.requests) == 3
+        note, question, answer = model.requests[-1].messages[-3:]
+        assert note.role == "system" and "做这件事期间" in text_parts(note.parts)
+        assert question.role == "user" and "fictional second question" in text_parts(question.parts)
+        assert answer.role == "assistant" and "fictional chat answer" in text_parts(answer.parts)
+    finally:
+        release.set()
+        await runtime.stop("wait")
+    assert owner.status()["finalizers"] == 0
+
+
 async def test_accepted_model_result_seals_under_full_ordinary_queue(tmp_path):
     async with ready_runtime(tmp_path) as runtime:
         owner, ledger = runtime.storage_owner, runtime.kernel.ledger

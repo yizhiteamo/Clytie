@@ -439,6 +439,43 @@ async def test_failed_replacement_insert_rolls_back_all_marks(h):
     assert len(h.agent.ledger.rows("record")) == 3
 
 
+async def test_failed_reply_joins_queued_live_reply_and_keeps_its_original_source(h):
+    from clytie.sdk.types import ModelTurn
+
+    old, original = h.failed_reply(text="fictional missed reply")
+    writing, release = asyncio.Event(), asyncio.Event()
+
+    async def first(request, token):
+        writing.set()
+        await release.wait()
+        return ModelTurn(text="fictional occupying reply", finish="stop", usage={})
+
+    h.model.turns.append(first)
+    h.clock.advance(1)
+    try:
+        await h.agent.receive(event(h.agent, "fictional current question"))
+        await writing.wait()
+        live = event(h.agent, "fictional live detail")
+        trace = await h.agent.receive(live)
+        h.switch("online")
+        await h.tick(12)
+        await h.recovery.cycle
+        ledger = h.agent.ledger
+        assert ledger.get("record", trace)["retry_of_trace_ids"] == [original]
+        assert ledger.get("record", original)["retry_handled_by"] == trace
+        assert ledger.get("record", original)["source_event_id"] == old.event_id
+        assert ledger.get("record", trace)["source_event_id"] == live.event_id
+        assert not ledger.get("inbound", old.event_id).get("merged_into")
+        release.set()
+        await h.agent.drain()
+        assert len(h.model.requests) == 2
+        rendered = str(h.model.requests[-1].messages)
+        assert "fictional missed reply" in rendered and "fictional live detail" in rendered
+        assert "你之前想回这些消息" in rendered
+    finally:
+        release.set()
+
+
 async def test_group_skip_rolls_back_marks_if_history_write_fails(h):
     import sqlite3
 

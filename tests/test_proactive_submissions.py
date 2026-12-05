@@ -139,7 +139,9 @@ async def test_busy_between_respond_decision_and_record_creation(tmp_path, monke
 @pytest.mark.parametrize("queued", [False, True], ids=["running", "queued"])
 async def test_busy_for_existing_ordinary_record(tmp_path, queued):
     held = HeldTurn()
-    agent, _, model = await make_agent(tmp_path, held, changes={"tasks": {"max_concurrent": 1}})
+    agent, _, model = await make_agent(
+        tmp_path, held, changes={"agent": {"max_concurrent_chats": 1}}
+    )
     try:
         if queued:
             await agent.receive(group(agent, "fictional preceding request", mention=True))
@@ -160,7 +162,7 @@ async def test_reservation_precedes_later_owner_reply_even_while_worker_is_full(
 ):
     held = HeldTurn()
     agent, channel, model = await make_agent(
-        tmp_path, held, changes={"tasks": {"max_concurrent": 1}}
+        tmp_path, held, changes={"agent": {"max_concurrent_chats": 1}}
     )
     checking, claim, decided = asyncio.Event(), asyncio.Event(), asyncio.Event()
     open_record = agent.kernel.open_record
@@ -350,8 +352,6 @@ async def test_inbound_during_proactive_writing(
         assert [row["status"] for row in agent.ledger.rows("invocation")] == (
             ["ok"] if used_tool else []
         )
-        if used_tool:
-            await assert_busy(agent, model)
         is_group = target == "test_group"
         following = await agent.receive(
             event(
@@ -365,8 +365,9 @@ async def test_inbound_during_proactive_writing(
         )
         await assert_outcome(agent, trace, "superseded" if expected == "superseded" else "pending")
         if incoming_cid == OWNER and used_tool:
-            assert agent.ledger.get("record", following)["exec_status"] == "pending"
-            assert len(model.requests) == 2
+            await agent.kernel.queued[following]
+            assert agent.ledger.get("record", following)["exec_status"] == "ok"
+            assert len(model.requests) == 3
         held.release.set()
         await agent.drain()
         assert [intent.trace_id for intent in channel.sent].count(following) == 1
@@ -383,7 +384,7 @@ async def test_inbound_during_proactive_writing(
             assert not superseded
             assert [intent.trace_id for intent in channel.sent].count(trace) == 1
             if used_tool:
-                assert [intent.trace_id for intent in channel.sent] == [trace, following]
+                assert [intent.trace_id for intent in channel.sent] == [following, trace]
             await assert_outcome(agent, trace, "sent", sent_at=agent.clock.now())
     finally:
         held.release.set()
