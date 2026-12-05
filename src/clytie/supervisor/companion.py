@@ -144,6 +144,9 @@ class Companion:
                 self.log.warning(notice["code"], **notice)
         self.config = thaw(report.instance.get("supervisor", {}))
         config = thaw(report.plugin_configs[self.cid]["config"])
+        feed = config.get("feed", {})
+        if feed.get("share_to") and feed["visibility"] != "public":
+            self.log.warning("share_not_public")
         self.on_phase("migrating")
         try:
             # Runtime atomically acquires the ledger lock against cleanup, then
@@ -435,6 +438,7 @@ class Companion:
             return dict(state="stopped", stopped=[], not_stopped={}, reason=None)
         agent, kernel = self.agent, self.kernel
         agent.shutting_down = True
+        agent.feed_shares.stopping.set()
         for recovery in self.catch_up.values():
             await recovery.stop()
         self.host.plugin_models.pop(self.cid, None)

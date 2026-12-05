@@ -56,9 +56,11 @@ from .addressed import ConversationMessages
 from .appearance import VIEW, Appearance, load_appearance, reference_message, self_check
 from .audio import VoiceIntake
 from .context import Context, message
+from .delivery_parts import asset_part_groups
 from .feed import FeedScene, owner_tool, prepare_post, writing_instruction
 from .feed import audit as audit_feed
 from .feed import tool_specs as feed_tool_specs
+from .feed_share import FeedShares
 from .image_context import ImageContext, Slot, view_tool, web_message, web_slots
 from .image_inputs import InvalidImageInput, resolve_image_inputs
 from .judgment import AttentionJudgments
@@ -244,32 +246,6 @@ def invalid_argument_location(schema, error):
     return "invalid_arguments"
 
 
-def asset_part_groups(assets, features):
-    """按一个工具结果的产物顺序装消息，只有相邻的图片可以合并。"""
-    images = []
-    size = 0
-    image_limit = features.media_limits.get("image")
-    for asset in assets:
-        media = asset.media_type.partition("/")[0]
-        kind = media if media in {"image", "audio", "video"} else "file"
-        part = {"type": kind, "asset": asset}
-        if images and (
-            kind != "image"
-            or len(images) >= features.max_images_per_message
-            or size + asset.size > image_limit["max_bytes"]
-        ):
-            yield images
-            images = []
-            size = 0
-        if kind == "image" and image_limit:
-            images.append(part)
-            size += asset.size
-        else:
-            yield [part]
-    if images:
-        yield images
-
-
 class Capability:
     def __init__(
         self, host, cid, reg, material_budget=6000, *, image_reader=None, image_frame=None
@@ -393,6 +369,8 @@ class Agent:
         self.ledger, self.clock, self.cid = kernel.ledger, kernel.clock, kernel.ledger.companion_id
         self.log = kernel.log
         self.proactive_pause = ProactivePause(host.home, self.cid, self.clock)
+        self.feed_shares = FeedShares(self)
+        kernel.delivery.share_guard = self.feed_shares.delivery_reason
         self.conversation_messages = ConversationMessages(self.ledger, config.get("names", {}))
         self.judgments = AttentionJudgments(self)
         self.safety_belt = SafetyBelt(self, notifier=notifier)
@@ -1827,6 +1805,7 @@ class Agent:
             if not proactive and actor is not None and actor.role == "owner":
                 spoken_names = self.outbound.names_in_batch(events)
             result_assets, rounds = [], 0
+            comic_invocations = set()
             materials = Materials()
             snapshot = None
             selected_refs = []
@@ -1990,6 +1969,8 @@ class Agent:
                             or any(s.name == "core_post_feed" for s in specs)
                         )
                     ):
+                        if call.tool == "draw_comic":
+                            comic_invocations.add(result.invocation_id)
                         numbers = images.register_products(result.invocation_id, result.assets)
                         if numbers:
                             content += "\n本次生成的图片：" + "、".join(f"#{n}" for n in numbers)
@@ -2047,7 +2028,9 @@ class Agent:
                     self, trace, text, assets, token, writing_context=snapshot.source
                 )
                 token.raise_if_cancelled()
-                await self.finish(trace, "ok", [intent])
+                outcomes = await self.finish(trace, "ok", [intent])
+                if outcomes.get(intent.intent_id) == "sent":
+                    await self.feed_shares.schedule(intent, images.products, comic_invocations)
                 return
             intents = await self.outgoing(
                 trace,
@@ -2625,7 +2608,9 @@ class Agent:
 
     async def finish(self, trace, status, intents, error=None):
         await self.kernel.seal(trace, status, intents, error)
-        await self.kernel.delivery.deliver(trace, finalization=self.kernel.finalizations.get(trace))
+        return await self.kernel.delivery.deliver(
+            trace, finalization=self.kernel.finalizations.get(trace)
+        )
 
     async def submit_feed(self, *, topic, reason, tools=False, plugin_id=None):
         config = self.config.get("feed")
@@ -2881,6 +2866,7 @@ class Agent:
         while self.opening:
             await asyncio.gather(*(asyncio.shield(f) for f in tuple(self.opening.values())))
         await self.kernel.queue.drain()
+        await self.feed_shares.drain()
         await self.safety_belt.drain()
         await self.kernel.reactions.drain()
         if self.media_jobs:

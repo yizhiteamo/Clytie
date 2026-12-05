@@ -10,6 +10,8 @@ Clytie 是可复用的 AI 伴侣框架：本体提供事件、账本、记忆、
 
 范围与验收标准见 [路线图](docs/roadmap.md)，架构入口见 [架构总览](docs/architecture/overview.md)，候选的历史验证与限制见 [固定候选检查点](https://github.com/yizhiteamo/Clytie/blob/007a5c923115abda62116e9c9a25ac782303a973/docs/implementation/a4-3-review-2-followup.md)。该检查点保留第二轮时点，最新第三轮完整结论见 PR #71；不改写历史记录。真实平台和产品模型接入、部署切换仍需后续阶段及用户授权。
 
+伴侣可以把自己发布的公开动态分享到指定的登记群。默认只分享带漫画的动态。配置见 [social-feed 使用说明](plugins/social-feed/README.md)。
+
 ## 安装与离线验证
 
 要求 Python 3.10 或更高版本。本机与 CI 使用相同的 `uv.lock`；首次安装依赖需要网络。
