@@ -129,7 +129,9 @@
 
 ### 1.6 能力
 
-**Invocation**（能力执行时的调用信息）：`companion_id`、`actor: Actor?`、`origin: message|proactive`、`conversation: Conversation`、`trace_id`、`task_id: str?`。主动开口中 `actor` 为空、`origin = proactive`，插件不能把这次调用当作任何人的请求（SDK 0.18，proactive-spec §4.1）。
+**Invocation**（能力执行时的调用信息）：`companion_id`、`actor: Actor?`、`origin: message|proactive|feed`、`conversation: Conversation`、`trace_id`、`task_id: str?`。主动开口中 `actor` 为空、`origin = proactive`，插件不能把这次调用当作任何人的请求（SDK 0.18，proactive-spec §4.1）。
+
+写动态时 `actor` 为空，`origin = feed`。`Invocation.conversation` 和 `ServiceCall.conversation` 都是必填的虚拟群会话。`conversation_id` 为 `"feed:" + feed.account`，`kind` 为 `group`，`scene` 为 `feed.scene`，`channel_id` 取所选平台账号的通道标识。插件可以用这个编号隔离各会话的数据。本体保留 `feed:` 前缀，拒绝登记真实会话和向此编号投递。能力和服务按群中主人的权限和工具范围检查。
 
 **Plan**：`summary: str`（写入账本）、`heavy: bool`、`data: dict`（插件自用）。
 
@@ -419,7 +421,7 @@ async request(method: str, path: str, *, json: JsonObject | None = None,
 | `quota.changed` | `model_plugin`、`snapshot: QuotaSnapshot?`、`protection_mode: bool` |
 | `plugin.enabled` / `plugin.disabled` | `plugin_id`、`companion_id`、`reason?` |
 
-**TaskSummary**：`task_id`、`trace_id`、`tool`、`status: ok|error|denied|cancelled`、`actor_id?`、`origin: message|proactive`、`conversation_id`、`scene`、`started_at`、`finished_at`、`asset_ids: list`、`error_code?`。`task_completed` 环节的输入就是 `TaskSummary`。主动任务的 `actor_id` 为空（SDK 0.18，proactive-spec §4.1）。
+**TaskSummary**：`task_id`、`trace_id`、`tool`、`status: ok|error|denied|cancelled`、`actor_id?`、`origin: message|proactive|feed`、`conversation_id`、`scene`、`started_at`、`finished_at`、`asset_ids: list`、`error_code?`。`task_completed` 环节的输入就是 `TaskSummary`。主动任务的 `actor_id` 为空（SDK 0.18，proactive-spec §4.1）。写动态产生的任务以虚拟会话编号发布 `task.started` 和任务摘要，`origin` 为 `feed`。
 
 **CompanionState**：`companion_id`、`states: dict[plugin_id, JsonObject]`。`states` 的内容来自各插件通过 `ctx.state.set()` 公布的最新状态（见 7.5），只读。
 
@@ -681,4 +683,5 @@ backup.snapshot 的 capture 不得重入被捕获屏障暂停的本体存储队�
 
 - `ChannelFeatures` 新增 `feed: FeedFeatures | None = None`。`FeedFeatures` 有 `max_chars`、`max_images`、`visibilities`（取自 `public`、`friends`、`self`）。支持的平台提供 `async post_feed(intent_id, text, images, visibility, cancel) -> Receipt` 和 `async delete_feed(intent_id, post_id, cancel) -> Receipt`，`status` 的含义同 `send`（feed-spec §3）。
 - 新增 `ctx.feed`（权限 `feed.submit`）：`submit(*, topic, reason, tools=False) -> ProactiveSubmission`、`result(trace_id) -> ProactiveOutcome`、`stats() -> FeedStats`（feed-spec §4.1）。
+- `Invocation.origin`、`task.started.origin` 和 `TaskSummary.origin` 新增 `feed`。旧插件可以忽略这个取值。写动态时的会话字段见上文 Invocation。
 - 都是新增，已有插件不用修改。决策记录见 ADR 0052。

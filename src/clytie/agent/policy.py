@@ -19,6 +19,7 @@ from clytie.sdk import CancelToken
 from clytie.sdk.types import Notice
 
 STYLE_WORDS = ("作为一个 AI 语言模型", "工具调用", "函数调用", "系统提示", "tool_call")
+PRIVATE_MEMORY_HIT = "包含了不能在这里说的私密内容"
 CATEGORIES = ("romance", "persona_change", "scripted_intimacy", "intimate_images", "owner_privacy")
 
 
@@ -324,7 +325,7 @@ class Outbound:
         if hits:
             result["style"] = hits
         if self.memory_guard and await self.memory_guard(text, scene):
-            result.setdefault("privacy", []).append("包含了不能在这里说的私密内容")
+            result.setdefault("privacy", []).append(PRIVATE_MEMORY_HIT)
         return result
 
 

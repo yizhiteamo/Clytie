@@ -4,6 +4,8 @@ B2 正向 WebSocket 平台插件。按 OneBot v11 标准与仓库 `docs/plugins/
 
 ## 配置
 
+动态使用协议端扩展 `send_qzone_msg` 和 `delete_qzone_msg`。插件声明正文最多 2000 字、配图最多 9 张，发送时显式指定公开、好友或仅自己可见。配图按资产内容编码为 base64。发布成功的收据保留动态编号，结果未知时不补发。伴侣配置的 `feed.account` 选择发布账号。
+
 平台单元绑定 `accounts` 中的账号。预期账号由 `ctx.identity.self_account()` 提供；令牌由 `ctx.credentials.account_secret()` 每次连接时读取。插件配置不存账号和令牌；登录账号不符时进入 auth_invalid，重启前不再重连。
 
 - `url` 必填：协议端同时支持事件和 API 的正向 ws/wss 地址。

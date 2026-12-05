@@ -140,6 +140,7 @@ def assert_plugin_context_contract(context: Any, *, granted: Sequence[str] = ())
         "http",
         "websocket",
         "proactive",
+        "feed",
         "subprocess",
         "identity",
     )

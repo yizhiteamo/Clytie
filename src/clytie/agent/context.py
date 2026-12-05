@@ -10,6 +10,7 @@ from typing import NamedTuple
 from pydantic import TypeAdapter
 
 from clytie.backup.coordination import run_sync
+from clytie.kernel.feed import recent_feed
 from clytie.kernel.projection import visible
 from clytie.sdk.types import (
     Actor,
@@ -486,14 +487,34 @@ class Context:
         main_reply=False,
     ):
         agent = self.agent
-        tables, pending = await run_sync(
-            agent.ledger,
-            self._snapshot,
-            conversation,
-            use is not None,
-            [e.message for e in events],
-            main_reply,
-        )
+        writing_feed = conversation.conversation_id is None
+        if writing_feed:
+
+            def read_feed_tasks():
+                records = [
+                    r for r in agent.ledger.rows("record") if r.get("feed") and r["kind"] == "task"
+                ]
+                traces = {r["trace_id"] for r in records}
+                return {
+                    "record": records,
+                    "invocation": [
+                        i for i in agent.ledger.rows("invocation") if i["trace_id"] in traces
+                    ],
+                    "inbound_media": [],
+                    "intent": [],
+                    "mention_names": {},
+                }
+
+            tables, pending = await run_sync(agent.ledger, read_feed_tasks), set()
+        else:
+            tables, pending = await run_sync(
+                agent.ledger,
+                self._snapshot,
+                conversation,
+                use is not None,
+                [e.message for e in events],
+                main_reply,
+            )
         if use is not None:
             use.partial_groups.update(pending)
         ledger = LedgerSnapshot(tables)
@@ -510,8 +531,9 @@ class Context:
                 else actor
             )
             abilities = agent.ability_catalog().render(
-                conversation.kind,
-                owner_private=conversation.kind == "private"
+                "group" if writing_feed else conversation.kind,
+                owner_private=not writing_feed
+                and conversation.kind == "private"
                 and partner is not None
                 and partner.role == "owner",
                 supports_images=agent.features.supports_images,
@@ -527,7 +549,7 @@ class Context:
             capability_state = current_time_line(agent.clock) + "\n" + capability_state
         result = [message("system", persona), message("system", capability_state)]
         labels = ReplyReferences(reply_refs if reply_refs is not None else {})
-        if not main_reply and conversation.kind == "group" and events and not proactive:
+        if not main_reply and events and not proactive and conversation.kind == "group":
             record = ledger.get("record", memory_trace)
             if record is None or record["kind"] != "task":
                 labels.start(ledger.rows("inbound"), conversation)
@@ -568,6 +590,25 @@ class Context:
                 if not (i.get("result") or {}).get("material")
             ]
         result.append(message("system", "最近任务：" + json.dumps(summaries, ensure_ascii=False)))
+        if agent.config.get("feed") and (writing_feed or conversation.scene != "stranger_private"):
+            owner_private = (
+                not writing_feed
+                and not proactive
+                and conversation.kind == "private"
+                and actor is not None
+                and actor.role == "owner"
+                and actor.actor_id == agent.admission.owner
+            )
+            summary, numbers = await run_sync(
+                agent.ledger, lambda: recent_feed(agent.ledger, owner_private=owner_private)
+            )
+            result.append(message("system", summary))
+            if images is not None:
+                images.feed_refs = numbers
+        if writing_feed:
+            result.extend(await agent.memory.build(memory_trace, conversation, extra))
+            result.append(message("system", extra))
+            return result
         material_offsets = []
         reference = (materials or Materials()).render(
             ledger,

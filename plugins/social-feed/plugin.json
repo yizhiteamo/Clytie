@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "id": "social-feed",
+  "name": "她的动态",
+  "summary": "在活跃时间内提醒伴侣写动态。",
+  "category": "behavior",
+  "version": "0.1.0",
+  "requires": {"sdk": ">=0.32,<1.0"},
+  "entry": "plugin:Plugin",
+  "permissions": ["feed.submit"],
+  "contributes": {
+    "schedule": [{"id": "tick", "every": "PT1M", "handler": "on_tick"}],
+    "api_routes": [{"method": "GET", "path": "/plugins/social-feed/status", "handler": "status", "audit": false}]
+  },
+  "config": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "min_daily": {"type": "integer", "minimum": 0, "maximum": 3, "default": 1},
+      "chances_per_day": {"type": "integer", "minimum": 0, "maximum": 10, "default": 3},
+      "max_daily": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5},
+      "min_gap_minutes": {"type": "integer", "minimum": 30, "maximum": 720, "default": 120},
+      "retry_minutes": {"type": "integer", "minimum": 30, "maximum": 360, "default": 90},
+      "active_hours": {
+        "type": "object", "additionalProperties": false,
+        "properties": {
+          "from": {"type": "string", "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$", "default": "10:00"},
+          "to": {"type": "string", "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$", "default": "23:00"}
+        }
+      },
+      "topics": {
+        "type": "object", "additionalProperties": false,
+        "properties": {
+          "minimum": {"type": "string", "minLength": 1, "maxLength": 300, "default": "今天可以发一条动态，写写在做的事、想到的事或看到的东西，也可以配张自己画的图。"},
+          "chance": {"type": "string", "minLength": 1, "maxLength": 300, "default": "你有点想发条动态。想发就发，没什么想说的就不发。"}
+        }
+      }
+    }
+  },
+  "data": {"version": 1, "on_uninstall": "keep"},
+  "hot_reload": true
+}

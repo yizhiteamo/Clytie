@@ -1,14 +1,17 @@
 """持久化发送尝试之后才调用已注入的平台；unknown 永不重发。"""
 
 import asyncio
+from contextlib import nullcontext
 from datetime import datetime
 
+from clytie.assets.store import model_image_access
 from clytie.backup.coordination import run_sync
 from clytie.sdk import CancelToken
 from clytie.sdk.types import DeliveryIntent, Receipt
 from clytie.storage.finalization import finalizer_scope, release_finalizer, reserve_finalizer
 
 from .events import background
+from .feed import FeedIntent
 from .ledger import INTENT_TERMINAL
 
 
@@ -108,9 +111,8 @@ class OwnedFinalization:
 
 
 def intent_value(row):
-    return DeliveryIntent.model_validate(
-        {k: v for k, v in row.items() if k in DeliveryIntent.model_fields}
-    )
+    model = FeedIntent if row["kind"] == "feed" else DeliveryIntent
+    return model.model_validate({k: v for k, v in row.items() if k in model.model_fields})
 
 
 class Delivery:
@@ -144,6 +146,8 @@ class Delivery:
         self.channel_errors = {}
         self.workers = set()
         self.admission = None
+        self.feed_config = None
+        self.feed_platform_plugin = None
         self.safety_belt = None
 
     async def _record_receipt(self, finalization, intent_id, n, receipt, *, retry=False):
@@ -195,14 +199,19 @@ class Delivery:
                 image_count += 1
                 image_bytes += part.asset.size
                 if (
-                    image_count > features.max_images_per_message
-                    or image_bytes > limit["max_bytes"]
+                    intent.kind != "feed"
+                    and (
+                        image_count > features.max_images_per_message
+                        or image_bytes > limit["max_bytes"]
+                    )
+                ) or (
+                    intent.kind == "feed"
+                    and (features.feed is None or image_count > features.feed.max_images)
                 ):
                     return False
         return True
 
     async def _call(self, intent, channel, token, cutoff, n, finalization, receipt_recorded):
-        function = channel.react if intent.kind == "react" else channel.send
         admission_pending = self.admission is not None
 
         async def invoke():
@@ -210,6 +219,32 @@ class Delivery:
             blocked = self._blocked(intent.channel_id)
             if blocked:
                 return self._receipt(intent, "failed", blocked)
+            if intent.kind == "feed":
+                if not self.feed_allowed(intent.channel_id, intent.visibility):
+                    return self._receipt(intent, "failed", "not_admitted")
+                admission_pending = False
+                if intent.delete_target:
+                    return await channel.delete_feed(intent.intent_id, intent.post_id, token)
+                text = "".join(p.text for p in intent.parts if p.type == "text")
+                images = [p.asset for p in intent.parts if p.type == "image"]
+                features = channel.features().feed
+                if len(text) > min(features.max_chars, self.feed_config["max_chars"]):
+                    return self._receipt(intent, "failed", "feed_too_long")
+                if len(images) > features.max_images:
+                    return self._receipt(intent, "failed", "unsupported_media")
+                plugin = self.feed_platform_plugin if intent.context_images else None
+                grant = (
+                    model_image_access(intent.companion_id, plugin, images)
+                    if plugin
+                    else nullcontext()
+                )
+                with grant:
+                    receipt = await channel.post_feed(
+                        intent.intent_id, text, images, intent.visibility, token
+                    )
+                if receipt.status == "sent" and not receipt.platform_message_id:
+                    return self._receipt(intent, "unknown", "missing_post_id")
+                return receipt
             if self.admission is not None:
                 record = await finalization.persist(self.ledger.get, "record", intent.trace_id)
                 inbound = await finalization.read(self.ledger.source_inbound, record)
@@ -219,6 +254,7 @@ class Delivery:
                 ):
                     return self._receipt(intent, "failed", "not_admitted")
             admission_pending = False
+            function = channel.react if intent.kind == "react" else channel.send
             return await function(intent, token)
 
         task = asyncio.create_task(invoke())
@@ -287,6 +323,9 @@ class Delivery:
         if row["status"] in INTENT_TERMINAL:
             return row["status"]
         intent = intent_value(row)
+        if intent.kind == "feed" and not self.feed_allowed(intent.channel_id, intent.visibility):
+            await finalization.persist(self.ledger.fail_intent, intent_id, "not_admitted")
+            return "failed"
         channel = self.channels[intent.channel_id]
         if not self.asset_valid(intent, channel):
             await finalization.persist(self.ledger.fail_intent, intent_id, "asset_rejected")
@@ -396,6 +435,7 @@ class Delivery:
                 and receipt.intent_id == intent_id
                 and receipt.status == "sent"
                 and self.on_sent
+                and intent.kind != "feed"
             ):
                 await self.on_sent(intent, receipt)
             if not retry:
@@ -456,6 +496,20 @@ class Delivery:
                     )
         if self.on_complete and not task_ack:
             await self.on_complete(trace)
+
+    def feed_allowed(self, channel_id, visibility):
+        config = self.feed_config
+        if (
+            self.admission is None
+            or self.admission.mode not in {"registered", "owner_present"}
+            or not config
+            or config["account"] != channel_id
+            or self._blocked(channel_id)
+        ):
+            return False
+        channel = self.channels.get(channel_id)
+        features = channel.features().feed if channel else None
+        return features is not None and visibility in features.visibilities
 
     def _blocked(self, channel_id):
         return (

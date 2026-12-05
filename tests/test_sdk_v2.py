@@ -64,6 +64,7 @@ def ctx(tmp_path):
             "model.invoke",
             "network",
             "message.proactive",
+            "feed.submit",
             "subprocess",
             "gpu",
         ),
@@ -89,6 +90,7 @@ async def test_all_context_protocols_have_functional_contracts(ctx):
             "http",
             "websocket",
             "proactive",
+            "feed",
             "subprocess",
             "identity",
         ),
@@ -119,6 +121,7 @@ async def test_all_context_protocols_have_functional_contracts(ctx):
     assert ctx.log.entries[-1][2]["purpose"] == "contract"
     await checks.assert_http_contract(ctx.http)
     await checks.assert_proactive_contract(ctx.proactive, [t.TextPart(text="fictional")])
+    await checks.assert_feed_contract(ctx.feed)
     await checks.assert_subprocess_contract(ctx.subprocess)
     assert ctx.subprocess.calls[0][-1] == ctx.storage.path
     checks.assert_identity_contract(
@@ -316,6 +319,7 @@ def test_context_protocol_inventory_is_covered():
         "ModelInvoker": "model_invoker",
         "Http": "http",
         "Proactive": "proactive",
+        "Feed": "feed",
         "Subprocess": "subprocess",
         "ProcessHandle": "process_handle",
         "Identity": "identity",

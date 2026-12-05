@@ -10,6 +10,23 @@ from clytie.sdk import types as t
 AT = datetime(2000, 1, 1, tzinfo=timezone.utc)
 
 
+def test_channel_feed_is_optional_and_round_trips():
+    features = t.ChannelFeatures(
+        max_text_chars=100,
+        supports_react=False,
+        supports_quote=False,
+        supports_card=False,
+        media_limits={},
+    )
+    assert features.feed is None
+    feed = t.FeedFeatures(max_chars=2000, max_images=0, visibilities=["public", "self"])
+    advertised = features.model_copy(update={"feed": feed})
+    assert t.ChannelFeatures.model_validate_json(advertised.model_dump_json()).feed == feed
+    for invalid in ({"visibilities": ["group"]}, {"max_images": -1}, {"max_chars": 0}):
+        with pytest.raises(ValidationError):
+            feed.model_copy(update=invalid)
+
+
 def test_mention_display_name_is_optional_for_existing_plugins():
     legacy = {"actor_id": "member_a", "is_self": False}
     assert t.MentionPart.model_validate(legacy).display_name is None
@@ -243,6 +260,8 @@ def samples():
         t.BusEvent(name="fake.changed", payload={"nested": [True, None]}, at=AT, source="fake"),
         t.Notice(level="info", title="fictional notice", body="fictional", dedupe_key="fake-key"),
         t.Tick(schedule_id="fake-tick", scheduled_at=AT, now=AT, missed=0),
+        t.FeedFeatures(max_chars=2000, max_images=9, visibilities=["public"]),
+        t.FeedStats(sent_today=1, last_sent_at=AT),
         t.ChannelFeatures(
             max_text_chars=200,
             supports_react=True,

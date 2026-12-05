@@ -102,6 +102,63 @@ def record():
     )
 
 
+@pytest.mark.parametrize("visibility,right", [("public", 1), ("friends", 4), ("self", 64)])
+async def test_feed_posts_with_explicit_visibility_and_deletes_by_receipt(
+    tmp_path, visibility, right
+):
+    ctx, channel, wire = make(
+        tmp_path,
+        Protocol(reply={"status": "ok", "retcode": 0, "data": {"tid": "post_a"}}),
+        media_limits={"image": {"max_bytes": 128, "formats": ["image/png"]}},
+    )
+    assert channel.features().feed.max_chars == 2000
+    assert channel.features().feed.max_images == 9
+    images = []
+    if visibility != "self":
+        images.append(await FakeAssetWriter(ctx.assets).put(b"image", "image/png", "test"))
+    await channel.connect()
+    try:
+        receipt = await channel.post_feed(
+            "draft_a", "fictional post", images, visibility, CancelToken()
+        )
+        assert (receipt.status, receipt.platform_message_id) == ("sent", "post_a")
+        assert wire.actions[-1]["action"] == "send_qzone_msg"
+        params = wire.actions[-1]["params"]
+        assert params["content"] == "fictional post" and params["ugc_right"] == right
+        assert params.get("images", []) == (["base64://aW1hZ2U="] if images else [])
+        wire.reply = {"status": "ok", "retcode": 0, "data": {}}
+        deleted = await channel.delete_feed("delete_a", "post_a", CancelToken())
+        assert deleted.status == "sent"
+        assert wire.actions[-1]["action"] == "delete_qzone_msg"
+        assert wire.actions[-1]["params"] == {"tid": "post_a"}
+    finally:
+        await channel.close()
+
+
+@pytest.mark.parametrize(
+    "reply,status",
+    [
+        ({"status": "failed", "retcode": 1400}, "failed"),
+        ({"status": "ok", "data": {}}, "unknown"),
+        ({"status": "async"}, "unknown"),
+        ("silence", "unknown"),
+    ],
+)
+async def test_feed_failure_and_uncertain_result_are_distinct(tmp_path, reply, status):
+    ctx, channel, wire = make(tmp_path, Protocol(reply=reply), request_timeout_s=1)
+    await channel.connect()
+    try:
+        task = asyncio.create_task(
+            channel.post_feed("draft_a", "fiction", [], "self", CancelToken())
+        )
+        await ctx.clock.advance_and_drain(0)
+        await ctx.clock.advance_and_drain(2)
+        assert (await task).status == status
+        assert [a["action"] for a in wire.actions].count("send_qzone_msg") == 1
+    finally:
+        await channel.close()
+
+
 @pytest.mark.parametrize(
     "enabled,part",
     [

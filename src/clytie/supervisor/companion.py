@@ -52,6 +52,7 @@ class Companion:
             self.root, home, clock=clock, backends=lambda cid, pid: {"subprocess": process}
         )
         self.host.proactive_backends[cid] = (self._proactive_submit, self._proactive_result)
+        self.host.feed_backends[cid] = (self._feed_submit, self._feed_result, self._feed_stats)
         self.runtime = LedgerRuntime(home, cid, clock, log=self.log)
         self.runtime.owner_managed = True
         self.storage_owner = None
@@ -78,6 +79,23 @@ class Companion:
         self.on_phase = lambda phase: None
         self.forward_safety_trip = None
         self.stop_requested = lambda: False
+
+    async def _feed_submit(self, plugin_id, **options):
+        if self.agent is None:
+            raise ServiceUnavailable("companion_starting")
+        return await self.agent.submit_feed(plugin_id=plugin_id, **options)
+
+    async def _feed_result(self, plugin_id, trace_id):
+        ledger = self.runtime.ledger
+        if ledger is None:
+            raise ServiceUnavailable("companion_starting")
+        return await run_sync(ledger, ledger.feed_result, plugin_id, trace_id)
+
+    async def _feed_stats(self):
+        ledger = self.runtime.ledger
+        if ledger is None:
+            raise ServiceUnavailable("companion_starting")
+        return await run_sync(ledger, ledger.feed_stats)
 
     async def _proactive_submit(self, plugin_id, conversation_id, **options):
         if self.agent is None:
@@ -178,6 +196,16 @@ class Companion:
         self.channels = {
             r.key: r.implementation for r in self.host.registrations(self.cid, "channel")
         }
+        if feed := config.get("feed"):
+            channel = self.channels.get(feed["account"])
+            features = channel.features().feed if channel else None
+            if (
+                features is None
+                or feed["visibility"] not in features.visibilities
+                or not callable(getattr(channel, "post_feed", None))
+                or not callable(getattr(channel, "delete_feed", None))
+            ):
+                raise StartupBlocked("config_invalid")
         self.kernel = Kernel(
             ledger,
             self.clock,
@@ -369,6 +397,8 @@ class Companion:
             self.kernel.delivery.session_ending = True
 
     async def stop(self, mode="cancel", *, orphan=False):
+        if self.kernel:
+            self.kernel.delivery.feed_config = None
         if orphan:
             self.orphan = True
             self.escalated.set()
@@ -395,6 +425,7 @@ class Companion:
 
     async def _stop(self, mode, *, orphan=False):
         self.host.proactive_backends.pop(self.cid, None)
+        self.host.feed_backends.pop(self.cid, None)
         if mode == "cancel" or self.escalated.is_set():
             self.cancel_management()
         if not self.agent:

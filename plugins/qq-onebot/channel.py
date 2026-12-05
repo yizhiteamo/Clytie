@@ -7,14 +7,23 @@ from urllib.parse import urlsplit
 
 from clytie.sdk import Cancelled, CancelToken, ChannelUnavailable, CredentialUnavailable
 from clytie.sdk.immutable import thaw
-from clytie.sdk.types import ChannelFeatures, ChannelState, ErrorInfo, MediaContent, Receipt
+from clytie.sdk.types import (
+    ChannelFeatures,
+    ChannelState,
+    ErrorInfo,
+    FeedFeatures,
+    MediaContent,
+    Receipt,
+)
 
 from .audio import RecordFetcher
 from .capture import Capture
 from .history import read_history
-from .mapping import _number, encode_parts, normalize_event
+from .mapping import _number, encode_media, encode_parts, normalize_event
 
 _NOT_SENT = object()
+_FEED_RIGHTS = {"public": 1, "friends": 4, "self": 64}
+_FEED = FeedFeatures(max_chars=2000, max_images=9, visibilities=list(_FEED_RIGHTS))
 
 
 class OneBotChannel:
@@ -65,6 +74,7 @@ class OneBotChannel:
 
     def features(self):
         return ChannelFeatures(
+            feed=_FEED,
             supports_history=self._history_enabled,
             max_text_chars=self._config.get("max_text_chars", 4000),
             max_images_per_message=self._config.get("max_images_per_message", 4),
@@ -324,9 +334,9 @@ class OneBotChannel:
                 task.cancel()
             await asyncio.gather(operation, timer, cancelled, return_exceptions=True)
 
-    def _receipt(self, intent, status, code=None, message_id=None):
+    def _receipt(self, intent_id, status, code=None, message_id=None):
         return Receipt(
-            intent_id=intent.intent_id,
+            intent_id=intent_id,
             status=status,
             at=self.ctx.clock.now(),
             platform_message_id=message_id,
@@ -435,12 +445,12 @@ class OneBotChannel:
         cancel.raise_if_cancelled()
         await self.ctx.clock.sleep(0)
         if self._state.status != "online":
-            return self._receipt(intent, "failed", "transient")
+            return self._receipt(intent.intent_id, "failed", "transient")
         platform_id = self.ctx.identity.platform_id_for(
             intent.conversation_id
         ) or self._observed_groups.get(intent.conversation_id)
         if intent.channel_id != self._channel_id or platform_id is None:
-            return self._receipt(intent, "failed", "invalid_request")
+            return self._receipt(intent.intent_id, "failed", "invalid_request")
         kind = next(
             (
                 kind
@@ -451,7 +461,7 @@ class OneBotChannel:
             None,
         )
         if kind is None:
-            return self._receipt(intent, "failed", "invalid_request")
+            return self._receipt(intent.intent_id, "failed", "invalid_request")
         try:
             features = self.features()
             parts = await encode_parts(
@@ -463,7 +473,7 @@ class OneBotChannel:
                 if str(error) in {"invalid_request", "media_limit"}
                 else "invalid_request"
             )
-            return self._receipt(intent, "failed", code)
+            return self._receipt(intent.intent_id, "failed", code)
         cancel.raise_if_cancelled()
         action = f"send_{kind}_msg"
         result = await self._request(
@@ -471,38 +481,76 @@ class OneBotChannel:
             {"group_id" if kind == "group" else "user_id": platform_id, "message": parts},
             cancel,
         )
+        return self._action_receipt(intent.intent_id, action, result, id_field="message_id")
+
+    def _action_receipt(self, intent_id, action, result, *, id_field=None, confirmed_id=None):
         if result is _NOT_SENT:
-            return self._receipt(intent, "failed", "transient")
+            return self._receipt(intent_id, "failed", "transient")
         self._log_result(action, result)
+        if isinstance(result, dict):
+            if result.get("status") == "failed" and type(result.get("retcode")) is int:
+                code = self._config.get("retcode_classes", {}).get(
+                    str(result["retcode"]), "permanent"
+                )
+                return self._receipt(intent_id, "failed", code)
+            if result.get("status") == "ok":
+                data = result.get("data")
+                identifier = confirmed_id
+                if id_field and isinstance(data, dict):
+                    identifier = data.get(id_field)
+                if type(identifier) in (str, int) and str(identifier):
+                    return self._receipt(intent_id, "sent", message_id=str(identifier))
+        return self._receipt(intent_id, "unknown")
+
+    async def post_feed(self, intent_id, text, images, visibility, cancel):
+        cancel.raise_if_cancelled()
+        if self._state.status != "online":
+            return self._receipt(intent_id, "failed", "transient")
         if (
-            isinstance(result, dict)
-            and result.get("status") == "failed"
-            and type(result.get("retcode")) is int
+            not text.strip()
+            or len(text) > _FEED.max_chars
+            or len(images) > _FEED.max_images
+            or visibility not in _FEED_RIGHTS
         ):
-            retcode = result.get("retcode")
-            code = self._config.get("retcode_classes", {}).get(str(retcode), "permanent")
-            return self._receipt(intent, "failed", code)
-        if isinstance(result, dict) and result.get("status") == "ok":
-            data = result.get("data")
-            message_id = data.get("message_id") if isinstance(data, dict) else None
-            if type(message_id) in (str, int) and str(message_id):
-                return self._receipt(intent, "sent", message_id=str(message_id))
-        return self._receipt(intent, "unknown")
+            return self._receipt(intent_id, "failed", "invalid_request")
+        params = {"content": text, "ugc_right": _FEED_RIGHTS[visibility]}
+        if images:
+            limits = self.features().media_limits
+            try:
+                params["images"] = [
+                    await encode_media(self.ctx, ref, "image", limits) for ref in images
+                ]
+            except ValueError as exc:
+                return self._receipt(intent_id, "failed", str(exc))
+        cancel.raise_if_cancelled()
+        action = "send_qzone_msg"
+        result = await self._request(action, params, cancel)
+        return self._action_receipt(intent_id, action, result, id_field="tid")
+
+    async def delete_feed(self, intent_id, post_id, cancel):
+        cancel.raise_if_cancelled()
+        if not post_id:
+            return self._receipt(intent_id, "failed", "invalid_request")
+        if self._state.status != "online":
+            return self._receipt(intent_id, "failed", "transient")
+        action = "delete_qzone_msg"
+        result = await self._request(action, {"tid": post_id}, cancel)
+        return self._action_receipt(intent_id, action, result, confirmed_id=post_id)
 
     async def react(self, intent, cancel):
         cancel.raise_if_cancelled()
         await self.ctx.clock.sleep(0)
         if self._state.status != "online":
-            return self._receipt(intent, "failed", "transient")
+            return self._receipt(intent.intent_id, "failed", "transient")
         if not self._reaction_enabled or intent.emoji not in self._config.get("emoji_ids", {}):
-            return self._receipt(intent, "failed", "unsupported")
+            return self._receipt(intent.intent_id, "failed", "unsupported")
         if (
             intent.channel_id != self._channel_id
             or intent.target is None
             or intent.target.channel_id != self._channel_id
             or intent.target.conversation_id != intent.conversation_id
         ):
-            return self._receipt(intent, "failed", "invalid_request")
+            return self._receipt(intent.intent_id, "failed", "invalid_request")
         if (
             self.features().supports_react_remove
             and intent.replaces_emoji in self._config["emoji_ids"]
@@ -533,10 +581,12 @@ class OneBotChannel:
             cancel,
         )
         if result is _NOT_SENT:
-            return self._receipt(intent, "failed", "transient")
+            return self._receipt(intent.intent_id, "failed", "transient")
         self._log_result("set_msg_emoji_like", result)
         if isinstance(result, dict) and result.get("status") == "ok":
-            return self._receipt(intent, "sent", message_id=intent.target.platform_message_id)
+            return self._receipt(
+                intent.intent_id, "sent", message_id=intent.target.platform_message_id
+            )
         if (
             isinstance(result, dict)
             and result.get("status") == "failed"
@@ -546,7 +596,7 @@ class OneBotChannel:
             self.ctx.log.warning(
                 "qq.reaction_unsupported", action="set_msg_emoji_like", retcode=1404
             )
-        return self._receipt(intent, "unknown")
+        return self._receipt(intent.intent_id, "unknown")
 
     async def events(self):
         while not self._stop.is_set():

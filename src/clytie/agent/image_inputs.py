@@ -16,8 +16,12 @@ class InvalidImageInput(ValueError):
 
 def _verify_sources(ledger, selected):
     for number, slot in selected:
-        record, index = slot.key
-        if slot.web_host:
+        record, index = slot.key[:2]
+        if slot.product:
+            invocation = ledger.get("invocation", record)
+            refs = ((invocation or {}).get("result") or {}).get("assets") or []
+            asset = refs[index] if index < len(refs) else {}
+        elif slot.web_host:
             invocation = ledger.get("invocation", record)
             material = ((invocation or {}).get("result") or {}).get("material") or {}
             refs = material.get("images") or []
@@ -51,7 +55,7 @@ def _pin_asset(store, snapshot, cid, slot):
 
 
 async def resolve_image_inputs(images, numbers, ledger, store, cid, fetcher, cancel):
-    by_number = {n: images.slots[k] for k, n in images.numbers.items()} if images else {}
+    by_number = {images.numbers[k]: slot for k, slot in images.slots.items()} if images else {}
     selected = []
     for number in numbers:
         if number not in by_number:

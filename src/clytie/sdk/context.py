@@ -12,6 +12,7 @@ from .types import (
     AssetRef,
     Conversation,
     CurrentAppearance,
+    FeedStats,
     HttpResponse,
     JsonObject,
     JsonValue,
@@ -179,6 +180,25 @@ class Http(Protocol):
         max_bytes: int = 20 * 1024 * 1024,
         follow_redirects: bool = True,
     ) -> HttpResponse: ...
+
+
+class Feed(Protocol):
+    async def submit(
+        self,
+        *,
+        topic: str,
+        reason: str,
+        tools: bool = False,
+    ) -> ProactiveSubmission: ...
+
+    async def result(self, trace_id: str) -> ProactiveOutcome: ...
+
+    async def stats(self) -> FeedStats: ...
+
+
+def validate_feed(*, topic, reason, tools):
+    if not isinstance(topic, str) or not isinstance(reason, str) or not isinstance(tools, bool):
+        raise ValueError("invalid feed submission")
 
 
 class Proactive(Protocol):

@@ -78,7 +78,7 @@ class SDKModel(BaseModel):
 
 
 class ProactiveSubmission(SDKModel):
-    status: Literal["accepted", "paused", "busy"]
+    status: Literal["accepted", "paused", "busy", "not_admitted"]
     trace_id: TraceId | None = None
 
     @model_validator(mode="after")
@@ -412,10 +412,13 @@ class ModelTurn(SDKModel):
     error: ErrorInfo | None = None
 
 
+TaskOrigin = Literal["message", "proactive", "feed"]
+
+
 class Invocation(SDKModel):
     companion_id: str
     actor: Actor | None
-    origin: Literal["message", "proactive"] = "message"
+    origin: TaskOrigin = "message"
     conversation: Conversation
     trace_id: TraceId
     task_id: TaskId | None = None
@@ -571,7 +574,22 @@ class Tick(SDKModel):
     missed: int
 
 
+FeedVisibility = Literal["public", "friends", "self"]
+
+
+class FeedFeatures(SDKModel):
+    max_chars: int = Field(ge=1, strict=True)
+    max_images: int = Field(ge=0, strict=True)
+    visibilities: FrozenList[FeedVisibility] = Field(min_length=1)
+
+
+class FeedStats(SDKModel):
+    sent_today: int = Field(ge=0, strict=True)
+    last_sent_at: UTCDateTime | None = None
+
+
 class ChannelFeatures(SDKModel):
+    feed: FeedFeatures | None = None
     supports_history: bool = False
     supports_media_fetch: bool = False
     supports_audio_fetch: bool = False
@@ -758,7 +776,7 @@ class TaskStartedPayload(SDKModel):
     trace_id: TraceId
     tool: str
     actor_id: str | None
-    origin: Literal["message", "proactive"] = "message"
+    origin: TaskOrigin = "message"
     conversation_id: str
 
 
@@ -768,7 +786,7 @@ class TaskSummary(SDKModel):
     tool: str
     status: Literal["ok", "error", "denied", "cancelled"]
     actor_id: str | None
-    origin: Literal["message", "proactive"] = "message"
+    origin: TaskOrigin = "message"
     conversation_id: str
     scene: str
     started_at: UTCDateTime

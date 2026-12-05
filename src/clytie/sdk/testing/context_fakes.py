@@ -405,6 +405,34 @@ class FakeProactive:
         return self.outcomes.get(trace_id, ProactiveOutcome(status="not_found"))
 
 
+class FakeFeed:
+    def __init__(self):
+        self.calls = []
+        self.outcomes = {}
+        self.admission = "accepted"
+        self.sent_today = 0
+        self.last_sent_at = None
+
+    async def submit(self, *, topic, reason, tools=False):
+        from clytie.sdk.context import validate_feed
+
+        validate_feed(topic=topic, reason=reason, tools=tools)
+        self.calls.append(dict(topic=topic, reason=reason, tools=tools))
+        if self.admission != "accepted":
+            return ProactiveSubmission(status=self.admission)
+        trace = uuid4().hex
+        self.outcomes[trace] = ProactiveOutcome(status="pending")
+        return ProactiveSubmission(status="accepted", trace_id=trace)
+
+    async def result(self, trace_id):
+        return self.outcomes.get(trace_id, ProactiveOutcome(status="not_found"))
+
+    async def stats(self):
+        from ..types import FeedStats
+
+        return FeedStats(sent_today=self.sent_today, last_sent_at=self.last_sent_at)
+
+
 class FakeProcessHandle:
     """离线回显进程，用于检查按行收发、取消和停止。"""
 
@@ -594,6 +622,8 @@ class FakeContext:
             self.websocket = FakeWebSocket()
         if "message.proactive" in permissions:
             self.proactive = FakeProactive(self.clock)
+        if "feed.submit" in permissions:
+            self.feed = FakeFeed()
         if "subprocess" in permissions:
             self.subprocess = FakeSubprocess(self.storage.path, self.clock)
         if channel:

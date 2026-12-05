@@ -15,20 +15,31 @@ class _Scope:
     conversation_id: str | None = None
     consolidator: tuple[str, str] | None = None
     active: bool = True
+    writing_feed: bool = False
 
 
 _current: ContextVar[_Scope | None] = ContextVar("plugin_call_scene", default=None)
 
 
 @contextmanager
-def bind_scene(scene="public_group", conversation_id=None, *, consolidator=None):
-    scope = _Scope(scene, conversation_id, consolidator)
+def bind_scene(
+    scene="public_group", conversation_id=None, *, consolidator=None, writing_feed=False
+):
+    writing_feed = writing_feed or in_feed()
+    scope = _Scope(
+        scene, None if writing_feed else conversation_id, consolidator, writing_feed=writing_feed
+    )
     token = _current.set(scope)
     try:
         yield
     finally:
         scope.active = False
         _current.reset(token)
+
+
+def in_feed():
+    scope = _current.get()
+    return scope is not None and scope.writing_feed
 
 
 def current_scene():

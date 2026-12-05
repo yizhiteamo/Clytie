@@ -23,6 +23,8 @@ from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from referencing import Registry
 from referencing.exceptions import NoSuchResource, Unresolvable
 
+from clytie.kernel.feed import FEED_PREFIX
+
 from .assets import AssetDeclarationError, resolved_dependencies, validate_asset_schema
 from .audio import transcription_hints
 from .permissions import pending_permissions, permission_notice
@@ -693,6 +695,13 @@ def load_home(
     conversations = _entries(instance.get("conversations"))
     conversation_identities = set()
     for name, conversation in conversations.items():
+        if name.startswith(FEED_PREFIX):
+            reader.issue(
+                instance_file,
+                ("conversations", name),
+                "conversation ID outside reserved feed: prefix",
+                name,
+            )
         if not isinstance(conversation, dict):
             continue
         identity = tuple(conversation.get(k) for k in ("channel", "kind", "platform_id"))
@@ -866,6 +875,7 @@ def load_home(
             "ledger",
             "task_reactions",
             "task_card",
+            *(("feed",) if "feed" in data else ()),
         ):
             defaults, _ = _default_config(reader.schemas["companion"]["properties"][section], file)
             if isinstance(data.get(section, {}), dict):
@@ -1048,6 +1058,20 @@ def load_home(
                 )
             )
         channels = data.get("channels")
+        feed = data.get("feed")
+        if isinstance(feed, dict):
+            scene = feed.get("scene")
+            if scene not in scenes or (
+                isinstance(internal_scenes, list) and scene in internal_scenes
+            ):
+                reader.issue(file, ("feed", "scene"), "declared external scene", scene)
+            if isinstance(channels, list) and not any(
+                isinstance(channel, dict) and channel.get("account") == feed.get("account")
+                for channel in channels
+            ):
+                reader.issue(
+                    file, ("feed", "account"), "configured channel account", feed.get("account")
+                )
         if isinstance(channels, list):
             for index, channel in enumerate(channels):
                 if not isinstance(channel, dict):

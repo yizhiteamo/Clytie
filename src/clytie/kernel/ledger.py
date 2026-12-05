@@ -4,14 +4,14 @@ import json
 import sqlite3
 from collections import deque
 from contextlib import contextmanager, nullcontext
-from datetime import timedelta
+from datetime import datetime, time, timedelta, timezone
 from uuid import uuid4
 
 from clytie.plugin_host.material_images import HostedToolResult
-from clytie.sdk.types import ProactiveOutcome
+from clytie.sdk.types import FeedStats, ProactiveOutcome
 from clytie.storage.owner import before_storage_commit
 
-from .projection import redact, visible
+from .projection import capability_origin, redact, visible
 
 SCHEMA_VERSION = 5
 EXEC_TERMINAL = {"ok", "error", "denied", "cancelled", "interrupted"}
@@ -239,8 +239,19 @@ class Ledger:
         self.put("record", trace, record)
         self.audit("proactive.superseded", trace_id=trace)
 
+    def feed_result(self, plugin_id, trace):
+        record = self.get("record", trace) if isinstance(trace, str) else None
+        if not record or not record.get("feed"):
+            return ProactiveOutcome(status="not_found")
+        return self._submission_result(plugin_id, record)
+
     def proactive_result(self, plugin_id, trace):
         record = self.get("record", trace) if isinstance(trace, str) else None
+        if record and record.get("feed"):
+            return ProactiveOutcome(status="not_found")
+        return self._submission_result(plugin_id, record)
+
+    def _submission_result(self, plugin_id, record):
         if not plugin_id or not record or record.get("proactive_plugin") != plugin_id:
             return ProactiveOutcome(status="not_found")
         if first_sent := record.get("proactive_sent_at"):
@@ -255,6 +266,25 @@ class Ledger:
         if record["exec_status"] not in EXEC_TERMINAL or delivery == "pending":
             return ProactiveOutcome(status="pending")
         return ProactiveOutcome(status="failed")
+
+    def feed_stats(self):
+        tz = self.clock.local_tz
+        day = self.clock.now().astimezone(tz).date()
+        start, end = (
+            datetime.combine(day + timedelta(days=offset), time(), tz)
+            .astimezone(timezone.utc)
+            .isoformat()
+            for offset in (0, 1)
+        )
+        count, last = self.db.execute(
+            """SELECT count(*) FILTER (WHERE at >= ? AND at < ?), max(at)
+               FROM (SELECT json_extract(data,'$.feed_at') AS at FROM intent
+               WHERE json_extract(data,'$.kind')='feed'
+               AND json_extract(data,'$.status') IN ('sent','unknown')
+               AND json_extract(data,'$.delete_target') IS NULL)""",
+            (start, end),
+        ).fetchone()
+        return FeedStats(sent_today=count, last_sent_at=last)
 
     def _store_media(
         self,
@@ -352,6 +382,7 @@ class Ledger:
         partial_groups=(),
         proactive=False,
         proactive_plugin=None,
+        feed=None,
         retry_of_trace_ids=(),
     ):
         with self.transaction():
@@ -370,17 +401,22 @@ class Ledger:
                 )
                 if not linked:
                     raise ValueError("inbound already consumed")
-            if not event and invocation is None and conversation is None:
+            if not event and invocation is None and conversation is None and feed is None:
                 raise ValueError("explicit invocation required without inbound")
-            source = (
-                event["conversation"] if event else dump(conversation or invocation.conversation)
-            )
+            if feed is not None:
+                source = dict(conversation_id=None, channel_id=feed["account"], scene=feed["scene"])
+            else:
+                source = (
+                    event["conversation"]
+                    if event
+                    else dump(conversation or invocation.conversation)
+                )
             if (
                 proactive
                 and self.db.execute(
                     "SELECT 1 FROM record WHERE "
                     + ACTIVE_RECORD
-                    + " AND json_extract(data,'$.conversation_id')=? LIMIT 1",
+                    + " AND json_extract(data,'$.conversation_id') IS ? LIMIT 1",
                     (source["conversation_id"],),
                 ).fetchone()
             ):
@@ -423,6 +459,9 @@ class Ledger:
             if proactive:
                 record["proactive"] = True
                 record["proactive_plugin"] = proactive_plugin
+            if feed is not None:
+                record["feed"] = True
+                record["origin"] = "proactive"
             if prepared_trace:
                 record["model_calls"] = 1
                 for group in partial_groups:
@@ -581,7 +620,7 @@ class Ledger:
             self.put("record", trace, r)
             invocation = dict(
                 invocation_id=uuid4().hex,
-                origin="proactive" if r.get("proactive") else "message",
+                origin=capability_origin(r),
                 trace_id=trace,
                 plugin_id=plugin_id,
                 tool=call.tool,
@@ -607,7 +646,9 @@ class Ledger:
                     invocation_id=invocation["invocation_id"],
                 )
             if r.get("proactive"):
-                self.audit("proactive.tool", trace_id=trace, tool=call.tool, origin="proactive")
+                self.audit(
+                    "proactive.tool", trace_id=trace, tool=call.tool, origin=capability_origin(r)
+                )
             self.put("invocation", invocation["invocation_id"], invocation)
         return invocation, first
 
@@ -673,6 +714,8 @@ class Ledger:
             if reaction is not None and intent.kind != "react":
                 raise ValueError("status reaction must be react")
             data = dump(intent)
+            if intent.kind == "feed":
+                data["feed_image_count"] = sum(p.type == "image" for p in intent.parts)
             data.update(
                 status="pending",
                 status_reaction=reaction is not None,
@@ -803,6 +846,24 @@ class Ledger:
                     value.get("error") if value else {"code": "mismatched_receipt", "message": ""}
                 )
                 intent["error_written_at"] = self.now()
+                if intent["kind"] == "feed":
+                    if status in {"sent", "unknown"}:
+                        intent["feed_at"] = (
+                            receipt.at.isoformat() if value else attempt["started_at"]
+                        )
+                    if status == "sent" and not intent.get("delete_target"):
+                        intent["post_id"] = value["platform_message_id"]
+                    if status == "sent" and intent.get("delete_target"):
+                        original = self.get("intent", intent["delete_target"])
+                        original["deleted_at"] = intent["feed_at"]
+                        self.put("intent", original["intent_id"], original)
+                    self.audit(
+                        "feed.deleted"
+                        if status == "sent" and intent.get("delete_target")
+                        else "feed." + status,
+                        trace_id=intent["trace_id"],
+                        count=intent["feed_image_count"],
+                    )
                 self.put("intent", intent_id, intent)
                 if status == "sent" and not intent["status_reaction"]:
                     record = self.get("record", intent["trace_id"])
@@ -828,6 +889,8 @@ class Ledger:
                 return
             intent.update(status="failed", error={"code": code, "message": ""})
             self.put("intent", intent_id, intent)
+            if intent["kind"] == "feed":
+                self.audit("feed.failed", trace_id=intent["trace_id"], reason=code)
             self._aggregate(intent["trace_id"])
 
     def restart(self):
@@ -861,6 +924,9 @@ class Ledger:
                     self.put("attempt", encode([a["intent_id"], a["n"]]), a)
             for i in self.rows("intent"):
                 if i["status"] not in INTENT_TERMINAL:
+                    if i["kind"] == "feed" and i["status"] == "sending":
+                        a = self.get("attempt", encode([i["intent_id"], i["attempts"]]))
+                        i["feed_at"] = a["started_at"]
                     i.update(
                         status="unknown" if i["status"] == "sending" else "failed",
                         error={
