@@ -61,7 +61,14 @@ from .feed import FeedScene, owner_tool, prepare_post, writing_instruction
 from .feed import audit as audit_feed
 from .feed import tool_specs as feed_tool_specs
 from .feed_share import FeedShares
-from .image_context import ImageContext, Slot, view_tool, web_message, web_slots
+from .image_context import (
+    ImageContext,
+    Slot,
+    strip_image_placeholders,
+    view_tool,
+    web_message,
+    web_slots,
+)
 from .image_inputs import InvalidImageInput, resolve_image_inputs
 from .judgment import AttentionJudgments
 from .materials import NOTICE, RECALL, Materials, recall_material, source_host
@@ -2056,6 +2063,9 @@ class Agent:
                         numbers = images.register_products(result.invocation_id, result.assets)
                         if numbers:
                             content += "\n本次生成的图片：" + "、".join(f"#{n}" for n in numbers)
+                            content += (
+                                "。编号只用于发动态时选图，回复里不要写编号，图片会自动发出。"
+                            )
                     budget = self.config.get("context", {}).get("material_budget_chars", 6000)
                     if len(content) > budget and call.tool != RECALL.name:
                         content = content[:budget] + "[已截断]"
@@ -2087,7 +2097,11 @@ class Agent:
                             result.first_frames,
                         )
             writing_feed = isinstance(conversation, FeedScene)
-            if proactive and (not text or (writing_feed and not text.strip())):
+            if proactive:
+                text = await self.clean_outbound_text(trace, text)
+            if proactive and (
+                (writing_feed and not text.strip()) or (not text and not result_assets)
+            ):
 
                 def audit_proactive_decline():
                     with self.ledger.transaction():
@@ -2522,6 +2536,17 @@ class Agent:
             **kwargs,
         )
 
+    async def clean_outbound_text(self, trace, text):
+        cleaned, count = strip_image_placeholders(text)
+        if count:
+
+            def audit():
+                with self.ledger.transaction():
+                    self.ledger.audit("outbound.placeholder_stripped", trace_id=trace, count=count)
+
+            await self.kernel.persist(trace, audit)
+        return cleaned
+
     async def outgoing(
         self,
         trace,
@@ -2549,6 +2574,7 @@ class Agent:
                 text, selected = parse_reply(text, focus, refs)
                 if record["task_id"] and events and not task_ack:
                     selected = focus or events[-1].message.ref
+            text = await self.clean_outbound_text(trace, text)
             interleaved = 0
             if selected:
                 position = await self.kernel.persist(
