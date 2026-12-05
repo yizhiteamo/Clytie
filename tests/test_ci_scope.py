@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from .process_timeouts import PROCESS_WAIT_TIMEOUT
+
 ROOT = Path(__file__).resolve().parents[1]
 SCOPE = runpy.run_path(str(ROOT / "scripts/ci_scope.py"))
 
@@ -182,7 +184,7 @@ def test_ci_timeout_reports_worker_threads_in_teardown(tmp_path, assertion):
             "CLYTIE_CI_TEST_TIMEOUT": "1",
         },
         capture_output=True,
-        timeout=30,
+        timeout=PROCESS_WAIT_TIMEOUT,
     )
     assert result.returncode == 1, result.stdout
     assert b"in blocked_teardown" in result.stderr

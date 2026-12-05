@@ -3,6 +3,8 @@ import json
 import subprocess
 import sys
 
+from .process_timeouts import PROCESS_WAIT_TIMEOUT
+
 
 def writer(tmp_path, **kwargs):
     assert importlib.util.find_spec("clytie.backup.logs") is not None
@@ -61,7 +63,7 @@ for i in range(50):
         subprocess.Popen([sys.executable, "-c", script, str(tmp_path), str(i)]) for i in range(4)
     ]
     try:
-        assert [child.wait(timeout=30) for child in children] == [0] * 4
+        assert [child.wait(timeout=PROCESS_WAIT_TIMEOUT) for child in children] == [0] * 4
     finally:
         for child in children:
             if child.poll() is None:
@@ -89,8 +91,8 @@ def test_pipe_drain_finishes_after_child_eof_without_touching_control_stdin(tmp_
     try:
         child.stdin.write(b"finish\n")
         child.stdin.close()
-        assert child.wait(timeout=30) == 0
-        thread.join(timeout=30)
+        assert child.wait(timeout=PROCESS_WAIT_TIMEOUT) == 0
+        thread.join(timeout=PROCESS_WAIT_TIMEOUT)
         assert not thread.is_alive()
         assert results == [10_000]
         assert contents(w) == b"x" * 10_000
@@ -98,7 +100,7 @@ def test_pipe_drain_finishes_after_child_eof_without_touching_control_stdin(tmp_
         if child.poll() is None:
             child.kill()
             child.wait(timeout=10)
-        thread.join(timeout=30)
+        thread.join(timeout=PROCESS_WAIT_TIMEOUT)
         child.stderr.close()
 
 
@@ -166,7 +168,7 @@ w.write((sys.argv[2] + ':after\\n').encode())
         before = b"".join((w.home / row["path"]).read_bytes() for row in sealed)
         assert sorted(before.decode().splitlines()) == ["0:before", "1:before"]
         for child in children:
-            child.communicate("\n", timeout=30)
+            child.communicate("\n", timeout=PROCESS_WAIT_TIMEOUT)
             assert child.returncode == 0
         assert b"".join((w.home / row["path"]).read_bytes() for row in sealed) == before
         all_sealed = w.seal()
@@ -265,7 +267,9 @@ with process_logs(w):
     print('protocol', flush=True)
 """
     result = subprocess.run(
-        [sys.executable, "-c", script, str(tmp_path)], capture_output=True, timeout=30
+        [sys.executable, "-c", script, str(tmp_path)],
+        capture_output=True,
+        timeout=PROCESS_WAIT_TIMEOUT,
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout == b"protocol\r\n" or result.stdout == b"protocol\n"
@@ -289,7 +293,9 @@ except OSError:
 else:
     raise AssertionError('failure was lost')
 """
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True, timeout=30)
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, timeout=PROCESS_WAIT_TIMEOUT
+    )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == b"failure observed"
 

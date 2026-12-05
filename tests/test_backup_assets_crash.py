@@ -21,6 +21,7 @@ from clytie.memory.store import MemoryStore
 from clytie.plugin_host import locking
 
 from .host_helpers import plugin
+from .process_timeouts import PROCESS_WAIT_TIMEOUT
 from .test_backup_assets_layout import private
 from .test_backup_source import ROOT, fictional
 
@@ -172,7 +173,7 @@ def kill_at_materialization(manager, plan, point, extra):
     reader = threading.Thread(target=lambda: lines.put(child.stdout.readline()), daemon=True)
     reader.start()
     try:
-        assert lines.get(timeout=30).strip() == "checkpoint"
+        assert lines.get(timeout=PROCESS_WAIT_TIMEOUT).strip() == "checkpoint"
         child.kill()
         child.wait(timeout=10)
         assert child.returncode != 0

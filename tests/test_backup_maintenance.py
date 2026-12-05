@@ -6,24 +6,30 @@ from clytie.api.client import Client, detached_start
 from clytie.clock import SystemClock
 from clytie.supervisor.entry import status
 
+from .daemon_ports import configure_test_api_port
+from .process_timeouts import PROCESS_WAIT_TIMEOUT
+
 
 async def stop_home(home, client, clock):
     if status(home)["running"]:
         response = await client.request("POST", "/api/v1/supervisor/stop", json={"confirm": True})
         assert response.status == 200
-        for _ in range(300):
+        for _ in range(PROCESS_WAIT_TIMEOUT * 10):
             if not status(home)["running"]:
                 break
             await clock.sleep(0.1)
     assert not status(home)["running"]
 
 
-@pytest.mark.parametrize("broken", [False, True])
+@pytest.mark.parametrize(
+    "broken", [pytest.param(False, marks=pytest.mark.xdist_group("default_api_ports")), True]
+)
 async def test_real_maintenance_empty_or_invalid_home_never_starts_business(tmp_path, broken):
     home = tmp_path / "fictional-maintenance"
     home.mkdir()
     if broken:
         (home / "clytie.local.yaml").write_text("unknown: true\n", encoding="utf-8")
+        configure_test_api_port(home)
     clock, client = SystemClock(), Client(home)
     try:
         started = await detached_start(home, clock, maintenance=True)
@@ -42,7 +48,7 @@ async def test_real_maintenance_empty_or_invalid_home_never_starts_business(tmp_
     finally:
         if status(home)["running"]:
             await client.request("POST", "/api/v1/supervisor/stop", json={"confirm": True})
-            for _ in range(300):
+            for _ in range(PROCESS_WAIT_TIMEOUT * 10):
                 if not status(home)["running"]:
                     break
                 await clock.sleep(0.1)
@@ -59,6 +65,7 @@ async def test_real_restore_maintenance_credentials_source_confirmation_and_star
     state = manager.apply(plan["id"])
     assert state["data_state"] == "ready_for_switch"
     assert not state["configuration"]["valid"]
+    configure_test_api_port(home)
     client, clock = Client(home), SystemClock()
     try:
         # Data readiness cannot bypass the ordinary global credential error.
@@ -101,6 +108,7 @@ async def test_real_restore_maintenance_credentials_source_confirmation_and_star
         )
         assert early.status == 409
         await stop_home(home, client, clock)
+        configure_test_api_port(home)
         # A subsequent modification cannot borrow the successful validation above.
         file = home / "clytie.local.yaml"
         original = file.read_text(encoding="utf-8")

@@ -21,6 +21,9 @@ from clytie.sdk.types import ApiResponse
 from clytie.supervisor.common import read, write
 from clytie.supervisor.entry import status
 
+from .daemon_ports import configure_test_api_port
+from .process_timeouts import PROCESS_WAIT_TIMEOUT
+
 
 async def test_real_client_health_read_denial_is_not_confirmation_failure(tmp_path, monkeypatch):
     from clytie.supervisor import entry
@@ -237,7 +240,6 @@ async def test_real_windows_read_denial_then_release_without_permission_changes(
         pipe.close()
 
 
-@pytest.mark.xdist_group("default_api_ports")
 @pytest.mark.parametrize(
     "failure", ["denied", "io_error", "cancel", "confirm_write", "health_denied"]
 )
@@ -250,8 +252,8 @@ async def test_real_read_failure_closes_pipe_and_safely_exits(tmp_path, monkeypa
     # Use an approved stop budget shorter than the OS observation bound. A forced
     # stop is still a test failure, not a way to make the exit assertion pass.
     config["supervisor"] = {"stop": {"timeout_seconds": 10}}
-    # Let the daemon bind its own available port and publish it in api.json.
     config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    configure_test_api_port(home)
     target = home / "run/api.json"
     injected = []
 
@@ -305,7 +307,7 @@ async def test_real_read_failure_closes_pipe_and_safely_exits(tmp_path, monkeypa
     task = asyncio.create_task(module.detached_start(home, clock))
     try:
         # OS startup is real; business time stays frozen until publication.
-        end = os_clock.monotonic() + 30
+        end = os_clock.monotonic() + PROCESS_WAIT_TIMEOUT
         while not target.exists() and not task.done() and os_clock.monotonic() < end:
             await os_clock.sleep(0.05)
         assert target.exists(), "real daemon did not publish readiness"
@@ -335,7 +337,7 @@ async def test_real_read_failure_closes_pipe_and_safely_exits(tmp_path, monkeypa
         assert len(processes) == 1 and processes[0].stdin.closed
         # Closing the unconfirmed launch pipe must drive the real safe-stop path.
         try:
-            assert await asyncio.to_thread(processes[0].wait, timeout=30) == 0
+            assert await asyncio.to_thread(processes[0].wait, timeout=PROCESS_WAIT_TIMEOUT) == 0
         except (subprocess.TimeoutExpired, AssertionError):
             print("fictional daemon health:", read(home / "run/health.json", {}))
             for log in (
@@ -359,7 +361,7 @@ async def test_real_read_failure_closes_pipe_and_safely_exits(tmp_path, monkeypa
             if process.poll() is None:
                 process.stdin.close()
                 try:
-                    await asyncio.to_thread(process.wait, timeout=30)
+                    await asyncio.to_thread(process.wait, timeout=PROCESS_WAIT_TIMEOUT)
                 except subprocess.TimeoutExpired:
                     # Test failure cleanup targets only this test's known process.
                     process.kill()

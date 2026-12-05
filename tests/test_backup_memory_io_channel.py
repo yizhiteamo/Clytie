@@ -18,6 +18,7 @@ from clytie.clock import SystemClock
 from clytie.memory.store import MemoryStore
 from clytie.plugin_host.support import timed
 
+from .process_timeouts import PROCESS_WAIT_TIMEOUT
 from .test_backup_memory_source import backup
 from .test_config import make_home
 from .test_storage_management import managed as managed
@@ -109,19 +110,19 @@ async def test_real_management_process_waits_for_shared_backup_slot(tmp_path, ca
             await clock.sleep(0.01)
 
     try:
-        await timed(waiting(), clock, 30)
+        await timed(waiting(), clock, PROCESS_WAIT_TIMEOUT)
         assert control.budget.status()["waiting"] == 1
         assert not call.done()
         if cancel:
-            await timed(workers.stop("cancel"), clock, 30)
+            await timed(workers.stop("cancel"), clock, PROCESS_WAIT_TIMEOUT)
             assert control.budget.status()["waiting"] == 0
     finally:
         await blocker.request(dict(action="release", stage="held"))
         if cancel:
             with pytest.raises(APIError, match="cancelled"):
-                await timed(call, clock, 30)
+                await timed(call, clock, PROCESS_WAIT_TIMEOUT)
         else:
-            result = await timed(call, clock, 30)
+            result = await timed(call, clock, PROCESS_WAIT_TIMEOUT)
             assert result["id"]
     assert control.budget.status()["active"] is None
     assert not control.sessions and not control.retiring
@@ -165,13 +166,13 @@ async def test_online_memory_source_shares_slot_and_preserves_storage_owner(mana
             await clock.sleep(0.01)
 
     try:
-        await timed(waiting(), clock, 30)
+        await timed(waiting(), clock, PROCESS_WAIT_TIMEOUT)
         assert control.budget.status()["waiting"] == 1
         # The business connection continues on its original owner while file I/O waits.
         assert await run_sync(memory, memory.all_records) == []
     finally:
         await blocker.request(dict(action="release", stage="held"))
-        result = await timed(call, clock, 30)
+        result = await timed(call, clock, PROCESS_WAIT_TIMEOUT)
         await control.ended(session, confirmed=True)
         control.finish_operation(operation)
     assert result["ok"] and result["result"]["id"]
@@ -221,7 +222,7 @@ assert sys.stdin.buffer.readline() == b'finish\\n'
             await clock.sleep(0.01)
 
     try:
-        await timed(disconnected(), clock, 30)
+        await timed(disconnected(), clock, PROCESS_WAIT_TIMEOUT)
         assert launched[0].returncode is None and not call.done()
         assert workers.io_control.budget.status()["active"]["disconnected"]
         assert workers.io_control.sessions
@@ -230,7 +231,7 @@ assert sys.stdin.buffer.readline() == b'finish\\n'
             launched[0].stdin.write(b"finish\n")
             await launched[0].stdin.drain()
         with pytest.raises(APIError, match="management_result_unconfirmed"):
-            await timed(call, clock, 30)
+            await timed(call, clock, PROCESS_WAIT_TIMEOUT)
     assert not workers.tasks and not workers.io_control.sessions
     assert workers.io_control.budget.status()["active"] is None
 
@@ -318,6 +319,8 @@ main()
         return await spawn(executable, "-c", script, *args[2:], **kwargs)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
-    result = await timed(workers.execute("companion_a", "backup/plan", {}), clock, 30)
+    result = await timed(
+        workers.execute("companion_a", "backup/plan", {}), clock, PROCESS_WAIT_TIMEOUT
+    )
     assert result["validated"]
     assert not workers.io_control.sessions and not workers.io_control.retiring

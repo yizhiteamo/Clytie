@@ -2,6 +2,8 @@ from uuid import uuid4
 
 import pytest
 
+from .process_timeouts import PROCESS_WAIT_TIMEOUT
+
 
 def test_old_instance_cleanup_service_uses_registered_plan(tmp_path):
     from tests.test_backup_old_instances import fixture
@@ -71,7 +73,7 @@ async def test_real_cleanup_workers_plan_apply_and_duplicate(tmp_path):
     from clytie.backup.workers import BackupWorkers
 
     manager, record, old, saved = fixture(tmp_path)
-    workers = BackupWorkers(manager.home, manager.clock)
+    workers = BackupWorkers(manager.home, manager.clock, startup_timeout=PROCESS_WAIT_TIMEOUT)
     plan_id, apply_id = uuid4().hex, uuid4().hex
     await workers.execute(
         "cleanup_plan",
@@ -84,14 +86,14 @@ async def test_real_cleanup_workers_plan_apply_and_duplicate(tmp_path):
     )
     assert (await completed(workers, plan_id))["phase"] == "committed"
     assert CleanupService(manager.home, manager.clock).operation(plan_id)["allowed"]
-    workers = BackupWorkers(manager.home, manager.clock)
+    workers = BackupWorkers(manager.home, manager.clock, startup_timeout=PROCESS_WAIT_TIMEOUT)
     await workers.execute("cleanup_apply", {"plan_id": plan_id}, apply_id)
     result = await completed(workers, apply_id)
     assert result["result"]["verification"] == "passed"
     assert not old.exists()
-    duplicate = await BackupWorkers(manager.home, manager.clock).execute(
-        "cleanup_apply", {"plan_id": plan_id}, apply_id
-    )
+    duplicate = await BackupWorkers(
+        manager.home, manager.clock, startup_timeout=PROCESS_WAIT_TIMEOUT
+    ).execute("cleanup_apply", {"plan_id": plan_id}, apply_id)
     assert duplicate == result
 
 
@@ -223,13 +225,13 @@ def test_real_worker_cancel_after_unlink_preserves_progress(tmp_path):
 import sys, threading
 from pathlib import Path
 from clytie.backup.worker import execute
-home, operation, first, marker, proceed = sys.argv[1:]
+home, operation, first, marker, proceed, timeout = sys.argv[1:]
 original = Path.unlink
 def paused(path, *args, **kwargs):
     result = original(path, *args, **kwargs)
     if path == Path(first):
         Path(marker).write_text('deleted')
-        for _ in range(3000):
+        for _ in range(int(timeout) * 100):
             if Path(proceed).exists(): break
             threading.Event().wait(0.01)
         else: raise TimeoutError()
@@ -247,6 +249,7 @@ execute(home, operation, stream=sys.stdin.buffer.raw, emit=lambda event: None)
             str(old / "state"),
             str(marker),
             str(proceed),
+            str(PROCESS_WAIT_TIMEOUT),
         ],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,

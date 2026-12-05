@@ -8,6 +8,8 @@ from clytie.backup.restore import digest, identity
 from clytie.backup.storage import BackupStorage
 from clytie.sdk.testing import MockClock
 
+from .process_timeouts import PROCESS_WAIT_TIMEOUT
+
 
 def fixture(tmp_path, count=5):
     clock = MockClock()
@@ -342,7 +344,7 @@ def test_real_process_explicit_cleanup_competes_with_source_locks(tmp_path, comp
         gate.write_text("go")
         results = []
         for child in children:
-            output, errors = child.communicate(timeout=30)
+            output, errors = child.communicate(timeout=PROCESS_WAIT_TIMEOUT)
             assert child.returncode == 0, errors
             results.append(json.loads(output))
     finally:

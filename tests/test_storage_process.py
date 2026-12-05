@@ -16,6 +16,7 @@ from clytie.sdk.types import Actor, Conversation, DeliveryIntent, Invocation, Pl
 from clytie.supervisor.companion import Companion, StartupBlocked
 from clytie.supervisor.processes import Lines, creation, frame, python_process
 
+from .process_timeouts import PROCESS_WAIT_TIMEOUT
 from .test_supervisor_startup import home_copy
 
 INTENT_ID = "a" * 32
@@ -164,7 +165,9 @@ async def _child(home, mode):
             resources.ledger.audit("process.uncommitted")
             resources.memory.set_meta("process_uncommitted", True)
             loop.call_soon_threadsafe(transaction_entered.set)
-            assert release.wait(30), "parent did not kill the synchronized test process"
+            assert release.wait(PROCESS_WAIT_TIMEOUT), (
+                "parent did not kill the synchronized test process"
+            )
 
     def queued(resources, command):
         with resources.ledger.transaction():

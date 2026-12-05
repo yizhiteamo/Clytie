@@ -10,6 +10,7 @@ from clytie.clock import SystemClock
 from clytie.supervisor.processes import Child, ProcessLauncher, creation, python_process
 
 from .host_helpers import ROOT, SOURCE, plugin
+from .process_timeouts import PROCESS_WAIT_TIMEOUT
 from .test_supervisor_smoke import wait_until
 
 
@@ -84,7 +85,7 @@ def arguments(source):
 
 async def until(predicate):
     # Wall time only bounds test-process scheduling, never business deadlines.
-    await wait_until(predicate, SystemClock(), timeout=30)
+    await wait_until(predicate, SystemClock(), timeout=PROCESS_WAIT_TIMEOUT)
 
 
 async def entered_pid(source):
