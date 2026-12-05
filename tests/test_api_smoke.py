@@ -289,6 +289,7 @@ async def test_real_foreground_survives_all_default_ports_occupied(tmp_path):
     import asyncio
     import subprocess
 
+    from clytie.plugin_host.support import timed
     from clytie.supervisor.common import read
     from clytie.supervisor.processes import creation, python_process
 
@@ -297,28 +298,55 @@ async def test_real_foreground_survives_all_default_ports_occupied(tmp_path):
     home = tmp_path / "fictional-home"
     shutil.copytree(ROOT / "examples/home", home)
     blockers = []
+    external_ports = set()
     clock = SystemClock()
-    try:
-        pending = set(range(8765, 8775))
-        deadline = clock.monotonic() + PROCESS_WAIT_TIMEOUT
-        while pending:
-            for port in sorted(pending):
-                sock = socket.socket()
-                try:
-                    sock.bind(("127.0.0.1", port))
-                    sock.listen()
-                except OSError:
-                    sock.close()
-                else:
-                    blockers.append(sock)
-                    pending.remove(port)
-            if pending:
-                remaining = deadline - clock.monotonic()
-                assert remaining > 0, (
-                    f"test could not hold default ports {sorted(pending)} "
-                    f"within {PROCESS_WAIT_TIMEOUT}s"
+
+    async def reachable(port, timeout):
+        with socket.socket() as probe:
+            probe.setblocking(False)
+            try:
+                await timed(
+                    asyncio.get_running_loop().sock_connect(probe, ("127.0.0.1", port)),
+                    clock,
+                    timeout,
                 )
-                await clock.sleep(min(0.1, remaining))
+            except OSError:
+                return False
+            return True
+
+    async def occupy(port, deadline):
+        consecutive = 0
+        last_status = "not checked"
+        while (remaining := deadline - clock.monotonic()) > 0:
+            sock = socket.socket()
+            try:
+                sock.bind(("127.0.0.1", port))
+                sock.listen()
+            except OSError:
+                sock.close()
+            else:
+                blockers.append(sock)
+                return None
+
+            if await reachable(port, min(1, remaining)):
+                consecutive += 1
+                if consecutive == 3:
+                    external_ports.add(port)
+                    return None
+                last_status = f"bind failed, TCP connected {consecutive}/3 consecutive times"
+            else:
+                consecutive = 0
+                last_status = "bind failed, TCP connection failed"
+            await clock.sleep(min(0.2, max(0, deadline - clock.monotonic())))
+        return f"{port}: {last_status}"
+
+    try:
+        deadline = clock.monotonic() + PROCESS_WAIT_TIMEOUT
+        statuses = await asyncio.gather(*(occupy(port, deadline) for port in range(8765, 8775)))
+        unresolved = [status for status in statuses if status is not None]
+        assert not unresolved, (
+            f"default ports unresolved after {PROCESS_WAIT_TIMEOUT}s: {unresolved}"
+        )
         executable, env = python_process()
         env.pop("CLYTIE_HOME", None)
         async with wait_for_home_processes(home, 130) as remember:
@@ -340,6 +368,8 @@ async def test_real_foreground_survives_all_default_ports_occupied(tmp_path):
                     clock,
                 )
                 remember()
+                for port in sorted(external_ports):
+                    assert await reachable(port, 1), f"外部监听者在测试期间释放了端口 {port}"
                 assert front.poll() is None
                 assert read(home / "run/health.json")["api_port"] is None
                 assert "api_bind_failed" in (tmp_path / "frontend.txt").read_text(encoding="utf-8")
