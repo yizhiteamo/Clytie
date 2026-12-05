@@ -45,6 +45,7 @@ tool_scopes:
   - B14 起，说话人不是主人时，未公开的私人能力的工具连 `tools` 中也不放（ability-spec §8）。
 - `tool_scopes` 和 `permissions` 一样在伴侣启动时读取，修改后重启生效。
 - 主动开口没有说话人。带 `tools = true` 时，按主人在目标私聊中的身份做上面的判定，并且只考虑 `proactive.tools` 中列出的能力（proactive-spec §4，SDK 0.18）。
+- 写动态也没有说话人，按主人在 `group` 会话中的身份判定，其余同主动开口（feed-spec §4.3，SDK 0.32）。
 
 ## 4. 配置检查
 
