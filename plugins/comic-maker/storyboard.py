@@ -231,10 +231,14 @@ class ComicTool:
         async with self.plugin.series_lock:
             cancel.raise_if_cancelled()
             try:
-                row = await self.plugin.series.prepare(story["series"], inv.conversation)
+                row = await self.plugin.series.reserve(story["series"], inv.conversation)
             except ValueError as exc:
                 return failure(plan.data["call_id"], "invalid_request", str(exc))
+        try:
             return await self.draw_pages(plan, story, inv, cancel, row)
+        finally:
+            # No await: cancellation also releases the slot before another task can run.
+            self.plugin.series.release(row["id"])
 
     async def draw_pages(self, plan, story, inv, cancel, row):
         ctx = self.plugin.ctx
@@ -251,7 +255,7 @@ class ComicTool:
 
         previous = row["episodes"][-1] if row and row["episodes"] else None
         last_page = None
-        if previous:
+        if previous and previous["last_page"] is not None:
             try:
                 ref = AssetRef.model_validate(previous["last_page"])
                 await ctx.assets.read(ref.asset_id)
@@ -320,10 +324,11 @@ class ComicTool:
                 data = await ctx.assets.read(pages[-1].original.asset_id)
                 persistent = await ctx.assets.info(hashlib.sha256(data).hexdigest())
             except (ValueError, OSError, KeyError):
-                return failure(call_id, "invalid_page", "最后一页的图片资产无法读取。")
-            cancel.raise_if_cancelled()
-            await self.plugin.series.finish(row, story, descriptions, persistent)
-            serial_note = f" {row['id']}《{row['title']}》第 {len(row['episodes'])} 话。"
+                persistent = None
+            async with self.plugin.series_lock:
+                cancel.raise_if_cancelled()
+                number = await self.plugin.series.finish(row["id"], story, descriptions, persistent)
+            serial_note = f" {row['id']}《{row['title']}》第 {number} 话。"
         await self.plugin.record_comic(inv.conversation, story)
         return ToolResult(
             call_id=call_id,

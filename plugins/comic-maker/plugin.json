@@ -193,18 +193,6 @@
               },
               "required": [
                 "synopsis"
-              ],
-              "oneOf": [
-                {
-                  "required": [
-                    "new"
-                  ]
-                },
-                {
-                  "required": [
-                    "id"
-                  ]
-                }
               ]
             }
           },

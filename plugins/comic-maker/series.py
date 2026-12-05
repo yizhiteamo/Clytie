@@ -1,6 +1,7 @@
 """连载按会话归属；每一话只在整部漫画画完后保存。"""
 
 import re
+from dataclasses import dataclass
 
 
 def check_options(options):
@@ -38,26 +39,35 @@ def origin(conversation):
     }
 
 
+@dataclass
+class Reservation:
+    row: dict
+    status_set: bool = False
+
+
 class Series:
     def __init__(self, ctx):
         self.ctx = ctx
+        self.reservations: dict[str, Reservation] = {}
 
     async def rows(self):
         return [await self.ctx.storage.get(k) for k in await self.ctx.storage.keys("series.")]
 
-    async def check_capacity(self):
-        if sum(r["status"] == "active" for r in await self.rows()) >= self.ctx.config.get(
-            "max_active_series", 3
-        ):
+    async def check_capacity(self, series_id=None):
+        active = {row["id"] for row in await self.rows() if row["status"] == "active"}
+        # New and resuming series claim a slot before their first write.
+        active.update(self.reservations)
+        if series_id not in active and len(active) >= self.ctx.config.get("max_active_series", 3):
             raise ValueError("连载中已满，请先完结一部，或者画独立短篇。")
 
-    async def prepare(self, options, conversation):
+    async def reserve(self, options, conversation):
         owner = origin(conversation)
         if "new" in options:
             await self.check_capacity()
             keys = await self.ctx.storage.keys("series.")
-            number = max((int(k[len("series.s") :]) for k in keys), default=0) + 1
-            return {
+            ids = {k.removeprefix("series.") for k in keys} | self.reservations.keys()
+            number = max((int(series_id[1:]) for series_id in ids), default=0) + 1
+            row = {
                 **options["new"],
                 "id": f"s{number}",
                 "origin": owner,
@@ -65,26 +75,41 @@ class Series:
                 "episodes": [],
                 "status": "active",
             }
-        row = await self.ctx.storage.get("series." + options["id"])
-        if not row or row["origin"] != owner or row["status"] == "finished":
-            raise ValueError("当前会话没有可以用这个编号续画的连载。")
-        if row["status"] == "paused":
-            await self.check_capacity()
+        else:
+            series_id = options["id"]
+            pending = self.reservations.get(series_id)
+            if pending and pending.row["origin"] == owner:
+                raise ValueError("这部连载正在画。")
+            row = await self.ctx.storage.get("series." + series_id)
+            if not row or row["origin"] != owner or row["status"] == "finished":
+                raise ValueError("当前会话没有可以用这个编号续画的连载。")
+            if row["status"] == "paused":
+                await self.check_capacity()
+        self.reservations[row["id"]] = Reservation(row)
         return row
 
-    async def finish(self, row, story, cast, last_page):
+    def release(self, series_id):
+        self.reservations.pop(series_id)
+
+    async def finish(self, series_id, story, cast, last_page):
+        pending = self.reservations[series_id]
+        row = await self.ctx.storage.get("series." + series_id) or pending.row
         row["characters"] = list(dict.fromkeys([*row["characters"], *cast]))
-        row["status"] = "finished" if story["series"].get("finale") else "active"
+        if story["series"].get("finale"):
+            row["status"] = "finished"
+        elif not pending.status_set:
+            row["status"] = "active"
         row["episodes"].append(
             {
                 "number": len(row["episodes"]) + 1,
                 "date": self.ctx.clock.now().astimezone(self.ctx.clock.local_tz).date().isoformat(),
                 "title": story["title"],
                 "synopsis": story["series"]["synopsis"],
-                "last_page": last_page.model_dump(mode="json"),
+                "last_page": last_page.model_dump(mode="json") if last_page else None,
             }
         )
-        await self.ctx.storage.set("series." + row["id"], row)
+        await self.ctx.storage.set("series." + series_id, row)
+        return len(row["episodes"])
 
     async def set_status(self, series_id, status):
         if not isinstance(series_id, str) or not re.fullmatch(r"s[1-9][0-9]*", series_id):
@@ -93,6 +118,8 @@ class Series:
         if not row or status not in ("active", "paused", "finished"):
             raise ValueError("连载编号或状态无效。")
         if status == "active" and row["status"] != "active":
-            await self.check_capacity()
+            await self.check_capacity(series_id)
         row["status"] = status
         await self.ctx.storage.set("series." + series_id, row)
+        if series_id in self.reservations:
+            self.reservations[series_id].status_set = True

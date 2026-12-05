@@ -624,3 +624,87 @@ async def test_feed_service_inherits_virtual_group_and_owner_scope(tmp_path, gro
         assert not (feed.posts or channel.sent or feed.sent)
     finally:
         await finish(agent)
+
+
+async def test_feed_assembles_only_available_tool_sections_in_virtual_conversation(
+    setup_agent, monkeypatch
+):
+    from .host_helpers import enable
+
+    agent, channel, model = await setup_agent(
+        stop(""),
+        stop(""),
+        stop("hello"),
+        proactive={"tools": {"draw_comic": {"daily": 2}}},
+        context={"material_budget_chars": 800},
+    )
+    host = agent.host
+    settings = {
+        "comic-maker": {},
+        "image-gen": {
+            "config": {"backends": [{"model": "fictional-image", "api_key_ref": "test_key"}]}
+        },
+        "example-behavior": {},
+    }
+    host.configure(agent.cid, plugins=settings)
+    comic = (await enable(host, "comic-maker")).plugin
+    await enable(host, "example-behavior")
+    agent.config["plugins"].update(dict.fromkeys(settings, {"enabled": True}))
+
+    for series_id, name, cid, kind in [
+        ("s1", "动态纸船", "feed:fake", "动态"),
+        ("s2", "私聊纸船", "owner_private", "私聊"),
+        ("s3", "群聊纸船", "test_group", "群"),
+    ]:
+        await comic.ctx.storage.set(
+            "series." + series_id,
+            {
+                "id": series_id,
+                "title": name,
+                "status": "active",
+                "origin": {"channel_id": "fake", "conversation_id": cid, "kind": kind},
+                "episodes": [{"synopsis": name + "梗概"}],
+            },
+        )
+
+    invoked = []
+    invoke = host.invoke
+
+    async def capture(cid, pid, point, key, *args, **kwargs):
+        if point == "context_section":
+            invoked.append((pid, args[0]))
+        return await invoke(cid, pid, point, key, *args, **kwargs)
+
+    monkeypatch.setattr(host, "invoke", capture)
+
+    await submit(agent, tools=True)
+    await agent.drain()
+    assert "draw_comic" in model.requests[-1].callable_tools
+    messages = [text_parts(m.parts) for m in model.requests[-1].messages]
+    sections = [s for s in messages if s.startswith("漫画角色表")]
+    assert len(sections) == 1 and "动态纸船梗概" in sections[0]
+    assert all(word not in sections[0] for word in ("私聊纸船", "群聊纸船", "其他地方"))
+    assert not any("example_state" in s for s in messages)
+    [(plugin_id, request)] = invoked
+    assert plugin_id == "comic-maker" and request.actor is None and request.budget_chars == 800
+    assert request.scene == "public_group"
+    assert request.conversation.model_dump() == {
+        "conversation_id": "feed:fake",
+        "channel_id": "fake",
+        "kind": "group",
+        "scene": request.scene,
+    }
+
+    invoked.clear()
+    agent.config["proactive"]["tools"] = {}
+    await submit(agent, tools=True)
+    await agent.drain()
+    assert "core_recall" in model.requests[-1].callable_tools
+    assert "draw_comic" not in model.requests[-1].callable_tools
+    assert not invoked and "漫画角色表" not in str(model.requests[-1].messages)
+    assert not channel.posts
+    await agent.receive(event(agent))
+    await agent.drain()
+    assert {pid for pid, _ in invoked} == {"comic-maker", "example-behavior"}
+    rendered = str(model.requests[-1].messages)
+    assert "example_state" in rendered and "私聊纸船梗概" in rendered

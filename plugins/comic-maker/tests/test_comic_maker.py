@@ -474,6 +474,7 @@ def test_manifest_tool_constraints_and_confirmation():
     manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
     tool = manifest["contributes"]["tools"][0]
     assert tool["name"] == "draw_comic" and tool["heavy"]
+    assert "oneOf" not in tool["parameters"]["properties"]["series"]
     assert all(
         word in tool["description"]
         for word in ("短", "真人", "角色表", "self", "来源", "continues", "换场景")
@@ -828,3 +829,124 @@ async def test_failed_first_episode_leaves_no_series(comic):
     assert not await ctx.storage.keys()
     await draw(plugin, episode(new=NEW))
     assert await ctx.storage.keys("series.") == ["series.s1"]
+
+
+@asynccontextmanager
+async def blocked_render(comic):
+    plugin, ctx, renderer = comic
+    started = []
+    release = asyncio.Event()
+    tasks = []
+
+    async def render(method, args):
+        started.append(args)
+        await release.wait()
+        return await renderer.call(method, args)
+
+    def start(args, conversation=None):
+        task = asyncio.create_task(draw(plugin, args, conversation=conversation))
+        tasks.append(task)
+        return task
+
+    ctx.services["image.render"] = SimpleNamespace(call=render)
+    try:
+        yield started, release, start
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        ctx.services["image.render"] = renderer
+
+
+async def test_new_series_reservations_share_capacity_across_conversations(comic):
+    plugin, ctx, _ = comic
+    ctx.config = {"max_active_series": 2}
+    first = sample_conversation()
+    second = first.model_copy(update={"conversation_id": "other_group"})
+    async with blocked_render(comic) as (started, release, start):
+        a = start(episode(new=NEW), first)
+        b = start(episode(new=NEW), second)
+        await settle_until(lambda: len(started) == 2)
+        rejected = start(episode(new=NEW), first)
+        await settle_until(rejected.done)
+        assert "连载中已满" in rejected.result().content
+        assert await ctx.storage.keys("series.") == []
+        release.set()
+        assert all(r.status == "ok" for r in await asyncio.gather(a, b))
+    records = [await ctx.storage.get(k) for k in await ctx.storage.keys("series.")]
+    assert {r["id"] for r in records} == {"s1", "s2"}
+    assert {r["origin"]["conversation_id"] for r in records} == {
+        first.conversation_id,
+        second.conversation_id,
+    }
+
+
+async def test_resumed_series_reserves_capacity_and_set_returns_while_drawing(comic):
+    plugin, ctx, _ = comic
+    ctx.config = {"max_active_series": 1}
+
+    async def change(series_id, status):
+        return await plugin.set_series({"json": {"id": series_id, "status": status}})
+
+    for series_id in ("s1", "s2"):
+        assert (await draw(plugin, episode(new=NEW))).status == "ok"
+        assert (await change(series_id, "paused"))["status"] == 200
+    async with blocked_render(comic) as (started, release, start):
+        drawing = start(episode(id="s1"))
+        await settle_until(lambda: bool(started))
+        duplicate = start(episode(id="s1"))
+        await settle_until(duplicate.done)
+        assert "这部连载正在画" in duplicate.result().content
+        waiting = asyncio.create_task(change("s2", "active"))
+        try:
+            await settle_until(waiting.done)
+            assert waiting.result()["status"] == 400
+        finally:
+            waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
+        assert (await change("s1", "active"))["status"] == 200
+        assert (await change("s1", "finished"))["status"] == 200
+        assert (await change("s2", "active"))["status"] == 400
+        release.set()
+        assert (await drawing).status == "ok"
+    saved = await ctx.storage.get("series.s1")
+    assert saved["status"] == "finished" and len(saved["episodes"]) == 2
+    assert (await change("s2", "active"))["status"] == 200
+
+
+@pytest.mark.parametrize("outcome", ["failed", "cancelled"])
+async def test_interrupted_series_releases_id_and_capacity(comic, outcome):
+    plugin, ctx, renderer = comic
+    ctx.config = {"max_active_series": 1}
+    async with blocked_render(comic) as (started, release, start):
+        drawing = start(episode(new=NEW))
+        await settle_until(lambda: bool(started))
+        if outcome == "failed":
+            renderer.fail_on = 1
+            release.set()
+            assert (await drawing).status == "error"
+        else:
+            drawing.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await drawing
+    assert not await ctx.storage.keys("series.")
+    assert (await draw(plugin, episode(new=NEW))).status == "ok"
+    assert len((await ctx.storage.get("series.s1"))["episodes"]) == 1
+
+
+async def test_missing_persistent_reference_keeps_episode_and_next_synopsis(comic, monkeypatch):
+    plugin, ctx, renderer = comic
+
+    async def missing(asset_id):
+        raise KeyError(asset_id)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ctx.assets, "info", missing)
+        first = await draw(plugin, episode(new=NEW))
+    assert first.status == "ok" and len(first.assets) == 1
+    saved = await ctx.storage.get("series.s1")
+    assert saved["episodes"][0]["last_page"] is None
+    second = await draw(plugin, episode(id="s1"))
+    assert second.status == "ok" and len(second.assets) == 1
+    assert renderer.requests[-1]["references"] == []
+    assert saved["episodes"][0]["synopsis"] in renderer.requests[-1]["prompt"]

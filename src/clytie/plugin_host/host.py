@@ -1340,11 +1340,19 @@ class PluginHost(MigrationMixin):
         return current if phase in {"after_generation", "before_send"} else None
 
     async def context_sections(
-        self, companion_id, request, *, conversation_id=None, available_tools=()
+        self,
+        companion_id,
+        request,
+        *,
+        conversation_id=None,
+        available_tools=(),
+        tool_bound_only=False,
     ):
         sections = []
         for reg in self.registrations(companion_id, "context_section"):
             required_tool = reg.declaration.get("when_tool")
+            if tool_bound_only and not required_tool:
+                continue
             if required_tool and required_tool not in available_tools:
                 continue
             result = await self.invoke(
