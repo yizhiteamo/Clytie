@@ -467,7 +467,7 @@ class Context:
                         ledger.audit("partial_group_context", group_id=group)
             return tables, pending
 
-    async def plugin_sections(self, conversation, actor, available_tools, *, tool_bound_only=False):
+    async def plugin_sections(self, conversation, actor, available_tools):
         agent = self.agent
         budget = agent.config.get("context", {}).get("material_budget_chars", 6000)
         sections = await agent.host.context_sections(
@@ -482,7 +482,6 @@ class Context:
             ),
             conversation_id=conversation.conversation_id,
             available_tools=available_tools,
-            tool_bound_only=tool_bound_only,
         )
         return [message("system", s.title + "\n" + s.text) for s in sections]
 
@@ -627,9 +626,7 @@ class Context:
         if writing_feed:
             result.extend(await agent.memory.build(memory_trace, conversation, extra))
             target = feed_conversation(conversation.channel_id, conversation.scene)
-            result.extend(
-                await self.plugin_sections(target, None, available_tools, tool_bound_only=True)
-            )
+            result.extend(await self.plugin_sections(target, None, available_tools))
             result.append(message("system", extra))
             return result
         material_offsets = []
