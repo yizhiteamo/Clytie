@@ -35,7 +35,8 @@ class PrivateOrder:
         batch_keys = {line.key for line in batch}
         for line in (*rows, *batch):
             record = sources.get(line.key, {})
-            ledger_order = (0, line.order, 0)
+            order = ledger.history_order(line.key)
+            ledger_order = (0, order, 0)
             if retry and line.key in batch_keys and record.get("retry_handled_by"):
                 self.retry_keys.add(line.key)
             if line.role == "assistant":
@@ -43,7 +44,7 @@ class PrivateOrder:
                 record = records[ledger.get("intent", line.key)["trace_id"]]
                 # 无来源的主动消息也要有确定的次序，之后增加入站不能改变其裁剪边界。
                 ledger_order = (
-                    (0, line.order, intent_order[line.key])
+                    (0, order, intent_order[line.key])
                     if record.get("source_event_id")
                     else (1, 0, intent_order[line.key])
                 )

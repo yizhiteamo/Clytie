@@ -156,10 +156,15 @@ async def test_proactive_tools_require_registered_owner_private_account(tmp_path
         await finish(agent)
 
 
-async def test_owner_can_cancel_a_proactive_task_while_ordinary_reply_waits(tmp_path, monkeypatch):
+async def test_owner_receives_ordinary_reply_before_cancelling_proactive_task(
+    tmp_path, monkeypatch
+):
     agent, channel, model = await make_agent(
         tmp_path, ECHO, changes={"proactive": {"tools": {"echo": {"daily": 1}}}}
     )
+    from .test_task_ack import declare_heavy_echo
+
+    declare_heavy_echo(agent)
     entered, release = asyncio.Event(), asyncio.Event()
     capability = agent.host.registrations(agent.cid, "tool")[0].implementation
     original = capability.execute
@@ -194,8 +199,10 @@ async def test_owner_can_cancel_a_proactive_task_while_ordinary_reply_waits(tmp_
         assert task["task_id"] and task["requester"] is None
         owner_message = event(agent, "fictional incoming")
         following = await agent.receive(owner_message)
-        assert agent.ledger.get("record", following)["exec_status"] == "pending"
-        assert len(model.requests) == 1
+        await agent.kernel.queued[following]
+        assert agent.ledger.get("record", following)["exec_status"] == "ok"
+        assert [i.trace_id for i in channel.sent] == [following]
+        assert len(model.requests) == 2
         assert (
             await agent.kernel.cancel(
                 agent.cid, owner_message.message.sender, "owner_private", task_id=task["task_id"]

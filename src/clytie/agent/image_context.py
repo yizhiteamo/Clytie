@@ -65,6 +65,30 @@ class ImageContext:
         self.web_reads = {}
         self.feed_refs = {}
         self.products = {}
+        self.history_images = {}
+
+    def history_placeholders(self, body, offsets, numbers):
+        """Render late chat images without displacing any attachment in the cached prefix."""
+        rendered = []
+        positions = []
+        start = length = 0
+        for offset, slot in offsets:
+            before = body[start:offset]
+            n = numbers.setdefault(slot.key, max(numbers.values(), default=0) + 1)
+            if slot.key in self.attached and not slot.outgoing:
+                label = f"[图片 #{n}]"
+            elif slot.outgoing:
+                label = f"[你发的图片 #{n}，可用 core_view_image 查看]"
+            elif not slot.asset:
+                label = f"[图片 #{n}：没能加载]"
+            else:
+                label = f"[图片 #{n}，未附上，可用 core_view_image 查看]"
+            rendered.extend((before, label))
+            length += len(before) + len(label)
+            positions.append((length, slot, n))
+            start = offset + len("[图片]")
+        rendered.append(body[start:])
+        return "".join(rendered), positions
 
     def register_products(self, invocation_id, assets):
         numbers = []
@@ -75,7 +99,7 @@ class ImageContext:
             slot = Slot(key, "", 2, "ok", ref, False, True, product=True)
             self.products[key] = self.slots[key] = slot
             if key not in self.numbers:
-                self.numbers[key] = len(self.numbers) + 1
+                self.numbers[key] = max(self.numbers.values(), default=0) + 1
             numbers.append(self.numbers[key])
         return numbers
 
@@ -93,18 +117,26 @@ class ImageContext:
         numbered = self.slots.values()
         if not main_reply:
             numbered = sorted(numbered, key=lambda s: (s.at, s.key))
-        if self.products:
+        if self.products or self.history_images:
             self.slots.update(self.products)
+            self.slots.update(self.history_images)
             for key in self.slots:
                 if key not in self.numbers:
-                    self.numbers[key] = len(self.numbers) + 1
+                    self.numbers[key] = max(self.numbers.values(), default=0) + 1
         else:
             self.numbers = {s.key: n for n, s in enumerate(numbered, 1)}
         # Equal timestamps still have a conversation order. Keep original part
         # order within one source, including a long message's continuation.
         source_order = {key: i for i, key in enumerate(dict.fromkeys(s.key[0] for s in slots))}
         priority = sorted(
-            (s for s in slots if s.asset and not s.outgoing and not s.web_host),
+            (
+                s
+                for s in slots
+                if s.asset
+                and not s.outgoing
+                and not s.web_host
+                and s.key not in self.history_images
+            ),
             key=lambda s: (s.at, source_order[s.key[0]] if main_reply else 0),
             reverse=True,
         )
@@ -180,7 +212,7 @@ class ImageContext:
             for k in self.picked
             if k in self.attached
             and not self.slots[k].web_host
-            and (not main_reply or self.slots[k].outgoing)
+            and (not main_reply or self.slots[k].outgoing or k in self.history_images)
         ]
         if selected:
             parts = [TextPart(text="系统附上的图片，不是任何人说的话")]

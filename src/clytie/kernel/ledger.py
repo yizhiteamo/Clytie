@@ -153,18 +153,64 @@ class Ledger:
             json.loads(r[0]) for r in self.db.execute(f'SELECT data FROM "{table}" ORDER BY rowid')
         ]
 
+    def history_watermark(self, conversation_id):
+        inbound, intent = self.db.execute(
+            "SELECT (SELECT coalesce(max(rowid),0) FROM inbound),"
+            "(SELECT coalesce(max(rowid),0) FROM intent)"
+        ).fetchone()
+        # A reply already registered may first become visible after this instant.
+        pending = tuple(
+            row[0]
+            for row in self.db.execute(
+                """SELECT id FROM intent WHERE json_extract(data,'$.conversation_id')=?
+               AND NOT json_extract(data,'$.status_reaction')
+               AND json_extract(data,'$.status') IN ('pending','sending','retry_wait')""",
+                (conversation_id,),
+            )
+        )
+        return inbound, intent, pending
+
+    def new_history_keys(self, conversation_id, trace, watermark):
+        inbound, intent, pending = watermark
+        return {
+            row[0]
+            for row in self.db.execute(
+                """SELECT id FROM inbound WHERE rowid>? AND json_extract(data,'$.conversation_id')=?
+                 AND json_extract(data,'$.state') IN ('processing','ignored','merged')
+                 AND json_extract(data,'$.reason') IS NOT 'boundary_paused'
+               UNION ALL
+               SELECT id FROM intent WHERE (rowid>? OR id IN (SELECT value FROM json_each(?)))
+                 AND json_extract(data,'$.conversation_id')=?
+                 AND json_extract(data,'$.trace_id')!=?
+                 AND NOT json_extract(data,'$.status_reaction')
+                 AND json_extract(data,'$.status') IN ('sent','unknown')""",
+                (inbound, conversation_id, intent, encode(pending), conversation_id, trace),
+            )
+        }
+
     def health_counts(self):
-        terminal = sorted(EXEC_TERMINAL)
-        marks = ",".join("?" for _ in terminal)
-        tasks = self.db.execute(
-            "SELECT count(*) FROM record WHERE json_extract(data,'$.kind')='task' "
-            f"AND json_extract(data,'$.exec_status') NOT IN ({marks})",
-            terminal,
-        ).fetchone()[0]
+        chats = dict(running=0, queued=0)
+        tasks = dict(running=0, queued=0)
+        inflight_tasks = 0
+        groups = self.db.execute(
+            """SELECT json_extract(data,'$.kind') AS kind,
+                      json_extract(data,'$.exec_status') AS status,
+                      json_extract(data,'$.deadline') IS NULL AS no_deadline, count(*)
+               FROM record WHERE """
+            + ACTIVE_RECORD
+            + " GROUP BY kind, status, no_deadline"
+        )
+        for kind, status, no_deadline, count in groups:
+            if kind == "task":
+                tasks["queued" if no_deadline else "running"] += count
+                if status not in EXEC_TERMINAL:
+                    inflight_tasks += count
+            else:
+                chats["queued" if status == "pending" else "running"] += count
         sending = self.db.execute(
             "SELECT count(*) FROM intent WHERE json_extract(data,'$.status')='sending'"
         ).fetchone()[0]
-        return dict(inflight_tasks=tasks, sending=sending)
+        return dict(inflight_tasks=inflight_tasks, sending=sending, chats=chats, tasks=tasks)
 
     def put(self, table, key, value):
         assert table in TABLES
@@ -213,7 +259,7 @@ class Ledger:
             "SELECT data FROM record WHERE "
             + ACTIVE_RECORD
             + " AND json_extract(data,'$.conversation_id')=? AND json_extract(data,'$.proactive')=1"
-            + " AND json_extract(data,'$.feed_share_of') IS NULL",
+            + " AND json_extract(data,'$.kind')='chat' AND json_extract(data,'$.feed_share_of') IS NULL",
             (conversation_id,),
         ).fetchone()
         if row is None:
@@ -380,7 +426,6 @@ class Ledger:
         conversation=None,
         prepared_trace=None,
         watermark=None,
-        partial_groups=(),
         proactive=False,
         proactive_plugin=None,
         feed=None,
@@ -419,7 +464,7 @@ class Ledger:
                 and self.db.execute(
                     "SELECT 1 FROM record WHERE "
                     + ACTIVE_RECORD
-                    + " AND json_extract(data,'$.conversation_id') IS ? LIMIT 1",
+                    + " AND json_extract(data,'$.kind')='chat' AND json_extract(data,'$.conversation_id') IS ? LIMIT 1",
                     (source["conversation_id"],),
                 ).fetchone()
             ):
@@ -469,8 +514,6 @@ class Ledger:
                 record["origin"] = "proactive"
             if prepared_trace:
                 record["model_calls"] = 1
-                for group in partial_groups:
-                    self.audit("partial_group_context", group_id=group)
             if self.get("record", trace):
                 raise ValueError("duplicate trace")
             if retry_of_trace_ids:
@@ -482,6 +525,11 @@ class Ledger:
                 event["state"] = "processing"
                 self.put("inbound", event_id, event)
         return record
+
+    def mark_partial_groups(self, partial_groups):
+        with self.transaction():
+            for group in partial_groups:
+                self.audit("partial_group_context", group_id=group)
 
     def failed_reply_inputs(self, channel_id, conversation_id, since, restored):
         rows = self.db.execute(
@@ -551,12 +599,42 @@ class Ledger:
 
     def merge(self, event_ids, trace):
         with self.transaction():
-            for event_id in event_ids:
-                event = self.get("inbound", event_id)
-                if event["state"] != "received":
-                    raise ValueError("inbound already consumed")
-                event.update(state="merged", merged_into=trace)
-                self.put("inbound", event_id, event)
+            self._merge(event_ids, trace)
+
+    def _merge(self, event_ids, trace):
+        for event_id in event_ids:
+            event = self.get("inbound", event_id)
+            if event["state"] != "received":
+                raise ValueError("inbound already consumed")
+            event.update(state="merged", merged_into=trace)
+            self.put("inbound", event_id, event)
+
+    def merge_queued(self, trace, event_ids, retries, *, discard_prewrite):
+        """Serialize absorption with the queue's pending → running transition."""
+        with self.transaction():
+            record = self.get("record", trace)
+            if record["exec_status"] != "pending" or record["cancelled"]:
+                return False
+            if retries:
+                if not self._mark_retries(retries, trace):
+                    return None
+                record.setdefault("retry_of_trace_ids", []).extend(retries)
+                self.put("record", trace, record)
+            self._merge(event_ids, trace)
+            # Keep source_event_id unique, including its recoverable processing state.
+            if source := record["source_event_id"]:
+                inbound = self.get("inbound", source)
+                if inbound.get("merged_into") != trace:
+                    inbound["merged_into"] = trace
+                    self.put("inbound", source, inbound)
+            if discard_prewrite:
+                self.audit(
+                    "prepare_discarded",
+                    trace_id=trace,
+                    conversation_id=record["conversation_id"],
+                    reason="merged_rewrite",
+                )
+            return True
 
     def find_invocation(self, key):
         encoded = encode(key)
@@ -581,6 +659,7 @@ class Ledger:
         *,
         timeout,
         schema,
+        invocation_id=None,
         proactive_limit=None,
         light=False,
     ):
@@ -618,13 +697,13 @@ class Ledger:
                     kind="task",
                     task_id=task_id,
                     tool=call.tool,
-                    deadline=(self.clock.now() + timedelta(seconds=timeout)).isoformat(),
+                    task_timeout_seconds=timeout,
                     claimed_at=self.now(),
                 )
             r["exec_status"] = "running"
             self.put("record", trace, r)
             invocation = dict(
-                invocation_id=uuid4().hex,
+                invocation_id=invocation_id or uuid4().hex,
                 origin=capability_origin(r),
                 trace_id=trace,
                 plugin_id=plugin_id,
@@ -656,6 +735,19 @@ class Ledger:
                 )
             self.put("invocation", invocation["invocation_id"], invocation)
         return invocation, first
+
+    def acquire_task_slot(self, trace, at, wait_seconds):
+        with self.transaction():
+            record = self.get("record", trace)
+            if record["cancelled"] or record["exec_status"] in EXEC_TERMINAL:
+                return False
+            record["slot_acquired_at"] = at.isoformat()
+            record["deadline"] = (
+                at + timedelta(seconds=record["task_timeout_seconds"])
+            ).isoformat()
+            self.put("record", trace, record)
+            self.audit("task.slot_acquired", trace_id=trace, wait_seconds=wait_seconds)
+            return True
 
     def start_invocation(self, invocation_id):
         with self.transaction():

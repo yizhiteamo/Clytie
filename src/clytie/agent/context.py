@@ -31,6 +31,7 @@ from .private_order import PrivateOrder
 from .reply_references import RULE as REPLY_RULE
 from .reply_references import ReplyReferences
 from .reply_window import Line, render_window
+from .task_context import current_tasks
 from .voice_context import VOICE_REMINDER, VoiceProjection
 
 PART = TypeAdapter(MessagePart)
@@ -101,6 +102,25 @@ class LedgerSnapshot:
             (row["record_id"], row["part_index"]): row
             for row in self.tables.get("inbound_media", [])
         }
+
+    @cached_property
+    def inbound_by_id(self):
+        return {row["event_id"]: row for row in self.rows("inbound")}
+
+    @cached_property
+    def inbound_order(self):
+        return {key: index * 2 for index, key in enumerate(self.inbound_by_id)}
+
+    def history_order(self, key):
+        if key in self.inbound_order:
+            return self.inbound_order[key]
+        intent = self.get("intent", key)
+        if intent is None:
+            return len(self.inbound_order) * 2 + 1
+        record = self.get("record", intent["trace_id"])
+        return (
+            self.inbound_order.get(record.get("source_event_id"), len(self.inbound_order) * 2) + 1
+        )
 
     @cached_property
     def inbound_by_ref(self):
@@ -356,11 +376,12 @@ class Context:
                 return render_parts(parts)
         return "引用了一条看不到的消息"
 
-    def history_rows(self, ledger, conversation, current_ids):
+    def history_rows(self, ledger, conversation, current_ids, *, keys=None):
         """Shared projection for the reply and attention models, before either applies its budget."""
         for row in ledger.rows("inbound"):
             if (
-                row["event_id"] in current_ids
+                (keys is not None and row["event_id"] not in keys)
+                or row["event_id"] in current_ids
                 or row["conversation_id"] != conversation.conversation_id
                 or row["state"] not in {"processing", "ignored", "merged"}
                 or row.get("reason") == "boundary_paused"
@@ -384,7 +405,8 @@ class Context:
             )
         for row in ledger.rows("intent"):
             if (
-                row["conversation_id"] != conversation.conversation_id
+                (keys is not None and row["intent_id"] not in keys)
+                or row["conversation_id"] != conversation.conversation_id
                 or row["status"] not in {"sent", "unknown"}
                 or row["status_reaction"]
             ):
@@ -411,20 +433,25 @@ class Context:
                 False,
             )
 
-    def _read_tables(self, conversation, messages, quotes=()):
+    def _read_history_tables(self, conversation, messages, quotes=()):
         tables = {
             table: self.agent.ledger.rows(table)
             for table in (
                 "record",
-                "invocation",
                 "intent",
-                "audit",
                 "inbound",
                 "inbound_media",
                 "attempt",
             )
         }
         tables["mention_names"] = self.read_mention_names(conversation, tables, messages, quotes)
+        return tables
+
+    def _read_tables(self, conversation, messages, quotes=()):
+        tables = self._read_history_tables(conversation, messages, quotes)
+        tables.update(
+            invocation=self.agent.ledger.rows("invocation"), audit=self.agent.ledger.rows("audit")
+        )
         return tables
 
     def _snapshot(self, conversation, preparing, messages, main_reply=False):
@@ -503,6 +530,7 @@ class Context:
         catch_up=None,
         reply_refs=None,
         main_reply=False,
+        task_history=None,
     ):
         agent = self.agent
         writing_feed = conversation.conversation_id is None
@@ -542,18 +570,16 @@ class Context:
         if not agent.features.supports_images:
             capabilities += "\n当前模型看不到图片"
         abilities = ""
+        partner = (
+            agent.admission.private_actors.get(conversation.conversation_id) if proactive else actor
+        )
+        owner = partner is not None and partner.role == "owner" and not writing_feed
+        catalog = agent.ability_catalog() if main_reply else None
         if main_reply:
-            partner = (
-                agent.admission.private_actors.get(conversation.conversation_id)
-                if proactive
-                else actor
-            )
-            abilities = agent.ability_catalog().render(
+            owner_private = owner and conversation.kind == "private"
+            abilities = catalog.render(
                 "group" if writing_feed else conversation.kind,
-                owner_private=not writing_feed
-                and conversation.kind == "private"
-                and partner is not None
-                and partner.role == "owner",
+                owner_private=owner_private,
                 supports_images=agent.features.supports_images,
                 has_appearance=bool(agent.appearance.description or agent.appearance.references),
             )
@@ -581,6 +607,11 @@ class Context:
             and datetime.fromisoformat(r["created_at"]) >= cutoff
             and self.visible(r, conversation)
         ]
+        hidden_tools = (
+            (catalog or agent.ability_catalog()).hidden_private
+            if not owner and (records or main_reply)
+            else ()
+        )
         summaries = []
         for row in records[-10:]:
             invocations = [i for i in ledger.rows("invocation") if i["trace_id"] == row["trace_id"]]
@@ -599,15 +630,29 @@ class Context:
             )
             if row.get("proactive"):
                 summaries[-1]["origin"] = "proactive"
+            hidden = row["tool"] in hidden_tools
+            if hidden:
+                summaries[-1]["tool"] = "委托"
             summaries[-1]["summary"] = [
                 {
                     "plan": (i.get("plan") or {}).get("summary", ""),
                     "result": (i.get("result") or {}).get("content", "")[:200],
                 }
                 for i in invocations
-                if not (i.get("result") or {}).get("material")
+                if not hidden
+                and i.get("tool") not in hidden_tools
+                and not (i.get("result") or {}).get("material")
             ]
         result.append(message("system", "最近任务：" + json.dumps(summaries, ensure_ascii=False)))
+        if main_reply:
+            target = (
+                feed_conversation(conversation.channel_id, conversation.scene)
+                if writing_feed
+                else conversation
+            )
+            active = current_tasks(self, ledger, target, catalog, hidden_tools)
+            if active:
+                result.append(message("system", active))
         if agent.config.get("feed") and (writing_feed or conversation.scene != "stranger_private"):
             owner_private = (
                 not writing_feed
@@ -677,31 +722,10 @@ class Context:
         history = []
         visible_sources = {}
         for item in self.history_rows(ledger, conversation, {e.event_id for e in events}):
-            parts = [PART.validate_python(p) for p in item.parts]
-            query_parts = parts
-            if item.role == "user":
-                query_parts = voice.parts(item.key, parts, for_query=True)
-                parts = voice.parts(item.key, parts)
-            body = item.prefix + render(parts)
+            content = self.history_content(ledger, item, render, voice)
             if catch_up and item.role == "user":
-                visible_sources[item.key] = (item, body)
-            history.append(
-                (
-                    item,
-                    body,
-                    item.prefix + text_parts(query_parts),
-                    self.image_offsets(
-                        parts,
-                        media,
-                        item.key,
-                        item.at,
-                        2,
-                        item.prefix,
-                        item.role == "assistant",
-                        render=render,
-                    ),
-                )
-            )
+                visible_sources[item.key] = (item, content[1])
+            history.append(content)
         history.sort(key=lambda row: row[0].at)
         limits = agent.config.get("context", {})
         memory_query = "\n".join(
@@ -743,6 +767,8 @@ class Context:
                 number=number,
                 use=use,
             )
+            if task_history is not None:
+                task_history.start(window, labels.refs)
             state = result[1:]
             reminder = agent.boundary.reminder(window.authors)
             if reminder:
@@ -856,6 +882,149 @@ class Context:
             result.append(message("system", "这条消息用你的内部名字叫你。在这里不要说出这个名字。"))
         return result
 
+    def history_content(self, ledger, item, render, voice):
+        parts = [PART.validate_python(p) for p in item.parts]
+        query_parts = parts
+        if item.role == "user":
+            query_parts = voice.parts(item.key, parts, for_query=True)
+            parts = voice.parts(item.key, parts)
+        return (
+            item,
+            item.prefix + render(parts),
+            item.prefix + text_parts(query_parts),
+            self.image_offsets(
+                parts,
+                ledger.media,
+                item.key,
+                item.at,
+                2,
+                item.prefix,
+                item.role == "assistant",
+                render=render,
+            ),
+        )
+
+    async def history_line(
+        self,
+        key,
+        at,
+        role,
+        sender,
+        body,
+        ref,
+        offsets,
+        display_time,
+        *,
+        ledger,
+        conversation,
+        render,
+        voice,
+        with_images,
+        current=False,
+    ):
+        source = ledger.inbound_by_id.get(key, {})
+        quote_ref = (source.get("message") or {}).get("reply_to")
+        quote_authors = []
+        quote_start = None
+        if quote_ref:
+            body += "\n引用："
+            quote_start = len(body)
+            body += await self.quote(
+                MessageRef.model_validate(quote_ref),
+                conversation,
+                quote_authors,
+                ledger=ledger,
+                image_info=(offsets, ledger.media, body) if with_images else None,
+                image_rank=1 if current else 2,
+                render_parts=render,
+                voice=voice,
+            )
+        return Line(
+            key,
+            at,
+            ledger.history_order(key),
+            role,
+            body,
+            ref,
+            sender,
+            offsets,
+            display_time,
+            bool(source.get("historical")),
+            quote_authors,
+            quote_start,
+        )
+
+    async def append_task_history(self, snapshot, trace, conversation, *, number):
+        agent = self.agent
+        start = agent.kernel.history_starts.get(trace)
+        if start is None:
+            return
+        history = snapshot.task_history
+        cid = conversation.conversation_id
+        previous = self.private_windows.get(cid)
+
+        def read_new():
+            ledger = agent.ledger
+            record = ledger.get("record", trace)
+            if not record or record["kind"] != "task":
+                return None
+            keys = (
+                ledger.new_history_keys(conversation.conversation_id, trace, start) - history.seen
+            )
+            if not keys:
+                return None
+            tables = self._read_history_tables(conversation, [])
+            if conversation.kind == "private":
+                tables["snapshot_at"] = agent.clock.now().isoformat()
+                tables["receipt_revision"], tables["new_receipts"] = ledger.visible_receipts_since(
+                    cid,
+                    previous.receipt_revision if previous else 0,
+                    agent.config.get("context", {}).get("max_messages", 100),
+                )
+            return keys, tables
+
+        new = await agent.kernel.persist(trace, read_new)
+        if not new:
+            return
+        keys, tables = new
+        history.seen.update(keys)
+        ledger = LedgerSnapshot(tables)
+        voice = VoiceProjection(ledger.media)
+        render = partial(self.render_parts, names=tables["mention_names"])
+        items = list(self.history_rows(ledger, conversation, (), keys=keys))
+        if conversation.kind == "private":
+            order = PrivateOrder(ledger, items, (), previous, tables["snapshot_at"], retry=False)
+            items.sort(key=order.sort_key)
+        else:
+            items.sort(key=lambda item: (item.at, ledger.history_order(item.key)))
+        lines = []
+        for item in items[-20:]:
+            _, body, _, offsets = self.history_content(ledger, item, render, voice)
+            line = await self.history_line(
+                item.key,
+                item.at,
+                item.role,
+                item.sender,
+                body,
+                item.ref,
+                offsets,
+                item.display_time,
+                ledger=ledger,
+                conversation=conversation,
+                render=render,
+                voice=voice,
+                with_images=True,
+            )
+            lines.append(line)
+        history.append(
+            snapshot,
+            lines,
+            agent.clock.local_tz,
+            number=number,
+            omitted=len(items) > len(lines),
+            single=agent.config.get("context", {}).get("max_single_message_chars", 2000),
+        )
+
     async def _main_window(
         self,
         ledger,
@@ -872,51 +1041,15 @@ class Context:
         number,
         use=None,
     ):
-        inbound = {r["event_id"]: r for r in ledger.rows("inbound")}
-        order = {key: i * 2 for i, key in enumerate(inbound)}
-        outgoing = {r["intent_id"]: r for r in ledger.rows("intent")}
-        sources = {r["trace_id"]: r.get("source_event_id") for r in ledger.rows("record")}
+        line = partial(
+            self.history_line,
+            ledger=ledger,
+            conversation=conversation,
+            render=render,
+            voice=voice,
+            with_images=bool(images),
+        )
         zone = self.agent.clock.local_tz
-
-        current_ids = {event.event_id for event in events}
-
-        async def line(key, at, role, sender, body, ref, offsets, display_time):
-            source = inbound.get(key, {})
-            quote_ref = (source.get("message") or {}).get("reply_to")
-            quote_authors = []
-            quote_start = None
-            if quote_ref:
-                body += "\n引用："
-                quote_start = len(body)
-                body += await self.quote(
-                    MessageRef.model_validate(quote_ref),
-                    conversation,
-                    quote_authors,
-                    ledger=ledger,
-                    image_info=(offsets, ledger.media, body) if images else None,
-                    image_rank=1 if key in current_ids else 2,
-                    render_parts=render,
-                    voice=voice,
-                )
-            position = order.get(key)
-            if position is None:
-                source_key = sources.get(outgoing.get(key, {}).get("trace_id"))
-                position = order.get(source_key, len(order) * 2) + 1
-            return Line(
-                key,
-                at,
-                position,
-                role,
-                body,
-                ref,
-                sender,
-                offsets,
-                display_time,
-                bool(source.get("historical")),
-                quote_authors,
-                quote_start,
-            )
-
         rows = []
         for item, body, _, offsets in history:
             rows.append(
@@ -934,7 +1067,7 @@ class Context:
         batch = []
         for event in events:
             msg = event.message
-            source = inbound.get(event.event_id, {})
+            source = ledger.inbound_by_id.get(event.event_id, {})
             at = msg.sent_at if source.get("historical") else event.received_at
             at = history_time(at.isoformat())
             prefix = f"{msg.sender.role} {actor_label(msg.sender)}："
@@ -952,6 +1085,7 @@ class Context:
                     msg.ref.model_dump(mode="json"),
                     offsets,
                     datetime.fromisoformat(at),
+                    current=True,
                 )
             )
         private_order = None

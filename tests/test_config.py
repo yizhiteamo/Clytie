@@ -496,3 +496,26 @@ def test_missing_default_consolidator_schema_has_named_error(tmp_path, monkeypat
     monkeypatch.setattr(config, "repository_root", lambda: tmp_path if checkout else None)
     with pytest.raises(FileNotFoundError, match=r"companion\.schema\.json"):
         config.default_consolidator.__wrapped__()
+
+
+@pytest.mark.parametrize(
+    "maximum,valid", [(1, True), (10, True), (0, False), (11, False), (True, False)]
+)
+def test_background_chat_capacity_config(tmp_path, maximum, valid):
+    home, repo, _, companion = make_home(tmp_path)
+    companion["agent"] = {"max_concurrent_chats": maximum}
+    write_yaml(home / "companions/companion_a/companion.yaml", companion)
+    report = load_home(home, repo_root=repo)
+    assert report.valid is valid
+
+
+def test_background_capacity_defaults_when_both_sections_are_omitted(tmp_path):
+    home, repo, _, companion = make_home(tmp_path)
+    companion.pop("agent", None)
+    companion.pop("tasks", None)
+    write_yaml(home / "companions/companion_a/companion.yaml", companion)
+    report = load_home(home, repo_root=repo)
+    assert report.valid
+    config = report.plugin_configs["companion_a"]["config"]
+    assert config["agent"]["max_concurrent_chats"] == 3
+    assert config["tasks"]["max_concurrent"] == 2

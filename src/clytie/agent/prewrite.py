@@ -129,7 +129,7 @@ class Prewrites:
             self.agent.context.remember_private(cid, draft.use.private_window)
         self.active.pop(draft.trace)
 
-    async def discard(self, batch, reason):
+    async def discard(self, batch, reason, *, audited=False):
         draft = batch.pop("draft", None)
         if draft is None:
             return
@@ -137,6 +137,8 @@ class Prewrites:
         draft.token.cancel(reason)
         draft.task.cancel()
         draft.task.add_done_callback(lambda _: self.agent.memory.sessions.pop(draft.trace, None))
+        if audited:
+            return
 
         def audit():
             with self.agent.ledger.transaction():

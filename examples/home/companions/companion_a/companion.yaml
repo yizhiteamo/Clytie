@@ -32,6 +32,10 @@ plugins:
   fake-channel:
     enabled: true
     config: {}
+agent:
+  max_concurrent_chats: 3
+tasks:
+  max_concurrent: 2
 task_card:
   internal: "{label} {id} · {name} · {helper} · {duration}"
   external: "{label} {id} · {name} · {helper} · {duration}"
