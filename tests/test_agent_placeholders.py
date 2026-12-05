@@ -324,3 +324,60 @@ def test_everyone_mentions_render_without_looking_up_a_person():
         context.read_mention_names(SimpleNamespace(conversation_id="test_group"), tables, [msg])
         == {}
     )
+
+
+@pytest.mark.parametrize("scene", ["owner_private", "public_group"])
+async def test_numbered_images_stripped_before_reply_hooks_and_checks(tmp_path, scene, monkeypatch):
+    text = (
+        "  [图片 #1]  第一段[笑]  \n\n [图片 #2：没能加载]\n\n"
+        "  [你发的图片 #3，可用 core_view_image 查看] [网页图片 #4]\n"
+        "[网页图片 #5，可用 core_view_image 查看][动图 #6，只看到第一帧]\n"
+        "  第二段[图片 #7，未附上，可用 core_view_image 查看] [图片集 #8]  "
+    )
+    expected = "第一段[笑]\n\n第二段 [图片集 #8]"
+    agent, channel, _ = await make_agent(tmp_path, {"finish": "stop", "text": text})
+    drafts, checks = [], []
+    behavior, check = agent.host.behavior, agent.outbound.check
+
+    async def observe(cid, phase, value, **kwargs):
+        if phase == "after_generation":
+            drafts.append(text_parts(value.parts))
+        return await behavior(cid, phase, value, **kwargs)
+
+    async def observe_check(body, *args, **kwargs):
+        checks.append(body)
+        return await check(body, *args, **kwargs)
+
+    monkeypatch.setattr(agent.host, "behavior", observe)
+    monkeypatch.setattr(agent.outbound, "check", observe_check)
+    try:
+        trace = await agent.receive(event(agent, scene=scene, mention=scene == "public_group"))
+        await agent.drain()
+        assert drafts == [expected] and expected in checks and text not in checks
+        assert [text_parts(i.parts) for i in channel.sent] == [expected]
+        [row] = [
+            r for r in agent.ledger.rows("audit") if r["kind"] == "outbound.placeholder_stripped"
+        ]
+        assert row == {
+            "kind": "outbound.placeholder_stripped",
+            "at": row["at"],
+            "trace_id": trace,
+            "count": 7,
+        }
+    finally:
+        await finish(agent)
+
+
+async def test_rewritten_reply_strips_image_placeholders(tmp_path):
+    agent, channel, model = await make_agent(
+        tmp_path,
+        {"finish": "stop", "text": "fictional_internal"},
+        {"finish": "stop", "text": "[图片 #1]已改好[笑]"},
+    )
+    try:
+        await agent.receive(event(agent, scene="public_group", mention=True))
+        await agent.drain()
+        assert len(model.requests) == 2
+        assert [text_parts(i.parts) for i in channel.sent] == ["已改好[笑]"]
+    finally:
+        await finish(agent)

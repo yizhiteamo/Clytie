@@ -153,6 +153,25 @@ async def test_unsent_ack_clears_only_assistant_text(tmp_path, mode, reason):
         await finish(agent)
 
 
+@pytest.mark.parametrize("ack", ["[图片 #1]" + ACK, "[图片 #1]"])
+async def test_ack_strips_image_placeholder(tmp_path, ack):
+    agent, channel, model = await setup(tmp_path, tool_turn(ack))
+    try:
+        trace = await agent.receive(event(agent))
+        await agent.drain()
+        sent = ack.endswith(ACK)
+        assert ack_audit(agent, trace) == (["sent"] if sent else ["no_text"])
+        assert [text_parts(i.parts) for i in channel.sent[:-1]] == ([ACK] if sent else [])
+        assert assistant_texts(model.requests[-1]) == ([ACK] if sent else [""])
+        assert [
+            r["count"]
+            for r in agent.ledger.rows("audit")
+            if r["kind"] == "outbound.placeholder_stripped"
+        ] == [1]
+    finally:
+        await finish(agent)
+
+
 async def test_multiple_heavy_rounds_emit_one_ack(tmp_path):
     agent, channel, model = await setup(tmp_path, tool_turn(), tool_turn("我接着画。", "second"))
     try:

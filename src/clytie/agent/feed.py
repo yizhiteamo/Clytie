@@ -103,9 +103,12 @@ async def prepare_post(agent, trace, text, assets, token, *, writing_context=Non
         if body is not None:
             messages.append(message("user", body))
         turn = await agent.generate(trace, messages, [], target, token, rewrite=True)
-        if turn.finish != "stop" or not (turn.text or "").strip():
+        if turn.finish != "stop":
             raise ValueError("feed_rewrite_failed")
-        return turn.text.strip()
+        cleaned = await agent.clean_outbound_text(trace, turn.text or "")
+        if not cleaned.strip():
+            raise ValueError("feed_rewrite_failed")
+        return cleaned.strip()
 
     async def check(body):
         hits = await agent.outbound.check(body, target.scene)
@@ -249,7 +252,8 @@ async def owner_tool(agent, trace, actor, call, images, token):
                 )
                 by_number = {images.numbers[key]: slot.asset for key, slot in images.slots.items()}
                 assets = [by_number[n] for n in numbers]
-            intent = await prepare_post(agent, trace, call.arguments["text"], assets, token)
+            text = await agent.clean_outbound_text(trace, call.arguments["text"])
+            intent = await prepare_post(agent, trace, text, assets, token)
             intent = intent.model_copy(
                 update={"context_images": bool(numbers), "intent_id": intent_id}
             )

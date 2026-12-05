@@ -105,8 +105,9 @@ async def test_capabilities_permissions_disabled_no_tools_and_quota(tmp_path):
 
 
 @pytest.mark.parametrize("private_card", [False, True])
-async def test_only_assets_card_last_or_removed(tmp_path, private_card):
-    agent, channel, _ = await make_agent(tmp_path, ECHO, {"finish": "stop", "text": ""})
+@pytest.mark.parametrize("text", ["", " [图片 #1]\n[图片 #2] "])
+async def test_only_assets_card_last_or_removed(tmp_path, private_card, text):
+    agent, channel, _ = await make_agent(tmp_path, ECHO, {"finish": "stop", "text": text})
     reg = agent.host.registrations(agent.cid, "tool")[0]
     original = reg.implementation.execute
     asset = AssetRef(asset_id="a" * 64, media_type="image/png", size=10, origin="fictional")
