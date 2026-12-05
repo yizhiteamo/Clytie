@@ -158,6 +158,7 @@ Codex 向用户报告进度时固定为四项，每项一两句，总共不超�
 | `docs/architecture/web-images-spec.md` | B17 读网页时看图：资料带图（SDK 0.31）、本体核验与附图、之后只留编号、`web-tools` 的预览信息和取图、以后的浏览器兜底和网站账号 |
 | `docs/architecture/content-spec.md` | B9 内容来源：`web-tools` 插件（搜索、读网页）、轻量能力、只访问公网、资料保留，B9b 和看视频的方向 |
 | `docs/architecture/comic-spec.md` | C 漫画工具与漫画简报：`comic-maker` 插件、角色表、字体库、`appearance.read`、能力之间的服务调用 |
+| `docs/architecture/comic-theater-spec.md` | C3 漫画小剧场：每格大小和版式说明、连载与归属、角色的性格和关系、她自己起意画小剧场 |
 | `docs/architecture/proactive-spec.md` | B8 主动私聊与睡眠作息：`proactive-chat` 插件、主动开口使用能力、暂停主动聊天、B8b 已确认的方向 |
 | `docs/architecture/prompt-cache-spec.md` | B13 让提示缓存生效：装配顺序、聊天记录窗口按段推进、写法稳定、工具列表稳定、缓存断点、`openai-api` 的 `prompt_cache` |
 | `docs/architecture/feed-spec.md` | D1 她的动态：平台的发动态能力（SDK 0.32）、在对外场景中写动态、主人让她发和删、最近的动态、`social-feed` 插件 |
