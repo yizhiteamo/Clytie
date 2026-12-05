@@ -123,6 +123,17 @@ class Admission:
             or conversation.kind != "group"
         ):
             return reason
+        return await self._owner_membership(conversation)
+
+    async def share_reason(self, conversation, *, fresh=False):
+        if self.mode == "test_only":
+            return "test_only"
+        reason = self.reason(conversation, None)
+        if reason or self.mode != "owner_present":
+            return reason
+        return await self._owner_membership(conversation, fresh=fresh)
+
+    async def _owner_membership(self, conversation, *, fresh=False):
         key = (conversation.channel_id, conversation.conversation_id)
         self.observed_groups.add(key)
         channel = self.channels.get(conversation.channel_id)
@@ -133,7 +144,7 @@ class Admission:
         if not supported or self.owner is None:
             return "membership_unknown"
         cached = self.membership.get(key)
-        if cached is not None and self.clock.monotonic() < cached[0]:
+        if not fresh and cached is not None and self.clock.monotonic() < cached[0]:
             result = cached[1]
         else:
             from clytie.plugin_host.support import timed

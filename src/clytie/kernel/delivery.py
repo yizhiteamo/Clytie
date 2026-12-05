@@ -147,6 +147,7 @@ class Delivery:
         self.workers = set()
         self.admission = None
         self.feed_config = None
+        self.share_guard = None
         self.feed_platform_plugin = None
         self.safety_belt = None
 
@@ -247,13 +248,20 @@ class Delivery:
                 return receipt
             if self.admission is not None:
                 record = await finalization.persist(self.ledger.get, "record", intent.trace_id)
-                inbound = await finalization.read(self.ledger.source_inbound, record)
-                if (
-                    not await self.admission.allows_delivery_checked(intent, inbound)
-                    or token.cancelled
-                ):
-                    return self._receipt(intent, "failed", "not_admitted")
+                if record.get("feed_share_of"):
+                    reason = await self.share_guard(intent) if self.share_guard else "not_admitted"
+                    if reason or token.cancelled:
+                        return self._receipt(intent, "failed", reason or "not_admitted")
+                else:
+                    inbound = await finalization.read(self.ledger.source_inbound, record)
+                    if (
+                        not await self.admission.allows_delivery_checked(intent, inbound)
+                        or token.cancelled
+                    ):
+                        return self._receipt(intent, "failed", "not_admitted")
             admission_pending = False
+            if blocked := self._blocked(intent.channel_id):
+                return self._receipt(intent, "failed", blocked)
             function = channel.react if intent.kind == "react" else channel.send
             return await function(intent, token)
 
@@ -465,6 +473,7 @@ class Delivery:
         for r in rows:
             key = r["split"]["group_id"] if r["split"] else r["intent_id"]
             groups.setdefault(key, []).append(r)
+        outcomes = {}
         for group in groups.values():
             group.sort(key=lambda r: r["split"]["index"] if r["split"] else 0)
             stopped = None
@@ -475,6 +484,7 @@ class Delivery:
                 status = await self.send_one(
                     row["intent_id"], finalization=finalization, allow_retry=not task_ack
                 )
+                outcomes[row["intent_id"]] = status
                 if status == "unknown":
                     stopped = "skipped_after_unknown"
                 elif status == "failed":
@@ -496,6 +506,7 @@ class Delivery:
                     )
         if self.on_complete and not task_ack:
             await self.on_complete(trace)
+        return outcomes
 
     def feed_allowed(self, channel_id, visibility):
         config = self.feed_config

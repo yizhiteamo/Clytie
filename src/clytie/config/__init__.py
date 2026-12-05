@@ -1060,6 +1060,14 @@ def load_home(
         channels = data.get("channels")
         feed = data.get("feed")
         if isinstance(feed, dict):
+            targets = feed.get("share_to")
+            if isinstance(targets, list):
+                for index, target in enumerate(targets):
+                    if (
+                        isinstance(target, str)
+                        and _entries(conversations.get(target)).get("kind") != "group"
+                    ):
+                        reader.issue(file, ("feed", "share_to", index), "registered group", target)
             scene = feed.get("scene")
             if scene not in scenes or (
                 isinstance(internal_scenes, list) and scene in internal_scenes

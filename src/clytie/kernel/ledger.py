@@ -212,7 +212,8 @@ class Ledger:
         row = self.db.execute(
             "SELECT data FROM record WHERE "
             + ACTIVE_RECORD
-            + " AND json_extract(data,'$.conversation_id')=? AND json_extract(data,'$.proactive')=1",
+            + " AND json_extract(data,'$.conversation_id')=? AND json_extract(data,'$.proactive')=1"
+            + " AND json_extract(data,'$.feed_share_of') IS NULL",
             (conversation_id,),
         ).fetchone()
         if row is None:
@@ -383,6 +384,7 @@ class Ledger:
         proactive=False,
         proactive_plugin=None,
         feed=None,
+        feed_share_of=None,
         retry_of_trace_ids=(),
     ):
         with self.transaction():
@@ -413,6 +415,7 @@ class Ledger:
                 )
             if (
                 proactive
+                and feed_share_of is None
                 and self.db.execute(
                     "SELECT 1 FROM record WHERE "
                     + ACTIVE_RECORD
@@ -459,6 +462,8 @@ class Ledger:
             if proactive:
                 record["proactive"] = True
                 record["proactive_plugin"] = proactive_plugin
+            if feed_share_of is not None:
+                record.update(origin="proactive", feed_share_of=feed_share_of)
             if feed is not None:
                 record["feed"] = True
                 record["origin"] = "proactive"

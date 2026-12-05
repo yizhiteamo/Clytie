@@ -900,7 +900,10 @@
         "account": {"type": "string", "minLength": 1},
         "visibility": {"enum": ["public", "friends", "self"], "default": "public"},
         "scene": {"type": "string", "minLength": 1, "default": "public_group"},
-        "max_chars": {"type": "integer", "minimum": 1, "maximum": 2000, "default": 300}
+        "max_chars": {"type": "integer", "minimum": 1, "maximum": 2000, "default": 300},
+        "share_to": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "share": {"enum": ["comics", "all"], "default": "comics"},
+        "share_daily_limit": {"type": "integer", "minimum": 1, "maximum": 20}
       },
       "patternProperties": {"^x-": {}},
       "additionalProperties": false
