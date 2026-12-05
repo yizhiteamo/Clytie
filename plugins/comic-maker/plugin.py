@@ -9,6 +9,7 @@ from clytie.sdk.types import ContextSection
 
 from .imports import import_command, process
 from .media import typeset
+from .series import Series, origin
 from .storyboard import ComicTool, visible
 
 
@@ -39,6 +40,8 @@ class Plugin:
         self.ctx = ctx
         self.import_lock = asyncio.Lock()
         self.recent_lock = asyncio.Lock()
+        self.series = Series(ctx)
+        self.series_lock = asyncio.Lock()
         await ctx.clock.sleep(0)
 
     async def stop(self):
@@ -61,34 +64,117 @@ class Plugin:
             await self.ctx.storage.set(key, [*previous[-4:], row])
 
     async def contribute(self, request):
-        budget = min(600, request.budget_chars)
+        budget = min(1200, request.budget_chars)
         if budget <= 0:
             return None
-        cid = request.conversation.conversation_id if request.conversation else None
-        full, brief = [], []
+        conversation = request.conversation
+        cid = conversation.conversation_id if conversation else None
+        roles = []
         for key in await self.ctx.storage.keys("character."):
             role = await self.ctx.storage.get(key)
-            if role is None or not visible(role, cid):
-                continue
-            name = f"{role['name']}（{role['character_id']}）"
-            brief.append(role["name"])
-            full.append(name + ("：" + "、".join(role["keywords"]) if role["keywords"] else ""))
+            if role and visible(role, cid):
+                roles.append(role)
         status = "self 可用。" if request.has_appearance else "self 无形象资料。"
-        recent = ""
-        if request.conversation is not None:
-            rows = await self.ctx.storage.get(recent_key(request.conversation))
-            name_chars = min(len("；".join(brief)), budget // 2)
-            recent = recent_text(rows, budget - len(status) - name_chars)
-        roster_budget = budget - len(recent)
-        if len(status + "；".join(full)) <= roster_budget:
-            text = status + "；".join(full)
-        else:
-            text = status
-            for item in brief:
-                label = item if text == status else "；" + item
-                if len(text) + len(label) <= roster_budget:
-                    text += label
-        return ContextSection(title="漫画角色表", text=text[:roster_budget] + recent, priority=100)
+        rows = await self.ctx.storage.get(recent_key(conversation)) if conversation else []
+        here, elsewhere = [], []
+        if conversation:
+            owner = origin(conversation)
+            actor = getattr(request, "actor", None)
+            owner_private = (
+                conversation.kind == "private" and actor is not None and actor.role == "owner"
+            )
+            for row in await self.series.rows():
+                if row["status"] != "active":
+                    continue
+                count = len(row["episodes"])
+                if row["origin"] == owner:
+                    here.append(
+                        (
+                            f"{row['id']}《{row['title']}》{count} 话",
+                            row["episodes"][-1]["synopsis"][:60],
+                        )
+                    )
+                elif owner_private:
+                    elsewhere.append(f"《{row['title']}》{row['origin']['kind']}，{count} 话")
+
+        def build(synopses, details, names_only):
+            lines = [status]
+            for role in roles:
+                label = role["name"]
+                if not names_only:
+                    label += f"（{role['character_id']}）" + "、".join(role["keywords"])
+                if details:
+                    for field in ("personality", "relation"):
+                        if role.get(field):
+                            label += "；" + role[field][:40]
+                lines.append(label)
+            roster = "\n".join(lines)
+            series_lines = [
+                title + ("：" + synopsis if synopses else "") for title, synopsis in here
+            ]
+            series_lines.extend(elsewhere)
+            listing = "\n连载中：\n" + "\n".join(series_lines) if series_lines else ""
+            recent = recent_text(rows, budget)
+            if names_only:
+                # Keep space for recent titles and series when even the short roster is long.
+                available = max(0, budget - len(listing))
+                recent = recent_text(rows, available - min(len(roster), available // 2))
+                roster = roster[: max(0, available - len(recent))]
+            return roster + recent + listing
+
+        for options in [
+            (True, True, False),
+            (False, True, False),
+            (False, False, False),
+            (False, False, True),
+        ]:
+            text = build(*options)
+            if len(text) <= budget:
+                break
+        return ContextSection(title="漫画角色表", text=text[:budget], priority=100)
+
+    async def list_series(self, request):
+        rows = [
+            {
+                "id": row["id"],
+                "title": row["title"],
+                "status": row["status"],
+                "origin": row["origin"]["kind"],
+                "episodes": len(row["episodes"]),
+                "updated": row["episodes"][-1]["date"],
+            }
+            for row in await self.series.rows()
+        ]
+        return {"status": 200, "json": {"series": rows}}
+
+    async def set_series(self, request):
+        data = request["json"]
+        async with self.series_lock:
+            try:
+                await self.series.set_status(data.get("id"), data.get("status"))
+            except ValueError as exc:
+                return {"status": 400, "json": {"description": str(exc)}}
+        return {"status": 200, "json": {"description": "已更新连载状态。"}}
+
+    async def series_list(self, args, api):
+        path = f"/api/v1/companions/{args['companion_id']}/plugins/comic-maker/series"
+        response = await api.request("GET", path)
+        if not response.json["ok"]:
+            return 1
+        for row in response.json["result"]["series"]:
+            print(
+                f"{row['id']} 《{row['title']}》 {row['status']} {row['origin']} "
+                f"{row['episodes']} 话 {row['updated']}"
+            )
+        return 0
+
+    async def series_set(self, args, api):
+        path = f"/api/v1/companions/{args['companion_id']}/plugins/comic-maker/series/status"
+        response = await api.request(
+            "POST", path, json={"id": args["id"], "status": args["status"]}
+        )
+        print((response.json.get("result") or {}).get("description", "未能更新连载。"))
+        return 0 if response.json["ok"] else 1
 
     async def decorate(self, asset, title, number):
         ctx = self.ctx

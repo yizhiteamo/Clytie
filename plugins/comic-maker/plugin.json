@@ -4,7 +4,7 @@
   "name": "漫画工具",
   "summary": "用角色参考图和逐页分镜画漫画，可在页眉页脚排字。",
   "category": "tool",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "requires": {
     "sdk": ">=0.28,<1.0"
   },
@@ -25,9 +25,13 @@
     "tools": [
       {
         "name": "draw_comic",
-        "ability": {"name": "画漫画", "text": "把一件事画成几页小漫画", "note": "可能要等几分钟"},
+        "ability": {
+          "name": "画漫画",
+          "text": "把一件事画成几页小漫画",
+          "note": "可能要等几分钟"
+        },
         "factory": "create_draw",
-        "description": "按分镜绘制漫画。对方没指定内容时，换一个和最近几部不同的题材和场景，可以画日常、吃东西、出门玩、做手工或碰到的小麻烦，不要总是冒险或寻宝。对方指定了页数或格数就照做。没指定页数时按内容决定，通常 1–4 页。每页 4–9 格，跟着情节定：铺垫可以少些，热闹的页可以多些，同一部各页可以不同。每格写清场景、动作和表情。台词要短，数字、产品名和来源写在配文里。只用角色表的 ID 和 self。不画真人长相，用文字或不露脸的剪影代替。同一场景跨页、剧情紧接上一页时标 continues。换场景或换话题时省略，例如每日一报每页讲一条新闻。",
+        "description": "按分镜绘制漫画。对方没指定内容时，换一个和最近几部不同的题材和场景，可以画日常、吃东西、出门玩、做手工或碰到的小麻烦，不要总是冒险或寻宝。对方指定了页数或格数就照做。没指定页数时按内容决定，通常 1–4 页。每页 1–10 格，通常 4–9 格。铺垫用小而多的格子，高潮、开场或反转可用大格、全宽格或整页一格。各页版式要有变化，不要都是同样的网格。每格可标 size，每页可写 layout。每页最好不超过 4 个角色，以便分配参考图。每格写清场景、动作和表情。台词要短，数字、产品名和来源写在配文里。只用角色表的 ID 和 self。不画真人长相，用文字或不露脸的剪影代替。同一场景跨页、剧情紧接上一页时标 continues。换场景或换话题时省略，例如每日一报每页讲一条新闻。大多数时候画独立短篇。有了新点子才续画已有连载；开新连载要有能撑起几话的设定。",
         "when_not_to_use": "讨论漫画、转述画漫画的要求、明确拒绝画漫画时不用。",
         "examples": [
           {
@@ -36,6 +40,10 @@
           },
           {
             "input": "画两页的小漫画，讲花店从开门到打烊的故事",
+            "call": true
+          },
+          {
+            "input": "开场整页一格画花店的门，后面几页用大小不一的格子画开门后的忙碌。",
             "call": true
           },
           {
@@ -110,6 +118,16 @@
                         "sfx": {
                           "type": "string",
                           "minLength": 1
+                        },
+                        "size": {
+                          "enum": [
+                            "wide",
+                            "tall",
+                            "large",
+                            "small",
+                            "inset",
+                            "borderless"
+                          ]
                         }
                       },
                       "required": [
@@ -118,7 +136,12 @@
                         "dialogue"
                       ]
                     },
-                    "minItems": 1
+                    "minItems": 1,
+                    "maxItems": 10
+                  },
+                  "layout": {
+                    "type": "string",
+                    "maxLength": 100
                   }
                 },
                 "required": [
@@ -130,6 +153,59 @@
             "style": {
               "type": "string",
               "minLength": 1
+            },
+            "series": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "new": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "title": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 30
+                    },
+                    "premise": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 300
+                    }
+                  },
+                  "required": [
+                    "title",
+                    "premise"
+                  ]
+                },
+                "id": {
+                  "type": "string",
+                  "pattern": "^s[1-9][0-9]*$"
+                },
+                "synopsis": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200
+                },
+                "finale": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "synopsis"
+              ],
+              "oneOf": [
+                {
+                  "required": [
+                    "new"
+                  ]
+                },
+                {
+                  "required": [
+                    "id"
+                  ]
+                }
+              ]
             }
           },
           "required": [
@@ -151,7 +227,7 @@
     ],
     "context_section": {
       "handler": "contribute",
-      "budget_chars": 600,
+      "budget_chars": 1200,
       "when_tool": "draw_comic"
     },
     "cli_commands": [
@@ -200,6 +276,14 @@
                 "type": "string",
                 "minLength": 1
               }
+            },
+            "personality": {
+              "type": "string",
+              "maxLength": 200
+            },
+            "relation": {
+              "type": "string",
+              "maxLength": 100
             }
           },
           "required": [
@@ -250,6 +334,14 @@
                 "type": "string",
                 "minLength": 1
               }
+            },
+            "personality": {
+              "type": "string",
+              "maxLength": 200
+            },
+            "relation": {
+              "type": "string",
+              "maxLength": 100
             }
           },
           "required": [
@@ -288,6 +380,55 @@
             "purpose"
           ]
         }
+      },
+      {
+        "name": "series-list",
+        "handler": "series_list",
+        "help": "列出连载",
+        "args": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "companion_id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9_-]+$"
+            }
+          },
+          "required": [
+            "companion_id"
+          ]
+        }
+      },
+      {
+        "name": "series-set",
+        "handler": "series_set",
+        "help": "修改连载状态",
+        "args": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "companion_id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9_-]+$"
+            },
+            "id": {
+              "type": "string",
+              "pattern": "^s[1-9][0-9]*$"
+            },
+            "status": {
+              "enum": [
+                "active",
+                "paused",
+                "finished"
+              ]
+            }
+          },
+          "required": [
+            "companion_id",
+            "id",
+            "status"
+          ]
+        }
       }
     ],
     "api_routes": [
@@ -304,6 +445,18 @@
         "audit": true,
         "confirm": true,
         "admin_password": true
+      },
+      {
+        "method": "GET",
+        "path": "/plugins/comic-maker/series",
+        "handler": "list_series",
+        "audit": false
+      },
+      {
+        "method": "POST",
+        "path": "/plugins/comic-maker/series/status",
+        "handler": "set_series",
+        "audit": true
       }
     ]
   },
@@ -344,6 +497,12 @@
       "footer_text": {
         "type": "string",
         "default": ""
+      },
+      "max_active_series": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 10,
+        "default": 3
       }
     }
   },

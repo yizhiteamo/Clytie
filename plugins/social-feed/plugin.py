@@ -6,6 +6,7 @@ from datetime import datetime, time, timedelta, timezone
 from clytie.sdk.context import ServiceUnavailable
 
 TOPICS = {
+    "comic": "你有点想画个小剧场发到动态。可以是独立的短篇，也可以接着画你的连载；没什么想画的就不画。",
     "minimum": "今天可以发一条动态，写写在做的事、想到的事或看到的东西，也可以配张自己画的图。",
     "chance": "你有点想发条动态。想发就发，没什么想说的就不发。",
 }
@@ -15,6 +16,7 @@ class Plugin:
     async def start(self, ctx):
         self.ctx = ctx
         self.lock = asyncio.Lock()
+        self.comic_days = ctx.config.get("comic_days_per_week", 3)
         self.minimum = ctx.config.get("min_daily", 1)
         self.maximum = ctx.config.get("max_daily", 5)
         self.gap = timedelta(minutes=ctx.config.get("min_gap_minutes", 120))
@@ -55,7 +57,22 @@ class Plugin:
     def refresh(self, now):
         tz = self.ctx.clock.local_tz
         day = now.astimezone(tz).date()
-        if self.state.get("day") == day.isoformat():
+        monday = (day - timedelta(days=day.weekday())).isoformat()
+        new_week = self.state.get("week") != monday
+        if new_week:
+            remaining = [(day + timedelta(days=i)).isoformat() for i in range(7 - day.weekday())]
+            self.state["week"] = monday
+            self.state["comic_days"] = sorted(
+                self.ctx.random.sample(remaining, min(len(remaining), self.comic_days))
+            )
+        same_day = self.state.get("day") == day.isoformat()
+        if not self.comic_days:
+            self.state["comic_days"] = []
+            if same_day:
+                self.state["queue"] = [s for s in self.state["queue"] if s["kind"] != "comic"]
+                self.state["schedule"] = [s for s in self.state["schedule"] if s["kind"] != "comic"]
+                self.state["comic_at"] = None
+        if same_day and "comic_at" in self.state:
             return
         first = datetime.combine(day, time(), tz).astimezone(timezone.utc)
         end = datetime.combine(day + timedelta(days=1), time(), tz).astimezone(timezone.utc)
@@ -65,32 +82,39 @@ class Plugin:
             if self.active(first):
                 minutes.append(first)
             first += timedelta(minutes=1)
+        if not same_day:
+            self.state.update(
+                day=day.isoformat(), schedule=[], queue=[], submitted=0, declined=0, pending=None
+            )
         schedule = []
-        if minutes:
+        if minutes and not same_day:
             if self.minimum:
                 instant = self.ctx.random.choice(minutes[: (len(minutes) + 1) // 2])
                 schedule.append({"kind": "minimum", "at": instant.isoformat()})
             for _ in range(self.ctx.config.get("chances_per_day", 3)):
                 instant = self.ctx.random.choice(minutes)
                 schedule.append({"kind": "chance", "at": instant.isoformat()})
-        schedule.sort(key=self.at)
-        self.state = dict(
-            day=day.isoformat(),
-            schedule=schedule,
-            queue=list(schedule),
-            submitted=0,
-            declined=0,
-            pending=None,
-        )
+        self.state["comic_at"] = None
+        if minutes and day.isoformat() in self.state["comic_days"]:
+            instant = self.ctx.random.choice(minutes)
+            self.state["comic_at"] = instant.isoformat()
+            schedule.append({"kind": "comic", "at": instant.isoformat()})
+        for key in ("schedule", "queue"):
+            self.state[key] = sorted([*self.state[key], *schedule], key=self.at)
 
-    def schedule_minimum(self, instant):
+    def reschedule(self, instant, kind="minimum", *, retried=False):
         local = instant.astimezone(self.ctx.clock.local_tz)
         if (
             instant >= self.started_at
             and self.active(instant)
             and local.date().isoformat() == self.state["day"]
         ):
-            self.state["queue"].append({"kind": "minimum", "at": instant.isoformat()})
+            slot = {"kind": kind, "at": instant.isoformat()}
+            if kind == "comic":
+                self.state["comic_at"] = slot["at"]
+                if retried:
+                    slot["retried"] = True
+            self.state["queue"].append(slot)
             self.state["queue"].sort(key=self.at)
 
     async def reconcile(self, now):
@@ -104,9 +128,9 @@ class Plugin:
             self.state["declined"] += 1
         if pending["kind"] == "minimum" and stats.sent_today < self.minimum:
             if outcome.status in {"sent", "unknown"}:
-                self.schedule_minimum((stats.last_sent_at or now) + self.gap)
+                self.reschedule((stats.last_sent_at or now) + self.gap)
             elif outcome.status != "not_found":
-                self.schedule_minimum(now + self.retry)
+                self.reschedule(now + self.retry)
         await self.save()
         return stats
 
@@ -139,8 +163,12 @@ class Plugin:
                     and stats.last_sent_at
                     and now < stats.last_sent_at + self.gap
                 ):
-                    if minimum:
-                        self.schedule_minimum(stats.last_sent_at + self.gap)
+                    if minimum or slot["kind"] == "comic":
+                        self.reschedule(
+                            stats.last_sent_at + self.gap,
+                            slot["kind"],
+                            retried=slot.get("retried", False),
+                        )
                         await self.save()
                     continue
                 try:
@@ -154,14 +182,20 @@ class Plugin:
                     return
                 except ServiceUnavailable:
                     if minimum:
-                        self.schedule_minimum(now + self.retry)
+                        self.reschedule(now + self.retry)
                         await self.save()
                     return
                 self.state["submitted"] += 1
                 if submission.status == "accepted":
                     self.state["pending"] = {"kind": slot["kind"], "trace": submission.trace_id}
                 elif minimum:
-                    self.schedule_minimum(now + self.retry)
+                    self.reschedule(now + self.retry)
+                elif (
+                    slot["kind"] == "comic"
+                    and submission.status in {"busy", "paused"}
+                    and not slot.get("retried")
+                ):
+                    self.reschedule(now + self.retry, "comic", retried=True)
                 await self.save()
                 return
 
@@ -177,6 +211,8 @@ class Plugin:
             return {
                 "status": 200,
                 "json": {
+                    "comic_days": self.state.get("comic_days", []),
+                    "comic_at": self.state.get("comic_at"),
                     "schedule": self.state.get("schedule", []),
                     "submitted_today": self.state.get("submitted", 0),
                     "sent_today": stats.sent_today,

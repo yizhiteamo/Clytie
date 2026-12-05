@@ -4,7 +4,7 @@
   "name": "她的动态",
   "summary": "在活跃时间内提醒伴侣写动态。",
   "category": "behavior",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "requires": {"sdk": ">=0.32,<1.0"},
   "entry": "plugin:Plugin",
   "permissions": ["feed.submit"],
@@ -16,6 +16,7 @@
     "type": "object",
     "additionalProperties": false,
     "properties": {
+      "comic_days_per_week": {"type": "integer", "minimum": 0, "maximum": 7, "default": 3},
       "min_daily": {"type": "integer", "minimum": 0, "maximum": 3, "default": 1},
       "chances_per_day": {"type": "integer", "minimum": 0, "maximum": 10, "default": 3},
       "max_daily": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5},
@@ -32,6 +33,7 @@
         "type": "object", "additionalProperties": false,
         "properties": {
           "minimum": {"type": "string", "minLength": 1, "maxLength": 300, "default": "今天可以发一条动态，写写在做的事、想到的事或看到的东西，也可以配张自己画的图。"},
+          "comic": {"type": "string", "minLength": 1, "maxLength": 300, "default": "你有点想画个小剧场发到动态。可以是独立的短篇，也可以接着画你的连载；没什么想画的就不画。"},
           "chance": {"type": "string", "minLength": 1, "maxLength": 300, "default": "你有点想发条动态。想发就发，没什么想说的就不发。"}
         }
       }

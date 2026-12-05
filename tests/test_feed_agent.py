@@ -105,6 +105,7 @@ async def test_feed_writing_context_and_delivery(setup_agent, turns, expected, e
     assert not channel.sent
     rendered = str(model.requests[0].messages)
     assert all(s in rendered for s in ["fictional topic", "所有人都能看到", "最近的动态"])
+    assert "这次最多配 2 张图；画漫画时，页数不要超过这个数。" in rendered
     assert all(s not in rendered for s in ["fictional private detail", "test_reason"])
     record = agent.ledger.get("record", submission.trace_id)
     assert record["conversation_id"] is None and record["scene"] == "public_group"
