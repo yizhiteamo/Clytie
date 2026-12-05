@@ -16,6 +16,8 @@ from clytie.backup.workers import BackupWorkers, executor_alive, worker_locked
 from clytie.clock import SystemClock
 from clytie.sdk.testing import MockClock
 
+from .process_timeouts import PROCESS_WAIT_TIMEOUT
+
 HOLD_COMMIT = """
 import sys, threading
 from pathlib import Path
@@ -54,7 +56,7 @@ async def test_shutdown_retains_executor_until_real_exit(tmp_path, monkeypatch, 
     supervisor = SimpleNamespace(
         home=home, clock=clock, companions=["companion_a"], escalation=asyncio.Event()
     )
-    workers = BackupWorkers(home, clock)
+    workers = BackupWorkers(home, clock, startup_timeout=PROCESS_WAIT_TIMEOUT)
     controller = BackupController(
         supervisor, workers, {"backup": {"schedule": {"catch_up": False}}}
     )
@@ -80,7 +82,7 @@ async def test_shutdown_retains_executor_until_real_exit(tmp_path, monkeypatch, 
         assert value["result"]["creation"] == "complete"
         assert process.returncode is None
         assert worker_locked(home)
-        replacement = BackupWorkers(home, clock)
+        replacement = BackupWorkers(home, clock, startup_timeout=PROCESS_WAIT_TIMEOUT)
         with pytest.raises(IoBudgetError, match="backup_io_recheck_required"):
             await replacement.io_control.ensure_ready()
         if cancel_waiter:

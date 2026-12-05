@@ -10,6 +10,7 @@ from clytie.backup.workers import BackupWorkers
 from clytie.supervisor.common import Audit
 
 from .management_integration_helpers import until
+from .process_timeouts import PROCESS_WAIT_TIMEOUT
 from .test_api_management import management
 from .test_backup_explicit_cleanup import fixture
 
@@ -17,7 +18,7 @@ from .test_backup_explicit_cleanup import fixture
 async def test_real_http_cleanup_worker_fixed_selection_and_query(tmp_path):
     store, cleanup = fixture(tmp_path)
     api = management(store.home)
-    workers = BackupWorkers(store.home, api.clock)
+    workers = BackupWorkers(store.home, api.clock, startup_timeout=PROCESS_WAIT_TIMEOUT)
     api.backup_workers = workers
     server = Server(store.home, api.clock, api, Audit(store.home, api.clock), {"port": 0})
     await server.start()

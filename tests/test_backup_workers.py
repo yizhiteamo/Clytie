@@ -13,6 +13,8 @@ from clytie.clock import SystemClock
 from clytie.plugin_host.support import timed
 from clytie.sdk.testing import MockClock
 
+from .process_timeouts import PROCESS_WAIT_TIMEOUT
+
 
 def worker_evidence(workers, operation_id, started, *, process=None):
     waited = asyncio.get_running_loop().time() - started
@@ -103,7 +105,7 @@ async def test_real_worker_plan_apply_and_duplicate_id(tmp_path, monkeypatch):
     manager, package, key, target, workspace = configured_package(
         tmp_path, monkeypatch, missing_credentials=False
     )
-    workers = BackupWorkers(manager.home, MockClock())
+    workers = BackupWorkers(manager.home, MockClock(), startup_timeout=PROCESS_WAIT_TIMEOUT)
     op = "a" * 32
     accepted = await workers.execute(
         "restore_plan", dict(source=str(package), key_path=str(key), target=str(target)), op
@@ -112,13 +114,13 @@ async def test_real_worker_plan_apply_and_duplicate_id(tmp_path, monkeypatch):
     planned = await completed(workers, op)
     assert planned["phase"] == "committed"
     assert planned["result"]["plan_id"] == op
-    workers = BackupWorkers(manager.home, MockClock())
+    workers = BackupWorkers(manager.home, MockClock(), startup_timeout=PROCESS_WAIT_TIMEOUT)
     applied = await workers.execute("restore_apply", {"plan_id": op}, "b" * 32)
     assert applied["id"] == "b" * 32
     result = await completed(workers, "b" * 32)
     assert result["result"]["restore_readiness"] == "ready_for_switch"
     assert read_state(target)["data_state"] == "ready_for_switch"
-    third = BackupWorkers(manager.home, MockClock())
+    third = BackupWorkers(manager.home, MockClock(), startup_timeout=PROCESS_WAIT_TIMEOUT)
     duplicate = await third.execute("restore_apply", {"plan_id": "c" * 32}, "b" * 32)
     assert duplicate == result
     assert not third.tasks
@@ -132,7 +134,7 @@ async def test_disconnect_does_not_cancel_accepted_background_task(tmp_path, mon
     manager, package, key, target, workspace = configured_package(
         tmp_path, monkeypatch, missing_credentials=False
     )
-    workers = BackupWorkers(manager.home, MockClock())
+    workers = BackupWorkers(manager.home, MockClock(), startup_timeout=PROCESS_WAIT_TIMEOUT)
     op = "d" * 32
     waiter = asyncio.create_task(
         workers.execute(
@@ -223,7 +225,7 @@ def test_child_eof_before_delivery_never_starts_restore(tmp_path, monkeypatch):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
-    output, _ = process.communicate(b"", timeout=30)
+    output, _ = process.communicate(b"", timeout=PROCESS_WAIT_TIMEOUT)
     assert process.returncode == 0
     assert json.loads(output.splitlines()[-1])["type"] == "result"
     value = BackupJournal.load(journal.path, MockClock()).value
@@ -391,7 +393,7 @@ async def test_killed_worker_verifies_registered_artifacts_without_replay(
         if executor_alive(value["executor"]) is False and not worker_locked(manager.home):
             break
         await SystemClock().sleep(0.01)
-    workers = BackupWorkers(manager.home, MockClock())
+    workers = BackupWorkers(manager.home, MockClock(), startup_timeout=PROCESS_WAIT_TIMEOUT)
     await workers.recover_pending()
     verified = BackupJournal.load(journal.path, MockClock()).value
     assert verified["executor"] == value["executor"]
@@ -479,7 +481,7 @@ asyncio.create_subprocess_exec = spawn
 async def main():
     from clytie.sdk.testing import MockClock
     clock=MockClock()
-    workers=BackupWorkers(Path(sys.argv[1]),clock)
+    workers = BackupWorkers(Path(sys.argv[1]), clock, startup_timeout=int(sys.argv[7]))
     async def tick():
         while True:
             await SystemClock().sleep(0.01)
@@ -501,6 +503,7 @@ asyncio.run(main())
             str(checkpoint),
             mode,
             PARENT_WORKER,
+            str(PROCESS_WAIT_TIMEOUT),
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -524,7 +527,7 @@ asyncio.run(main())
             os.kill(
                 child_identity["pid"], signal.SIGTERM if sys.platform == "win32" else signal.SIGKILL
             )
-        workers = BackupWorkers(manager.home, SystemClock())
+        workers = BackupWorkers(manager.home, SystemClock(), startup_timeout=PROCESS_WAIT_TIMEOUT)
         await workers.recover_pending()
         for _ in range(500):
             state = workers.query(op)
@@ -565,7 +568,7 @@ async def test_restarted_controller_tracks_and_cancels_live_executor(tmp_path, m
     op = "5" * 32
     BackupJournal.accept(manager.home, MockClock(), op, "restore_apply", {"plan_id": plan["id"]})
     process = started_worker(manager.home, op, "external_copying", target)
-    workers = BackupWorkers(manager.home, SystemClock())
+    workers = BackupWorkers(manager.home, SystemClock(), startup_timeout=PROCESS_WAIT_TIMEOUT)
     try:
         await workers.recover_pending()
         assert op in workers.tasks
@@ -624,7 +627,7 @@ async def test_stop_reminder_never_kills_publishing_executor(tmp_path, monkeypat
     exit_gate = tmp_path / "allow-fictional-worker-exit"
     process = started_worker(manager.home, op, "cancel_published", target, exit_gate=exit_gate)
     clock = MockClock()
-    workers = BackupWorkers(manager.home, clock)
+    workers = BackupWorkers(manager.home, clock, startup_timeout=PROCESS_WAIT_TIMEOUT)
     stopping = None
     try:
         await workers.recover_pending()
@@ -645,7 +648,7 @@ async def test_stop_reminder_never_kills_publishing_executor(tmp_path, monkeypat
         response = await timed(asyncio.to_thread(worker_message, process), SystemClock(), 15)
         assert response["type"] == "result"
         assert response["result"]["phase"] == "committed"
-        replacement = BackupWorkers(manager.home, clock)
+        replacement = BackupWorkers(manager.home, clock, startup_timeout=PROCESS_WAIT_TIMEOUT)
         with pytest.raises(IoBudgetError, match="backup_io_recheck_required"):
             await replacement.io_control.ensure_ready()
         with pytest.raises(IoBudgetError, match="backup_io_recheck_required"):

@@ -8,6 +8,8 @@ from clytie.api.management_journal import Journal, ManagementCancelled
 from clytie.memory.store import MemoryStore
 from clytie.sdk.testing import MockClock
 
+from .process_timeouts import PROCESS_WAIT_TIMEOUT
+
 
 @pytest.mark.parametrize("corruption", ["invalid_json", "missing_fields", "wrong_identity"])
 def test_corrupt_journal_persists_companion_block_without_replay(tmp_path, corruption):
@@ -279,10 +281,10 @@ async def test_real_worker_process_produces_plan_without_daemon_memory_access(tm
                 else:
                     return value
 
-        response = await timed(result(), SystemClock(), 30)
+        response = await timed(result(), SystemClock(), PROCESS_WAIT_TIMEOUT)
         assert response["ok"], response
         assert response["result"]["target_exists"] is False
-        assert await timed(process.wait(), SystemClock(), 30) == 0
+        assert await timed(process.wait(), SystemClock(), PROCESS_WAIT_TIMEOUT) == 0
         await budget.ended(session, confirmed=True)
         persisted = Journal.load(journal.path, clock)
         assert persisted.value["executor"]["pid"] == process.pid
@@ -385,7 +387,9 @@ async def test_real_worker_kill_rolls_back_or_retains_commit_without_finally(
         env=env,
     )
     try:
-        assert (await timed(process.stdout.readline(), SystemClock(), 30)).strip() == b"ready"
+        assert (
+            await timed(process.stdout.readline(), SystemClock(), PROCESS_WAIT_TIMEOUT)
+        ).strip() == b"ready"
         with pytest.raises(ManagementBusy):
             with gate(tmp_path, "companion_a"):
                 pass
@@ -436,7 +440,9 @@ async def test_parent_loss_or_tree_loss_never_starts_a_second_writer(tmp_path, w
     )
     identity = None
     try:
-        message = json.loads(await timed(parent.stdout.readline(), real_clock, 30))
+        message = json.loads(
+            await timed(parent.stdout.readline(), real_clock, PROCESS_WAIT_TIMEOUT)
+        )
         identity = process_identity(message["pid"])
         if whole_tree:
             if sys.platform == "win32":
@@ -449,12 +455,12 @@ async def test_parent_loss_or_tree_loss_never_starts_a_second_writer(tmp_path, w
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
                 )
-                assert await timed(killer.wait(), real_clock, 30) == 0
+                assert await timed(killer.wait(), real_clock, PROCESS_WAIT_TIMEOUT) == 0
             else:
                 os.killpg(parent.pid, signal.SIGKILL)
         else:
             parent.kill()
-        await timed(parent.wait(), real_clock, 30)
+        await timed(parent.wait(), real_clock, PROCESS_WAIT_TIMEOUT)
         if not whole_tree:
             assert executor_alive(identity) is True
             with pytest.raises(ManagementBusy):
@@ -467,7 +473,7 @@ async def test_parent_loss_or_tree_loss_never_starts_a_second_writer(tmp_path, w
             while executor_alive(identity) is not False:
                 await real_clock.sleep(0.01)
 
-        await timed(exited(), real_clock, 30)
+        await timed(exited(), real_clock, PROCESS_WAIT_TIMEOUT)
         recover_pending(tmp_path, "companion_a", clock)
         assert Journal.load(journal.path, clock).value["state"] == "interrupted"
         recover_pending(tmp_path, "companion_a", clock)

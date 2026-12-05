@@ -16,11 +16,13 @@ from clytie.backup.workers import BackupWorkers
 from clytie.clock import SystemClock
 from clytie.plugin_host.locking import process_identity
 
+from .process_timeouts import PROCESS_WAIT_TIMEOUT
+
 
 async def test_real_restore_admission_hash_uses_shared_slot_and_charges(tmp_path, monkeypatch):
     manager, package, key, target, workspace = configured_package(tmp_path, monkeypatch)
     plan = manager.plan(package, key, target, workspace)
-    workers = BackupWorkers(manager.home, manager.clock)
+    workers = BackupWorkers(manager.home, manager.clock, startup_timeout=PROCESS_WAIT_TIMEOUT)
     charges, observations = [], []
     original_charge = workers.io_control.budget.charge
     original_admit = RestoreManager.admit
@@ -62,7 +64,7 @@ async def test_admission_waits_for_other_stage_or_cancels_without_consuming(
 ):
     manager, package, key, target, workspace = configured_package(tmp_path, monkeypatch)
     plan = manager.plan(package, key, target, workspace)
-    workers = BackupWorkers(manager.home, manager.clock)
+    workers = BackupWorkers(manager.home, manager.clock, startup_timeout=PROCESS_WAIT_TIMEOUT)
     control = workers.io_control
     holder = control.register()
     await control.authorize_execution(holder, "f" * 32, process_identity())

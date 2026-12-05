@@ -16,6 +16,8 @@ from clytie.backup.workers import BackupWorkers
 from clytie.clock import SystemClock
 from clytie.sdk.testing import MockClock
 
+from .process_timeouts import PROCESS_WAIT_TIMEOUT
+
 
 @pytest.mark.parametrize("kind", ["memory", "backup"])
 async def test_unverified_responsibility_rejects_before_new_journal(tmp_path, monkeypatch, kind):
@@ -66,7 +68,11 @@ async def test_async_pre_send_failure_never_delivers_request(tmp_path):
 @pytest.mark.parametrize("kind", ["memory", "backup"])
 async def test_bind_failure_drains_and_waits_real_undelivered_child(tmp_path, monkeypatch, kind):
     clock = SystemClock()
-    workers = Workers(tmp_path, clock) if kind == "memory" else BackupWorkers(tmp_path, clock)
+    workers = (
+        Workers(tmp_path, clock)
+        if kind == "memory"
+        else BackupWorkers(tmp_path, clock, startup_timeout=PROCESS_WAIT_TIMEOUT)
+    )
     spawned = []
     original_spawn = asyncio.create_subprocess_exec
 
@@ -139,7 +145,11 @@ async def test_trusted_failed_online_reply_retires_live_companion_responsibility
 @pytest.mark.parametrize("kind", ["memory", "backup"])
 async def test_cancel_during_binding_waits_undelivered_process_exit(tmp_path, monkeypatch, kind):
     clock = SystemClock()
-    workers = Workers(tmp_path, clock) if kind == "memory" else BackupWorkers(tmp_path, clock)
+    workers = (
+        Workers(tmp_path, clock)
+        if kind == "memory"
+        else BackupWorkers(tmp_path, clock, startup_timeout=PROCESS_WAIT_TIMEOUT)
+    )
     binding = asyncio.Event()
     spawned = []
     original_spawn = asyncio.create_subprocess_exec
@@ -340,7 +350,7 @@ async def test_capture_identity_cannot_authorize_a_replacement_session(tmp_path)
 
 
 async def test_release_failure_keeps_evidence_but_settles_worker_resources(tmp_path, monkeypatch):
-    workers = BackupWorkers(tmp_path, SystemClock())
+    workers = BackupWorkers(tmp_path, SystemClock(), startup_timeout=PROCESS_WAIT_TIMEOUT)
     entered, proceed = asyncio.Event(), asyncio.Event()
     original_ended, original_spawn = workers.io_control.ended, asyncio.create_subprocess_exec
     spawned = []

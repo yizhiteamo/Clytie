@@ -5,6 +5,8 @@ from tests.test_backup_source import fictional
 
 from clytie.backup.journal import BackupJournal
 
+from .process_timeouts import PROCESS_WAIT_TIMEOUT
+
 
 class Controls:
     capture_context = {}
@@ -198,7 +200,7 @@ creation.dispatch(Path(home), clock, journal, Controls())
         stderr=subprocess.PIPE,
     )
     try:
-        deadline = SystemClock().monotonic() + 30
+        deadline = SystemClock().monotonic() + PROCESS_WAIT_TIMEOUT
         while (
             not marker.exists() and process.poll() is None and SystemClock().monotonic() < deadline
         ):
