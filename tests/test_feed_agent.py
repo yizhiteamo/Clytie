@@ -1,6 +1,12 @@
+import json
+from dataclasses import replace
+
 import pytest
 
-from clytie.sdk.types import ChannelState, FeedFeatures, Receipt
+from clytie.agent.feed import INSTRUCTION
+from clytie.agent.policy import text_parts
+from clytie.sdk import CancelToken
+from clytie.sdk.types import ChannelState, FeedFeatures, Receipt, ToolCall
 
 from .test_agent import Channel, event, finish, make_agent
 from .test_memory_agent import tool, write
@@ -83,6 +89,8 @@ async def submit(agent, **options):
         (["fictional post"], "fictional post", None),
         (["x" * 31, "shortened"], "shortened", None),
         (["x" * 31, "x" * 31], None, "feed_too_long"),
+        (["x" * 31, "fictional_internal", "纸船"], "纸船", None),
+        (["fictional_internal", "x" * 31, "fictional_internal"], None, "outbound_blocked"),
         (["fictional_internal", "rewritten"], "rewritten", None),
         (["fictional_internal"] * 2, None, "outbound_blocked"),
     ],
@@ -104,6 +112,58 @@ async def test_feed_writing_context_and_delivery(setup_agent, turns, expected, e
     if not turns[0]:
         assert record["exec_status"] == "ok"
         assert "feed.declined" in [r["kind"] for r in agent.ledger.rows("audit")]
+
+
+@pytest.mark.parametrize(
+    "word,category",
+    [
+        ("fictional_internal", "privacy"),
+        ("fictional-owner_private", "privacy"),
+        ("＠", "privacy"),
+        ("工具调用", "style"),
+    ],
+)
+async def test_feed_edits_original_with_matching_hits(setup_agent, word, category):
+    original = "纸船 " + word
+    agent, channel, model = await setup_agent(stop(original), stop("纸船"))
+    await submit(agent)
+    await agent.drain()
+    _, rewrite = model.requests
+    assert text_parts(rewrite.messages[-1].parts) == original
+    hits = json.dumps({category: [word]}, ensure_ascii=False)
+    assert any(hits in text_parts(m.parts) for m in rewrite.messages if m.role == "system")
+    assert channel.posts == [("纸船", [], "public")]
+
+
+async def test_feed_private_guard_regenerates_from_projected_writing_context(setup_agent):
+    private_note = "虚构私密暗号蓝莓钟楼"
+    original = private_note + " fictional_internal"
+    agent, channel, model = await setup_agent(stop(original), stop("纸船"))
+    write(agent, private_note, visibility="private", explicit=True)
+    write(agent, "fictional topic paper boat", visibility="public", explicit=True)
+    await submit(agent)
+    await agent.drain()
+    _, rewrite = model.requests
+    rendered = "\n".join(text_parts(m.parts) for m in rewrite.messages)
+    assert private_note not in rendered
+    assert all(
+        s in rendered
+        for s in [INSTRUCTION, "fictional topic", "fictional topic paper boat", "Fictional persona"]
+    )
+    assert not rewrite.tools and channel.posts == [("纸船", [], "public")]
+
+
+async def test_feed_shortens_corrected_original_after_privacy_check(setup_agent):
+    original = "fictional_internal" + "纸" * 31
+    corrected = "纸船" * 20
+    agent, channel, model = await setup_agent(stop(original), stop(corrected), stop("纸船"))
+    await submit(agent)
+    await agent.drain()
+    _, edit, shorten = model.requests
+    assert text_parts(edit.messages[-1].parts) == original
+    assert text_parts(shorten.messages[-1].parts) == corrected
+    assert "缩短" in str(shorten.messages) and original not in str(shorten.messages)
+    assert channel.posts == [("纸船", [], "public")]
 
 
 @pytest.mark.parametrize(
@@ -146,6 +206,44 @@ async def test_owner_feed_tools_gated_by_speaker_and_admission(setup_agent):
     incoming = event(agent)
     specs, _ = await agent.tools(incoming.conversation, incoming.message.sender)
     assert not ({s.name for s in specs} & names)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_feed_tool_definitions_and_permissions_in_same_group(
+    setup_agent, legacy, monkeypatch
+):
+    agent, channel, model = await setup_agent()
+    if legacy:
+        manifest = agent.host.manifests["fake-model"]
+        data = {**manifest.data, "requires": {"sdk": ">=0.26,<1.0"}}
+        monkeypatch.setitem(agent.host.manifests, "fake-model", replace(manifest, data=data))
+    for role in ("owner", "member"):
+        incoming = event(agent, role=role, scene="public_group", mention=True)
+        await agent.receive(incoming)
+        await agent.drain()
+    owner, member = model.requests
+    names = {"core_post_feed", "core_delete_feed"}
+    assert names <= {spec.name for spec in owner.tools}
+    if legacy:
+        assert owner.callable_tools is None and member.callable_tools is None
+        assert names.isdisjoint(spec.name for spec in member.tools)
+    else:
+        assert owner.tools == member.tools
+        assert names <= set(owner.callable_tools)
+        assert names.isdisjoint(member.callable_tools)
+    actor = incoming.message.sender
+    specs, _ = await agent.tools(incoming.conversation, actor)
+    for name, args in [("core_post_feed", {"text": "纸船"}), ("core_delete_feed", {"number": 1})]:
+        result = await agent.execute(
+            "test_trace",
+            incoming.conversation,
+            actor,
+            ToolCall(tool=name, arguments=args, call_id=name),
+            specs,
+            CancelToken(),
+        )
+        assert (result.status, result.error.code) == ("denied", "permission")
+    assert not (channel.posts or channel.deletes)
 
 
 async def test_test_only_denies_all_sources_and_direct_owner_tools(setup_agent):
@@ -218,16 +316,13 @@ async def test_owner_post_rejects_invalid_image_or_private_memory(setup_agent, b
         text="虚构私密暗号蓝莓钟楼",
         **({"images": [42]} if bad == "image" else {}),
     )
-    agent, channel, model = await setup_agent(call, stop("虚构私密暗号蓝莓钟楼"), stop("未发布"))
+    agent, channel, model = await setup_agent(call, stop("未发布"))
     write(agent, "虚构私密暗号蓝莓钟楼", visibility="private", explicit=True)
     await agent.receive(event(agent))
     await agent.drain()
-    assert not channel.posts
-    assert any(
-        m.role == "tool" and ("invalid_image_number" in str(m) or "outbound_blocked" in str(m))
-        for req in model.requests
-        for m in req.messages
-    )
+    assert not channel.posts and len(model.requests) == 2
+    error = "invalid_image_number" if bad == "image" else "outbound_blocked"
+    assert any(m.role == "tool" and error in str(m) for m in model.requests[-1].messages)
 
 
 async def test_projection_filters_visibility_before_context_and_freezes_numbers(setup_agent):

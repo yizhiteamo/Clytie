@@ -66,7 +66,15 @@ from .judgment import AttentionJudgments
 from .materials import NOTICE, RECALL, Materials, recall_material, source_host
 from .persona import Persona
 from .plugin_models import PluginModels
-from .policy import CATEGORIES, Boundary, Outbound, Protection, fast_cancel, text_parts
+from .policy import (
+    CATEGORIES,
+    PRIVATE_MEMORY_HIT,
+    Boundary,
+    Outbound,
+    Protection,
+    fast_cancel,
+    text_parts,
+)
 from .prewrite import Prewrites
 from .proactive_pause import ProactivePause
 from .reply_references import parse_reply
@@ -628,11 +636,19 @@ class Agent:
             },
         )
 
+    def feed_tools(self):
+        feed = self.config.get("feed")
+        delivery = self.kernel.delivery
+        if feed and delivery.feed_allowed(feed["account"], feed["visibility"]):
+            return feed_tool_specs(delivery.channels[feed["account"]].features().feed.max_images)
+        return []
+
     def core_tools(self):
         limit = self.config.get("vision", {}).get("max_images", 30)
         specs = [*MEMORY_TOOLS, CANCEL_TASK, RECALL, VIEW, view_tool(limit)]
         if boundary := self.boundary_tool():
             specs.append(boundary)
+        specs.extend(self.feed_tools())
         return specs
 
     def visible_declarations(self, hide_private):
@@ -790,14 +806,8 @@ class Agent:
             and actor is not None
             and actor.role == "owner"
             and actor.actor_id == self.admission.owner
-            and (feed := self.config.get("feed"))
-            and self.kernel.delivery.feed_allowed(feed["account"], feed["visibility"])
         ):
-            specs.extend(
-                feed_tool_specs(
-                    self.kernel.delivery.channels[feed["account"]].features().feed.max_images
-                )
-            )
+            specs.extend(self.feed_tools())
         if not proactive and await self.cancellable(conversation):
             specs.append(CANCEL_TASK)
         boundary = self.boundary_tool()
@@ -1488,9 +1498,6 @@ class Agent:
         model_tools = specs
         if stable_tools and not isinstance(conversation, FeedScene):
             model_tools = self.scene_tools(hide_private=hide_private)
-            feed_tools = [s for s in specs if s.name in {"core_post_feed", "core_delete_feed"}]
-            if feed_tools:
-                model_tools = sorted([*model_tools, *feed_tools], key=lambda s: s.name)
         request = ModelRequest(
             messages=messages,
             tools=model_tools,
@@ -2037,7 +2044,9 @@ class Agent:
                 return
             if writing_feed:
                 assets = [slot.asset for slot in images.products.values()]
-                intent = await prepare_post(self, trace, text, assets, token)
+                intent = await prepare_post(
+                    self, trace, text, assets, token, writing_context=snapshot.source
+                )
                 token.raise_if_cancelled()
                 await self.finish(trace, "ok", [intent])
                 return
@@ -2514,7 +2523,7 @@ class Agent:
                     + json.dumps(hits, ensure_ascii=False),
                 )
             )
-            if "包含了不能在这里说的私密内容" not in hits.get("privacy", []):
+            if PRIVATE_MEMORY_HIT not in hits.get("privacy", []):
                 context.append(message("user", text_parts(draft.parts)))
             try:
                 turn = await self.generate(trace, context, [], conversation, token, rewrite=True)

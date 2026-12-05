@@ -1,5 +1,6 @@
 """写动态的内部上下文、主人工具和共同的发布前检查。"""
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import partial
@@ -10,6 +11,7 @@ from clytie.sdk.types import ToolResult, ToolSpec
 
 from .context import message
 from .image_inputs import InvalidImageInput, resolve_image_inputs
+from .policy import PRIVATE_MEMORY_HIT
 
 POST_ERRORS = {
     "not_admitted",
@@ -74,7 +76,7 @@ def audit(ledger, trace, kind, **facts):
         ledger.audit(kind, trace_id=trace, **facts)
 
 
-async def prepare_post(agent, trace, text, assets, token):
+async def prepare_post(agent, trace, text, assets, token, *, writing_context=None):
     config = agent.config["feed"]
     delivery = agent.kernel.delivery
     account, visibility = config["account"], config["visibility"]
@@ -84,12 +86,17 @@ async def prepare_post(agent, trace, text, assets, token):
     limit = min(config["max_chars"], features.max_chars)
     target = FeedScene(config["scene"], account)
 
-    async def rewrite(instruction, body):
-        messages = [
-            message("system", agent.persona.render(target.scene)),
-            message("system", instruction),
-        ]
-        if body:
+    async def rewrite(instruction, body=None):
+        messages = (
+            list(writing_context)
+            if writing_context is not None
+            else [
+                message("system", agent.persona.render(target.scene)),
+                message("system", INSTRUCTION),
+            ]
+        )
+        messages.append(message("system", instruction))
+        if body is not None:
             messages.append(message("user", body))
         turn = await agent.generate(trace, messages, [], target, token, rewrite=True)
         if turn.finish != "stop" or not (turn.text or "").strip():
@@ -105,26 +112,38 @@ async def prepare_post(agent, trace, text, assets, token):
             for entry in person.get("accounts", [])
             if isinstance(entry, Mapping)
         ]
-        if "@" in body or "＠" in body or any(a and str(a) in body for a in accounts):
-            hits.setdefault("privacy", []).append("平台账号或提及")
+        for word in ("@", "＠", *(str(a) for a in accounts if a)):
+            if word in body and word not in hits.get("privacy", ()):
+                hits.setdefault("privacy", []).append(word)
         return hits
+
+    async def correct(body, hits):
+        if PRIVATE_MEMORY_HIT in hits.get("privacy", ()):
+            if writing_context is None:
+                raise ValueError("outbound_blocked")
+            body = await rewrite("围绕原话题重新写一条动态，避开私密内容。只返回正文。")
+        else:
+            body = await rewrite(
+                "仅改掉以下内容，保持原意和语气；只返回动态正文："
+                + json.dumps(hits, ensure_ascii=False),
+                body,
+            )
+        if "privacy" in await check(body):
+            raise ValueError("outbound_blocked")
+        return body
 
     text = text.strip()
     hits = await check(text)
+    if hits:
+        text = await correct(text, hits)
     if len(text) > limit:
-        text = await rewrite(
-            f"保持原意，将动态正文缩短到 {limit} 字以内。只返回正文。",
-            "" if "privacy" in hits else text,
-        )
+        text = await rewrite(f"保持原意，将动态正文缩短到 {limit} 字以内。只返回正文。", text)
         if len(text) > limit:
             raise ValueError("feed_too_long")
-        hits = await check(text)
-    if hits:
-        text = await rewrite(
-            "保持原意和语气，去除隐私、平台账号和不合适的措辞。只返回可公开的正文。",
-            "" if "privacy" in hits else text,
-        )
-        if "privacy" in await check(text):
+        shortened_hits = await check(text)
+        if shortened_hits and not hits:
+            text = await correct(text, shortened_hits)
+        elif "privacy" in shortened_hits:
             raise ValueError("outbound_blocked")
         if len(text) > limit:
             raise ValueError("feed_too_long")
