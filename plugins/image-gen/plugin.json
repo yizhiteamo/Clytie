@@ -4,7 +4,7 @@
   "name": "image-gen",
   "summary": "通过配置的图像模型生成和修改图片",
   "category": "tool",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "requires": {
     "sdk": ">=0.29,<1.0"
   },
@@ -15,7 +15,8 @@
   "permissions": [
     "network",
     "assets.write",
-    "media.inbound.read"
+    "media.inbound.read",
+    "appearance.read"
   ],
   "contributes": {
     "services": [
@@ -26,12 +27,17 @@
         "name": "draw_image",
         "ability": {"name": "画图", "text": "按描述画一张图", "note": "一张可能要等一两分钟"},
         "factory": "create_draw",
-        "description": "根据明确的描述生成图片",
+        "description": "根据明确的描述生成图片。画面里有你自己时，把 with_self 设为 true，会附上你的形象参考；只画其他事物时不用设。",
         "when_not_to_use": "否定、转述、讨论画图，或要求编辑其他图片时不用；修改刚生成的图时用 edit_image",
         "examples": [
           {
             "input": "请画一只虚构的蓝色小鸟",
             "call": true
+          },
+          {
+            "input": "画一张你在海边看日落的图",
+            "call": true,
+            "note": "with_self 为 true"
           },
           {
             "input": "不要画图",
@@ -55,7 +61,8 @@
             "prompt": {
               "type": "string",
               "minLength": 1
-            }
+            },
+            "with_self": {"type": "boolean", "default": false}
           },
           "required": [
             "prompt"
@@ -77,7 +84,7 @@
         "ability": {"name": "改图", "text": "按要求修改聊天里的图片，也能参考几张图画新的", "note": "一张可能要等一两分钟"},
         "image_input": {"max": 4},
         "factory": "create_edit",
-        "description": "修改聊天里的图片，或参考几张图画新的。改别人发的图或自己较早画的图时，用 images 写编号；不写时改这次聊天里你最近画的一张。几个人在改不同的图时，用编号写清楚。",
+        "description": "修改聊天里的图片，或参考几张图画新的。改别人发的图或自己较早画的图时，用 images 写编号；不写时改这次聊天里你最近画的一张。几个人在改不同的图时，用编号写清楚。画面里有你自己时，把 with_self 设为 true，会附上你的形象参考；只画其他事物时不用设。",
         "when_not_to_use": "不需要参考图而全新画图时用 draw_image；否定、转述或讨论改图时不用",
         "examples": [
           {
@@ -88,6 +95,11 @@
             "input": "重新画一只猫（新画，用 draw_image）",
             "call": false,
             "note": "新画图片"
+          },
+          {
+            "input": "把这张图里的女孩换成你",
+            "call": true,
+            "note": "images 写编号，with_self 为 true"
           },
           {
             "input": "不要修改刚才那张图",
@@ -111,7 +123,8 @@
             "prompt": {
               "type": "string",
               "minLength": 1
-            }
+            },
+            "with_self": {"type": "boolean", "default": false}
           },
           "required": [
             "prompt"
@@ -172,6 +185,7 @@
           "additionalProperties": false
         }
       },
+      "self_references": {"type": "integer", "minimum": 1, "maximum": 4, "default": 2},
       "fallback_on_refusal": {
         "type": "boolean",
         "default": false

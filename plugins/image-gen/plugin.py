@@ -5,7 +5,9 @@ import hashlib
 
 from clytie.sdk.types import AssetRef, Denial, ErrorInfo, Plan, ToolResult
 
+from . import self_reference
 from .backend import (
+    MAX_IMAGE_BYTES,
     RENDER_SIZES,
     BackendError,
     NamedImageError,
@@ -29,8 +31,16 @@ class ImageTool:
         prompt = call.arguments.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip():
             return Denial(reason_code="invalid_request", message_for_model="需要明确的图片描述。")
+        with_self = call.arguments.get("with_self", False)
+        if type(with_self) is not bool:
+            return Denial(reason_code="invalid_request", message_for_model="with_self 需要布尔值。")
+        if with_self and not hasattr(self.plugin.ctx, "appearance"):
+            self.audit(True, 0)
+            return Denial(
+                reason_code="permission_denied", message_for_model=self_reference.NO_PERMISSION
+            )
         summary = "根据描述画图"
-        data = {"call_id": call.call_id, "prompt": prompt, "source": None}
+        data = {"call_id": call.call_id, "prompt": prompt, "source": None, "with_self": with_self}
         if self.edit and inv.images:
             summary = "按指定的聊天图片改图"
             numbers = call.arguments.get("images", ())
@@ -83,17 +93,39 @@ class ImageTool:
                     images.append((await ctx.assets.read(source), ref.media_type))
                 except (OSError, ValueError, KeyError):
                     return self.error(plan, "invalid_request")
+            prompt = plan.data["prompt"]
+            with_self = plan.data.get("with_self", False)
+            refs = []
+            if with_self:
+                try:
+                    description, refs = await run_cancellable(
+                        self_reference.read_current(ctx, self.plugin.self_references, cancel),
+                        cancel,
+                    )
+                except (OSError, ValueError, KeyError):
+                    self.audit(True, 0)
+                    return self.error(plan, "invalid_request", self_reference.LOAD_FAILED)
+                if not (description or refs):
+                    self.audit(True, 0)
+                    return self.error(plan, "invalid_request", self_reference.NO_APPEARANCE)
+                if refs and self.edit and not inv.images and len(images[0][0]) > MAX_IMAGE_BYTES:
+                    self.audit(True, 0)
+                    return self.error(plan, "invalid_request")
+                prompt = self_reference.compose(
+                    prompt, description, len(images), len(refs), self.edit
+                )
+                images.extend(refs)
+            cancel.raise_if_cancelled()
+            self.audit(with_self, len(refs))
             for index, backend in enumerate(self.plugin.backends):
                 try:
-                    if self.edit and inv.images:
+                    if refs or (self.edit and inv.images):
                         cancel.raise_if_cancelled()
-                        data, media = await backend.edit(
-                            plan.data["prompt"], images, cancel, named=True
-                        )
+                        data, media = await backend.edit(prompt, images, cancel, named=True)
                     elif self.edit:
-                        data, media = await backend.edit(plan.data["prompt"], images, cancel)
+                        data, media = await backend.edit(prompt, images, cancel)
                     else:
-                        data, media = await backend.generate(plan.data["prompt"], cancel)
+                        data, media = await backend.generate(prompt, cancel)
                 except BackendError as exc:
                     if (
                         exc.code == "content_refused"
@@ -117,6 +149,9 @@ class ImageTool:
                 )
             return self.error(plan, "invalid_request")
 
+    def audit(self, with_self, count):
+        self.plugin.ctx.log.info("image_gen.references", with_self=with_self, reference_count=count)
+
     @staticmethod
     def error(plan, code, message=None):
         return ToolResult(
@@ -134,6 +169,9 @@ class Plugin:
         self.ctx = ctx
         self.tool_lock = asyncio.Lock()
         self.render_slots = asyncio.Semaphore(4)
+        self.self_references = ctx.config.get("self_references", 2)
+        if type(self.self_references) is not int or not 1 <= self.self_references <= 4:
+            raise ValueError("self_references must be an integer from 1 to 4")
         self.fallback = ctx.config.get("fallback_on_refusal", False)
         self.backends = [OpenAIBackend(ctx, config) for config in ctx.config["backends"]]
 

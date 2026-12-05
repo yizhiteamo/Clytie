@@ -185,7 +185,7 @@ async def companion_operation(runtime, op, args):
                 plugins = agent.config.setdefault("plugins", {})
                 for pid, change in result["patch"]["plugins"].items():
                     plugins.setdefault(pid, {"config": {}}).update(change)
-                    if plugins[pid].get("approved_permissions") is None:
+                    if "approved_permissions" in change and change["approved_permissions"] is None:
                         plugins[pid].pop("approved_permissions", None)
             return result
         except PlanStale:

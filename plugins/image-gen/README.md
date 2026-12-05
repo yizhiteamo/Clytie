@@ -2,6 +2,8 @@
 
 模型显式调用 `draw_image` 或 `edit_image` 时生成图片。两个工具均为 heavy，产物交给本体发送。主人确认 `media.inbound.read` 后，`edit_image` 可以按编号修改聊天里的图片，或按给定顺序参考最多四张图画新的。指定的图片会随请求发给画图服务商。不指定编号时，仍修改本会话最近一次生成的图片，准备后底图改变则拒绝执行。每个会话保存最近五个生成结果的资产引用，资产内容由本体管理。
 
+画面里有自己时，两个工具都可设 `with_self: true`。主人需确认 `appearance.read`：参考图会随画图请求发给画图服务商。插件使用外貌描述，以及形象资料中前 `self_references` 张“当前”参考图（1–4，默认 2）。建议把单人、正面、全身的主图排在前面，多视角设定图排在后面。改图时底图在前，形象参考图在后。仅有描述时只附文字；无权限、资料为空或参考图无法加载时停止请求。最近记录只保存生成结果。
+
 插件配置示例（只含虚构引用，不含密钥）：
 
 ```yaml
@@ -13,6 +15,7 @@ plugins:
         - type: openai
           model: chosen-image-model
           api_key_ref: image_api_test
+      self_references: 2
       fallback_on_refusal: false
 ```
 

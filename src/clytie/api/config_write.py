@@ -76,6 +76,7 @@ def patch_source(source, patch):
             raise APIError("config_not_writable")
         if "enabled" in fields and not isinstance(fields["enabled"], bool):
             raise APIError("config_not_writable")
+        # A toggle without a consent field preserves the saved record, including its absence.
         record = fields.get("approved_permissions")
         if record is not None and (
             not isinstance(record, (list, tuple))

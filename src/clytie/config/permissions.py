@@ -6,18 +6,15 @@ CONSENT_DESCRIPTIONS = {
 }
 
 
-def approved_permissions(setting, declared):
-    if "approved_permissions" not in setting:
-        # Before V3 an enabled appearance reader had already shown its consent prompt.
-        return {"appearance.read"} & set(declared) if setting.get("enabled") is True else set()
-    record = setting["approved_permissions"]
+def approved_permissions(setting):
+    record = setting.get("approved_permissions")
     if not isinstance(record, (list, tuple)):
         return set()
     return {p for p in record if isinstance(p, str) and p in CONSENT_DESCRIPTIONS}
 
 
 def pending_permissions(setting, declared):
-    return (CONSENT_DESCRIPTIONS.keys() & declared) - approved_permissions(setting, declared)
+    return (CONSENT_DESCRIPTIONS.keys() & declared) - approved_permissions(setting)
 
 
 def permission_notice(cid, pid, permission):

@@ -5,21 +5,36 @@ import json
 
 import pytest
 
+from clytie.agent.service import plugin_tool
 from clytie.plugin_host.identity import IdentityResolver
 from clytie.sdk.types import HttpResponse
 
 from .host_helpers import enable
 from .test_agent import event, finish, make_agent
+from .test_appearance_requests import add_references, set_description
 
 CREDENTIAL_FILE = "secret"
 
 
 @pytest.mark.parametrize(
-    "failed, role",
-    [(False, "owner"), (True, "owner"), (False, "stranger")],
-    ids=["owner_success", "owner_failure", "stranger_group_only"],
+    "failed, role, with_self",
+    [
+        (False, "owner", None),
+        (True, "owner", None),
+        (False, "stranger", False),
+        (False, "owner", True),
+    ],
+    ids=["owner_success", "owner_failure", "stranger_group_only", "self_current_only"],
 )
-async def test_image_gen_model_channel_ledger_and_secret_exclusion(tmp_path, failed, role):
+async def test_image_gen_model_channel_ledger_and_secret_exclusion(
+    tmp_path, failed, role, with_self
+):
+    arguments = {"prompt": "fictional blue bird"}
+    if with_self is not None:
+        arguments["with_self"] = with_self
+    if with_self:
+        add_references(tmp_path)
+        set_description(tmp_path, "fictional portrait marker")
     agent, _, model = await make_agent(
         tmp_path,
         {
@@ -28,7 +43,7 @@ async def test_image_gen_model_channel_ledger_and_secret_exclusion(tmp_path, fai
                 {
                     "call_id": "draw_a",
                     "tool": "draw_image",
-                    "arguments": {"prompt": "fictional blue bird"},
+                    "arguments": arguments,
                 }
             ],
         },
@@ -40,8 +55,11 @@ async def test_image_gen_model_channel_ledger_and_secret_exclusion(tmp_path, fai
     (tmp_path / "secrets/image.txt").write_text(marker, encoding="utf-8")
     h.credentials = {"image_test": {CREDENTIAL_FILE: "image.txt", "plugins": ["image-gen"]}}
 
+    received = []
+
     class FakeHTTP:
         async def request(self, method, url, **kwargs):
+            received.append((url, kwargs))
             assert marker in kwargs["headers"]["Authorization"]
             # 让回应发送任务获得执行机会，不进行真实网络请求。
             for _ in range(20):
@@ -105,6 +123,22 @@ async def test_image_gen_model_channel_ledger_and_secret_exclusion(tmp_path, fai
         trace = await agent.receive(incoming)
         await agent.drain()
         assert {"draw_image", "edit_image"} <= set(model.requests[0].callable_tools)
+        ((url, http),) = received
+        if with_self:
+            assert url.endswith("/images/edits") and http["timeout_s"] == 120
+            refs = [r for r in agent.appearance.references if r.state == "current"]
+            assert len(refs) == 2
+            body = http["body"]
+            assert body.count(b'name="image[]"') == 2
+            assert body.index(h.asset_store.read_resolved(refs[0].resolved)) < body.index(
+                h.asset_store.read_resolved(refs[1].resolved)
+            )
+            assert b"fictional portrait marker" in body
+            assert b"fictional portrait marker" not in repr(h.log.entries).encode()
+            assert "fictional portrait marker" not in repr(agent.ledger.rows("invocation"))
+        else:
+            assert url.endswith("/images/generations")
+            assert json.loads(http["body"])["prompt"] == arguments["prompt"]
         row = agent.ledger.get("record", trace)
         intents = agent.ledger.intents(trace)
         assert any(i["reaction_state"] == "running" for i in intents)
@@ -136,3 +170,21 @@ async def test_image_gen_model_channel_ledger_and_secret_exclusion(tmp_path, fai
         assert marker not in "\n".join(agent.ledger.db.iterdump())
     finally:
         await finish(agent)
+
+
+def test_with_self_definition_is_stable_across_appearance_approval():
+    from .host_helpers import ROOT
+
+    manifest = json.loads((ROOT / "plugins/image-gen/plugin.json").read_bytes())
+    assert manifest["version"] == "0.3.0" and "appearance.read" in manifest["permissions"]
+    for tool in manifest["contributes"]["tools"]:
+        for grants in (set(), {"media.inbound.read"}):
+            before = plugin_tool(tool, grants)
+            assert (
+                before.model_dump_json()
+                == plugin_tool(tool, grants | {"appearance.read"}).model_dump_json()
+            )
+            assert before.parameters["properties"]["with_self"] == {
+                "type": "boolean",
+                "default": False,
+            }
