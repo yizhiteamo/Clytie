@@ -53,17 +53,20 @@ def test_companion_schema_rejects_invalid_approval_record(tmp_path, record):
     )
 
 
-async def test_upgraded_plugin_keeps_legacy_grant_until_approval_and_restart(tmp_path, capsys):
+@pytest.mark.parametrize("prior", [None, [INBOUND]], ids=["missing_record", "existing_record"])
+async def test_upgrade_requires_explicit_appearance_approval(tmp_path, capsys, prior):
     home, _, _, companion = make_home(tmp_path)
-    manifest_path = plugin(home, PID, permissions=[APPEARANCE, "message.react"])
+    manifest_path = plugin(home, PID, permissions=["message.react", INBOUND])
     path = home / "companions" / CID / "companion.yaml"
     companion["plugins"][PID] = {"enabled": True, "config": {}}
+    if prior is not None:
+        companion["plugins"][PID]["approved_permissions"] = prior
     write_yaml(path, companion)
     manager = management(home)
     manager.svc.companions = [CID]
     h = managed_host(home, manager)
     await h.apply(h.plan_start(CID, PID).plan_id)
-    assert h.runtimes[CID, PID].granted_permissions == {APPEARANCE, "message.react"}
+    assert h.runtimes[CID, PID].granted_permissions == {"message.react", *(prior or [])}
     await h.close()
 
     manifest = json.loads(manifest_path.read_bytes())
@@ -73,25 +76,29 @@ async def test_upgraded_plugin_keeps_legacy_grant_until_approval_and_restart(tmp
     try:
         await h.apply(h.plan_start(CID, PID).plan_id)
         runtime = h.runtimes[CID, PID]
-        assert runtime.granted_permissions == {APPEARANCE, "message.react"}
-        assert hasattr(runtime.ctx, "appearance")
-        message = f"插件 {PID} 申请 {INBOUND}，需要确认"
+        assert runtime.granted_permissions == {"message.react", *(prior or [])}
+        assert not hasattr(runtime.ctx, "appearance")
+        message = f"插件 {PID} 申请 {APPEARANCE}，需要确认"
         assert any(fields.get("message") == message for _, _, fields in h.log.entries)
         assert main(["status", "--home", str(home)]) == 0
         assert message in capsys.readouterr().out
         pending = await plan(manager, "approve")
-        assert pending["permission_requests"] == {PID: {INBOUND: CONSENT_DESCRIPTIONS[INBOUND]}}
+        assert pending["permission_requests"] == {
+            PID: {p: CONSENT_DESCRIPTIONS[p] for p in {APPEARANCE, INBOUND} - set(prior or [])}
+        }
         confirm, password, detail = await manager.policy(
             ROUTE + "/apply", {"cid": CID}, {"plan_id": pending["plan_id"]}
         )
-        assert confirm and password and CONSENT_DESCRIPTIONS[INBOUND] in detail
-        assert "approved_permissions" not in yaml.safe_load(path.read_bytes())["plugins"][PID]
+        assert confirm and password and CONSENT_DESCRIPTIONS[APPEARANCE] in detail
+        assert (
+            yaml.safe_load(path.read_bytes())["plugins"][PID].get("approved_permissions") == prior
+        )
         assert (await apply(manager, pending))["restart_required"]
         assert yaml.safe_load(path.read_bytes())["plugins"][PID]["approved_permissions"] == [
             APPEARANCE,
             INBOUND,
         ]
-        assert runtime.granted_permissions == {APPEARANCE, "message.react"}
+        assert runtime.granted_permissions == {"message.react", *(prior or [])}
         assert not (await plan(manager, "approve"))["permission_requests"]
         assert main(["status", "--home", str(home)]) == 0
         assert message not in capsys.readouterr().out
@@ -217,7 +224,7 @@ async def test_pending_restart_approval_survives_disable_and_concurrent_config_c
         manager.transfer = edit_during_apply
         with pytest.raises(APIError, match="plan_stale"):
             await apply(manager, pending)
-        assert h.runtimes[CID, PID].granted_permissions == {APPEARANCE}
+        assert not h.runtimes[CID, PID].granted_permissions
         assert "approved_permissions" not in yaml.safe_load(path.read_bytes())["plugins"][PID]
         manager.transfer = transfer
         await apply(manager, await plan(manager, "approve"))
@@ -227,5 +234,23 @@ async def test_pending_restart_approval_survives_disable_and_concurrent_config_c
             "approved_permissions": [APPEARANCE, INBOUND],
             "config": {},
         }
+    finally:
+        await h.close()
+
+
+async def test_disabling_enabled_plugin_without_record_keeps_record_absent(tmp_path):
+    home, _, _, companion = make_home(tmp_path)
+    plugin(home, PID, permissions=[APPEARANCE])
+    binding = {"enabled": True, "config": {}}
+    path = home / "companions" / CID / "companion.yaml"
+    companion["plugins"][PID] = binding
+    write_yaml(path, companion)
+    manager = management(home)
+    manager.svc.companions = [CID]
+    h = managed_host(home, manager)
+    try:
+        await h.apply(h.plan_start(CID, PID).plan_id)
+        await apply(manager, await plan(manager, "disable"))
+        assert yaml.safe_load(path.read_bytes())["plugins"][PID] == {**binding, "enabled": False}
     finally:
         await h.close()

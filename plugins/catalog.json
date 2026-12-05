@@ -148,7 +148,8 @@
       "permissions": [
         "network",
         "assets.write",
-        "media.inbound.read"
+        "media.inbound.read",
+        "appearance.read"
       ],
       "release_notes": null,
       "signature": null,
@@ -157,7 +158,7 @@
         "url": null
       },
       "summary": "通过配置的图像模型生成和修改图片",
-      "version": "0.2.0"
+      "version": "0.3.0"
     },
     {
       "category": "memory",

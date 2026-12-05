@@ -491,7 +491,7 @@ class PluginHost(MigrationMixin):
             setting = settings.get(pid, {"enabled": (companion_id, pid) in self.unit_configs})
             declared = self.manifests[pid].data["permissions"]
             if operation in {"enable", "approve"}:
-                record = approved_permissions(setting, declared)
+                record = approved_permissions(setting)
                 requested = CONSENT_DESCRIPTIONS.keys() & declared
                 asked = requested - record if operation == "approve" else requested
                 if asked:
@@ -502,10 +502,6 @@ class PluginHost(MigrationMixin):
                         patch[pid]["enabled"] = True
             elif operation in {"disable", "uninstall"}:
                 patch[pid] = {"enabled": False}
-                if "approved_permissions" not in setting and setting.get("enabled"):
-                    patch[pid]["approved_permissions"] = sorted(
-                        approved_permissions(setting, declared)
-                    )
         if operation == "uninstall" and (target in settings or target in patch):
             patch[target] = {"enabled": False, "approved_permissions": None}
         payload = {

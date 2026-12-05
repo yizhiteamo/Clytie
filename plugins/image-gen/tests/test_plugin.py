@@ -17,7 +17,7 @@ from clytie.sdk import CancelToken
 from clytie.sdk.immutable import FrozenDict
 from clytie.sdk.testing import FakeContext, MockClock, assert_capability_contract
 from clytie.sdk.testing.samples import sample_call, sample_invocation
-from clytie.sdk.types import Denial, HttpResponse
+from clytie.sdk.types import CurrentAppearance, Denial, HttpResponse
 
 
 def test_draw_and_edit_declare_all_four_audiences():
@@ -33,7 +33,8 @@ def test_manifest_examples_distinguish_draw_from_edit():
     draw, edit = tools["draw_image"], tools["edit_image"]
     assert draw["examples"] != edit["examples"]
     assert [example["input"] for example in edit["examples"] if example["call"]] == [
-        "把刚才那张改成红色"
+        "把刚才那张改成红色",
+        "把这张图里的女孩换成你",
     ]
     negatives = {example["input"] for example in edit["examples"] if not example["call"]}
     assert {"重新画一只猫（新画，用 draw_image）", "不要修改刚才那张图"} <= negatives
@@ -164,9 +165,12 @@ async def test_edit_plan_rechecks_last_image(tmp_path):
 
 
 @pytest.mark.parametrize("colors", [["blue"], ["orange", "green", "blue", "red"]])
-async def test_edit_chat_images_preserves_order_and_result_can_be_edited(tmp_path, colors):
+@pytest.mark.parametrize("options", [{}, {"with_self": False}])
+async def test_edit_chat_images_preserves_order_and_result_can_be_edited(tmp_path, colors, options):
     _, ctx, plugin = await setup(tmp_path)
-    call = sample_call().model_copy(update={"arguments": {"prompt": "fictional composition"}})
+    call = sample_call().model_copy(
+        update={"arguments": {"prompt": "fictional composition", **options}}
+    )
     sources = []
     payloads = []
     for color in colors:
@@ -179,6 +183,7 @@ async def test_edit_chat_images_preserves_order_and_result_can_be_edited(tmp_pat
     seen = []
 
     async def edit(prompt, images, cancel, *, named=False):
+        assert prompt == "fictional composition"
         seen.append((images, named))
         return product.getvalue(), "image/png"
 
@@ -462,3 +467,176 @@ async def test_render_timeout_is_transient_without_retry_or_fallback(tmp_path, e
     )
     assert result == {"error": "transient"}
     assert calls == [300]
+
+
+async def set_profile(ctx, count, description="fictional portrait"):
+    refs = [
+        await ctx.asset_writer.put(f"reference-{i}".encode(), "image/png", "fixture")
+        for i in range(count)
+    ]
+
+    async def current():
+        return CurrentAppearance(description=description, references=refs)
+
+    ctx.appearance = SimpleNamespace(current=current)
+    return refs
+
+
+@pytest.mark.parametrize("limit,available,expected", [(1, 4, 1), (2, 4, 2), (4, 4, 4), (4, 2, 2)])
+@pytest.mark.parametrize("source", ["draw", "chat", "recent"])
+async def test_self_order_prompt_history_and_audit(tmp_path, limit, available, expected, source):
+    module, ctx, plugin = await setup(tmp_path)
+    ctx.config = FrozenDict({"backends": [], "self_references": limit})
+    await plugin.start(ctx)
+    await set_profile(ctx, available)
+    tool = plugin.create_draw() if source == "draw" else plugin.create_edit()
+    inv = sample_invocation()
+    args = {"prompt": "fictional task", "with_self": True}
+    originals = []
+    key = plugin.history_key(inv)
+    if source != "draw":
+        count = 4 if source == "chat" else 1
+        originals = [(f"base-{i}".encode(), "image/png") for i in range(count)]
+        bases = [await ctx.asset_writer.put(data, media, "fixture") for data, media in originals]
+        if source == "chat":
+            inv = inv.model_copy(update={"images": bases})
+            args["images"] = [8, 2, 5, 3]
+        else:
+            await ctx.storage.set(key, [bases[0].model_dump(mode="json")])
+
+    async def edit(prompt, images, cancel, *, named):
+        assert named
+        assert images == originals + [
+            (f"reference-{i}".encode(), "image/png") for i in range(expected)
+        ]
+        offset = len(originals)
+        span = str(offset + 1) if expected == 1 else f"{offset + 1}–{offset + expected}"
+        assert f"第 {span} 张是这个角色的形象参考。" in prompt
+        if originals:
+            span = "1" if offset == 1 else f"1–{offset}"
+            assert prompt.startswith(f"第 {span} 张是要修改或参考的图。")
+        assert (module.self_reference.EDIT_GUIDANCE in prompt) == bool(originals)
+        assert (
+            module.self_reference.CLOTHING in prompt
+            and module.self_reference.REFERENCE_USE in prompt
+        )
+        assert prompt.endswith("这个角色的外貌描述：fictional portrait\nfictional task")
+        return b"result", "image/png"
+
+    plugin.backends = [SimpleNamespace(edit=edit)]
+    call = sample_call().model_copy(update={"arguments": args})
+    result = await tool.execute(await tool.prepare(call, inv), inv, CancelToken())
+    assert result.status == "ok"
+    (product,) = result.assets
+    history = await ctx.storage.get(key)
+    assert [r["asset_id"] for r in history] == (
+        [bases[0].asset_id] if source == "recent" else []
+    ) + [product.asset_id]
+    assert ctx.log.entries == [
+        ("info", "image_gen.references", {"with_self": True, "reference_count": expected})
+    ]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "default",
+        "false",
+        "description_only",
+        "no_description",
+        "denied",
+        "empty",
+        "unreadable",
+        "oversized",
+    ],
+)
+async def test_self_optional_inputs_and_failures(tmp_path, monkeypatch, case):
+    module, ctx, plugin = await setup(tmp_path)
+    args = {"prompt": "fictional"}
+    if case != "default":
+        args["with_self"] = case != "false"
+    if case not in {"default", "false", "denied"}:
+        await set_profile(
+            ctx,
+            int(case not in {"description_only", "empty"}),
+            "" if case in {"no_description", "empty"} else "fixture",
+        )
+    if case == "oversized":
+        monkeypatch.setattr(
+            sys.modules[module.OpenAIBackend.__module__],
+            "NAMED_IMAGE_LIMIT_BYTES",
+            len(b"reference-0"),
+        )
+    if case == "unreadable":
+
+        async def unreadable(ref):
+            raise OSError("private detail")
+
+        ctx.assets.read = unreadable
+    backend = FakeBackend(ctx)
+
+    async def edit(prompt, images, cancel, *, named):
+        assert images == [(b"reference-0", "image/png")]
+        return await backend.generate(prompt, cancel)
+
+    backend.edit = edit
+    plugin.backends = [backend]
+    call = sample_call().model_copy(update={"arguments": args})
+    tool, inv = plugin.create_draw(), sample_invocation()
+    plan = await tool.prepare(call, inv)
+    if case == "denied":
+        assert isinstance(plan, Denial) and plan.reason_code == "permission_denied"
+        assert plan.message_for_model == module.self_reference.NO_PERMISSION and not backend.calls
+        return
+    result = await tool.execute(plan, inv, CancelToken())
+    if case in {"empty", "unreadable", "oversized"}:
+        assert result.error.code == "invalid_request" and not backend.calls
+        assert result.content == (
+            module.self_reference.NO_APPEARANCE
+            if case == "empty"
+            else module.self_reference.LOAD_FAILED
+        )
+        assert await ctx.storage.get(plugin.history_key(inv)) is None
+    elif case == "description_only":
+        assert backend.calls == ["这个角色的外貌描述：fixture\nfictional"]
+    elif case == "no_description":
+        assert "这个角色的外貌描述" not in backend.calls[0]
+    else:
+        assert backend.calls == ["fictional"]
+
+
+async def test_cancel_during_self_reference_read(tmp_path):
+    _, ctx, plugin = await setup(tmp_path)
+    await set_profile(ctx, 1)
+    entered = asyncio.Event()
+
+    async def read(ref):
+        entered.set()
+        await asyncio.Future()
+
+    ctx.assets.read = read
+    tool, inv, token = plugin.create_draw(), sample_invocation(), CancelToken()
+    call = sample_call().model_copy(update={"arguments": {"with_self": True, "prompt": "fixture"}})
+    work = asyncio.create_task(tool.execute(await tool.prepare(call, inv), inv, token))
+    await ctx.clock.drain()
+    assert entered.is_set()
+    token.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await work
+    assert await ctx.storage.get(plugin.history_key(inv)) is None
+
+
+@pytest.mark.parametrize("value", [0, 5, True, "2", 2.5])
+async def test_self_reference_config_rejects_invalid_limit(tmp_path, value):
+    manifest = json.loads((Path(__file__).parents[1] / "plugin.json").read_bytes())
+    assert manifest["config"]["properties"]["self_references"] == {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 4,
+        "default": 2,
+    }
+    _, ctx, plugin = await setup(tmp_path)
+    assert plugin.self_references == 2
+    ctx.config = FrozenDict({"backends": [], "self_references": value})
+    with pytest.raises(ValueError, match="self_references"):
+        await plugin.start(ctx)
