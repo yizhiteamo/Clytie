@@ -299,15 +299,26 @@ async def test_real_foreground_survives_all_default_ports_occupied(tmp_path):
     blockers = []
     clock = SystemClock()
     try:
-        for port in range(8765, 8775):
-            sock = socket.socket()
-            try:
-                sock.bind(("127.0.0.1", port))
-                sock.listen()
-            except OSError:
-                sock.close()
-            else:
-                blockers.append(sock)
+        pending = set(range(8765, 8775))
+        deadline = clock.monotonic() + PROCESS_WAIT_TIMEOUT
+        while pending:
+            for port in sorted(pending):
+                sock = socket.socket()
+                try:
+                    sock.bind(("127.0.0.1", port))
+                    sock.listen()
+                except OSError:
+                    sock.close()
+                else:
+                    blockers.append(sock)
+                    pending.remove(port)
+            if pending:
+                remaining = deadline - clock.monotonic()
+                assert remaining > 0, (
+                    f"test could not hold default ports {sorted(pending)} "
+                    f"within {PROCESS_WAIT_TIMEOUT}s"
+                )
+                await clock.sleep(min(0.1, remaining))
         executable, env = python_process()
         env.pop("CLYTIE_HOME", None)
         async with wait_for_home_processes(home, 130) as remember:
