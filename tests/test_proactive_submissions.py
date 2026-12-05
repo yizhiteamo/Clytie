@@ -294,6 +294,7 @@ async def test_outcome_uses_first_confirmed_receipt_without_disclosing_content(
     ("target", "turns", "status", "code"),
     [
         (OWNER, [{"finish": "stop", "text": ""}], "declined", None),
+        (OWNER, [{"finish": "stop", "text": "[图片 #1]"}], "declined", None),
         (OWNER, [{"finish": "error"}], "failed", "model_error"),
         (OWNER, [{"finish": "deadline"}], "failed", "model_error"),
         (

@@ -1,8 +1,21 @@
 """Per-request image selection. Positions come from structured parts, never user text."""
 
+import re
 from dataclasses import dataclass
 
 from clytie.sdk.types import AssetRef, ChatMessage, ImagePart, TextPart, ToolSpec
+
+_NUMBERED_IMAGE = re.compile(
+    r"\[(?:图片|你发的图片|网页图片|动图) #[0-9]+(?:[：，][^\[\]\r\n]*)?\]"
+)
+
+
+def strip_image_placeholders(text):
+    cleaned, count = _NUMBERED_IMAGE.subn("", text)
+    if count:
+        lines = "\n".join(line.strip() for line in cleaned.splitlines())
+        cleaned = re.sub(r"\n{3,}", "\n\n", lines).strip()
+    return cleaned, count
 
 
 @dataclass(frozen=True)

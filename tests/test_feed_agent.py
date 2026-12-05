@@ -399,6 +399,9 @@ async def test_daily_share_limit_counts_once_through_local_midnight(
     [
         ([""], None, None),
         (["fictional post"], "fictional post", None),
+        (["[图片 #1]纸船[笑]"], "纸船[笑]", None),
+        (["[网页图片 #2]"], None, None),
+        (["x" * 31, "[图片 #1：没能加载]纸船"], "纸船", None),
         (["x" * 31, "shortened"], "shortened", None),
         (["x" * 31, "x" * 31], None, "feed_too_long"),
         (["x" * 31, "fictional_internal", "纸船"], "纸船", None),
@@ -422,7 +425,7 @@ async def test_feed_writing_context_and_delivery(setup_agent, turns, expected, e
     record = agent.ledger.get("record", submission.trace_id)
     assert record["conversation_id"] is None and record["scene"] == "public_group"
     assert (record["error"] or {}).get("code") == error
-    if not turns[0]:
+    if not expected and error is None:
         assert record["exec_status"] == "ok"
         assert "feed.declined" in [r["kind"] for r in agent.ledger.rows("audit")]
 
@@ -796,13 +799,23 @@ async def test_owner_publishes_current_image_by_number(tmp_path, monkeypatch, so
 
             caller.run_tool = produce
             model.turns.append(tool_turn())
-        model.turns.extend([tool("core_post_feed", text="paper", images=[1]), stop("done")])
+        model.turns.extend(
+            [tool("core_post_feed", text="paper[图片 #1]", images=[1]), stop("done")]
+        )
         await message(agent, "red" if source == "chat" else None)
         [(body, [image], visibility)] = feed.posts
         import hashlib
 
         assert image.asset_id == hashlib.sha256(expected).hexdigest()
         assert (body, visibility) == ("paper", "public")
+        if source == "generated":
+            assert any(
+                "本次生成的图片：#1" in text_parts(m.parts)
+                and "编号只用于发动态时选图" in text_parts(m.parts)
+                and "图片会自动发出" in text_parts(m.parts)
+                for m in model.requests[1].messages
+                if m.role == "tool"
+            )
     finally:
         await finish(agent)
 
