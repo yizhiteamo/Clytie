@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from jsonschema import Draft202012Validator
 from PIL import Image, ImageFont, PngImagePlugin
 
 from clytie.sdk import CancelToken
@@ -498,7 +499,7 @@ def test_manifest_tool_constraints_and_confirmation():
         "default": 2,
     }
     section = manifest["contributes"]["context_section"]
-    assert section["budget_chars"] == 1200 and section["when_tool"] == "draw_comic"
+    assert section["budget_chars"] == 1600 and section["when_tool"] == "draw_comic"
     commit_route = next(r for r in manifest["contributes"]["api_routes"] if r["method"] == "POST")
     assert commit_route["confirm"] and commit_route["admin_password"]
 
@@ -673,6 +674,100 @@ def episode(**series):
 
 
 NEW = {"title": "纸船游记", "premise": "纸船寻找纸做的港口"}
+
+
+def test_stage_config_schema():
+    config = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))["config"]
+    validator = Draft202012Validator(config)
+    assert validator.is_valid({})
+    assert validator.is_valid({"stage": ""})
+    assert validator.is_valid({"stage": "🌱" * 400})
+    [error] = validator.iter_errors({"stage": "🌱" * 401})
+    assert list(error.path) == ["stage"] and error.validator == "maxLength"
+    assert not validator.is_valid({"stage": 42})
+    assert config["properties"]["stage"]["default"] == ""
+
+
+@pytest.mark.parametrize("config", [{}, {"stage": ""}])
+async def test_empty_stage_preserves_c3_text_and_budget(comic, config):
+    plugin, ctx, _ = comic
+    ctx.config = config
+    role = character(personality="喜欢押韵", relation="同船伙伴")
+    await ctx.storage.set("character.sprout", role)
+    assert (await draw(plugin, episode(new=NEW))).status == "ok"
+    req = SimpleNamespace(
+        conversation=sample_conversation(), has_appearance=True, budget_chars=6000
+    )
+    roster = "self 可用。\n嫩芽（sprout）花店；喜欢押韵；同船伙伴"
+    recent = "\n最近画过的：\n2000-01-01 · 1 格 · 虚构花园里开出一朵蓝花 · 蓝花"
+    series = "\n连载中：\ns1《纸船游记》1 话"
+    assert (await plugin.contribute(req)).text == roster + recent + series + "：纸船找到了港口"
+    # A roster between 1200 and 1600 characters already used names only in C3.
+    await ctx.storage.set("character.sprout", {**role, "keywords": ["花" * 1200]})
+    assert (await plugin.contribute(req)).text == "self 可用。\n嫩芽" + recent + series
+
+
+async def test_stage_budget_compression_order(comic):
+    plugin, ctx, _ = comic
+    stage = "纸" * 150 + "船" * 200
+    ctx.config = {"stage": stage}
+    note = (
+        "小剧场默认在这个舞台上演；独立短篇和每日一报也可以换别的场景。"
+        "舞台只是漫画里的设定，聊天时不把它当成自己真实的经历。"
+    )
+    for n in range(8):
+        role = character(character_id=f"sprout-{n}", keywords=["花" * 120])
+        await ctx.storage.set("character." + role["character_id"], role)
+    role.update(personality="喜欢押韵", relation="同船伙伴")
+    await ctx.storage.set("character." + role["character_id"], role)
+    assert (await draw(plugin, episode(new=NEW))).status == "ok"
+    req = SimpleNamespace(
+        conversation=sample_conversation(), has_appearance=True, budget_chars=6000
+    )
+    full = (await plugin.contribute(req)).text
+    prefix = f"舞台：{stage}\n{note}\n"
+    assert full.startswith(prefix + "self 可用。")
+    assert 1200 < len(full) <= 1600 and "纸船找到了港口" in full
+    ctx.config = {"stage": stage + "岛" * (1601 - len(full))}
+    capped = (await plugin.contribute(req)).text
+    assert len(capped) <= 1600 and "纸船找到了港口" not in capped
+    ctx.config = {"stage": stage}
+    expected = full
+    for before, after in [
+        ("：纸船找到了港口", ""),
+        ("；喜欢押韵；同船伙伴", ""),
+        (stage, stage[:150]),
+    ]:
+        req.budget_chars = len(expected) - 1
+        assert before in expected
+        expected = expected.replace(before, after)
+        assert (await plugin.contribute(req)).text == expected
+    req.budget_chars = len(expected) - 1
+    names_only = (await plugin.contribute(req)).text
+    assert names_only == re.sub(r"（sprout-\d）花+", "", expected)
+    req.budget_chars = len(names_only)
+    assert (await plugin.contribute(req)).text == names_only
+    req.budget_chars -= 1
+    fallback = (await plugin.contribute(req)).text
+    ctx.config = {"stage": ""}
+    assert fallback == (await plugin.contribute(req)).text
+
+
+@pytest.mark.parametrize("budget", [1, 65, 200])
+async def test_stage_and_note_fall_back_together_to_c3(comic, budget):
+    plugin, ctx, _ = comic
+    await ctx.storage.set(
+        "character.sprout", character(personality="喜欢押韵", relation="同船伙伴")
+    )
+    assert (await draw(plugin, episode(new=NEW))).status == "ok"
+    req = SimpleNamespace(
+        conversation=sample_conversation(), has_appearance=True, budget_chars=budget
+    )
+    original = (await plugin.contribute(req)).text
+    ctx.config = {"stage": "灯" * 400}
+    actual = (await plugin.contribute(req)).text
+    assert actual == original
+    assert "舞台" not in actual and "灯" not in actual and "小剧场" not in actual
 
 
 async def test_serial_continuity_success_failure_and_ownership(comic):

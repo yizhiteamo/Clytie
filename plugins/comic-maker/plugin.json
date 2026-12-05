@@ -4,7 +4,7 @@
   "name": "漫画工具",
   "summary": "用角色参考图和逐页分镜画漫画，可在页眉页脚排字。",
   "category": "tool",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "requires": {
     "sdk": ">=0.28,<1.0"
   },
@@ -215,7 +215,7 @@
     ],
     "context_section": {
       "handler": "contribute",
-      "budget_chars": 1200,
+      "budget_chars": 1600,
       "when_tool": "draw_comic"
     },
     "cli_commands": [
@@ -452,6 +452,12 @@
     "type": "object",
     "additionalProperties": false,
     "properties": {
+      "stage": {
+        "type": "string",
+        "maxLength": 400,
+        "default": "",
+        "description": "小剧场的舞台设定，会出现在群聊和写动态的上下文中。请勿填写私密内容。"
+      },
       "style": {
         "type": "string",
         "minLength": 1,
