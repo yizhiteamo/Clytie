@@ -1,6 +1,6 @@
 # ADR 0054：委托接单后在后台执行，交回会话
 
-状态：草案，待用户确认（2026-12-05）。规格见 `docs/architecture/background-tasks-spec.md`。
+状态：已接受（2026-12-05），PR #299 实现。规格见 `docs/architecture/background-tasks-spec.md`。
 
 ## 背景
 
