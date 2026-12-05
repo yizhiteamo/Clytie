@@ -11,14 +11,41 @@ from clytie.sdk.types import AssetRef, Denial, ErrorInfo, Plan, ToolResult
 
 from .imports import character_key
 from .references import page_references
+from .series import check_options
 
 DEFAULT_STYLE = "Q 版二次元，浅色、干净线稿、平涂，搭配表情符号和效果线。"
 LAYOUT = (
-    "竖版约 2:3。按本页实际格数分格，每页 4–9 格，每行 1–2 格，宽窄错落，高潮可用全宽格或特写。"
+    "竖版约 2:3。按本页实际格数分格，每页 1–10 格，通常 4–9 格，格子大小随情节变化，高潮可用全宽格或特写。"
     "日常小剧场，由铺垫发展到反转或吐槽。同场景保持背景一致，角色标志保持一致。"
     "画出指定分格、对话框和准确台词，短句一般不超过两行，每行约六至八字。拟声词画在画面里。"
     "不画真人长相，新闻中的真人由角色转述，必要时画不露脸的剪影。"
 )
+
+
+SIZES = {
+    "wide": "全宽横格，单独占一行",
+    "tall": "竖长格，在一侧占两行高",
+    "large": "大格，占一行的大部分宽度",
+    "small": "小格",
+    "inset": "插入的小格",
+    "borderless": "无边框，画面铺开",
+}
+
+
+def layout_description(page):
+    panels = page["panels"]
+    parts = [f"本页 {len(panels)} 格，从上到下、从左到右排列。"]
+    if any("size" in p for p in panels):
+        for i, p in enumerate(panels, 1):
+            size = SIZES.get(p.get("size"), "由画面安排")
+            if p.get("size") == "inset":
+                size += f"，压在第 {i - 1} 格的一角"
+            parts.append(f"第 {i} 格：{size}。")
+    else:
+        parts.append("按本页格数分格，格子大小随情节变化，不要排成整齐的网格。")
+    if page.get("layout"):
+        parts.append("另外：" + page["layout"])
+    return "".join(parts)
 
 
 def nonempty(text):
@@ -28,10 +55,12 @@ def nonempty(text):
 def check_story(args, config):
     if not nonempty(args.get("title")) or ("style" in args and not nonempty(args["style"])):
         raise ValueError("标题和画风须为非空文字。")
+    if "series" in args:
+        check_options(args["series"])
     pages = args.get("pages")
     if not isinstance(pages, list) or not pages:
         raise ValueError("至少需要第 1 页分镜。")
-    limit = config.get("max_pages", 10)
+    limit = min(10, config.get("max_pages", 10))
     if len(pages) > limit:
         raise ValueError(f"第 {limit + 1} 页超出 {limit} 页上限。")
     for n, page in enumerate(pages, 1):
@@ -41,12 +70,20 @@ def check_story(args, config):
             raise ValueError(prefix + "至少需要一格。")
         if "continues" in page and not isinstance(page["continues"], bool):
             raise ValueError(prefix + "的 continues 须为布尔值。")
-        if len(panels) > config.get("max_panels", 10):
+        if "layout" in page and (not isinstance(page["layout"], str) or len(page["layout"]) > 100):
+            raise ValueError(prefix + "版式说明最多 100 字。")
+        if len(panels) > min(10, config.get("max_panels", 10)):
             raise ValueError(prefix + "分格数超出上限。")
         for i, panel in enumerate(panels, 1):
             where = f"{prefix}第 {i} 格"
             if not isinstance(panel, dict) or not nonempty(panel.get("scene")):
                 raise ValueError(where + "需要场景和动作。")
+            if "size" in panel and (
+                not isinstance(panel["size"], str) or panel["size"] not in SIZES
+            ):
+                raise ValueError(where + "的大小无效。")
+            if i == 1 and panel.get("size") == "inset":
+                raise ValueError(where + "不能是插入格。")
             cast = panel.get("characters")
             if not isinstance(cast, list) or not all(nonempty(role) for role in cast):
                 raise ValueError(where + "需要角色 ID 列表。")
@@ -76,6 +113,7 @@ def render_prompt(story, n, cast, descriptions, style, labels):
     lines = [
         "画出一整页漫画。",
         LAYOUT,
+        layout_description(story["pages"][n - 1]),
         f"画风：{style}",
         f"漫画标题：{story['title']}（第 {n} 页）",
         "角色资料：" + json.dumps({r: descriptions[r] for r in cast}, ensure_ascii=False),
@@ -187,9 +225,24 @@ class ComicTool:
         return descriptions, portraits, names
 
     async def execute(self, plan, inv, cancel):
+        story = thaw(plan.data["story"])
+        if "series" not in story:
+            return await self.draw_pages(plan, story, inv, cancel, None)
+        async with self.plugin.series_lock:
+            cancel.raise_if_cancelled()
+            try:
+                row = await self.plugin.series.reserve(story["series"], inv.conversation)
+            except ValueError as exc:
+                return failure(plan.data["call_id"], "invalid_request", str(exc))
+        try:
+            return await self.draw_pages(plan, story, inv, cancel, row)
+        finally:
+            # No await: cancellation also releases the slot before another task can run.
+            self.plugin.series.release(row["id"])
+
+    async def draw_pages(self, plan, story, inv, cancel, row):
         ctx = self.plugin.ctx
         cancel.raise_if_cancelled()
-        story = thaw(plan.data["story"])
         call_id = plan.data["call_id"]
         try:
             descriptions, portraits, names = await self.load_cast(story["pages"], inv)
@@ -200,19 +253,37 @@ class ComicTool:
             return failure(call_id, "unavailable", "画图服务不可用。")
         style = story.get("style", ctx.config.get("style", DEFAULT_STYLE))
 
+        previous = row["episodes"][-1] if row and row["episodes"] else None
+        last_page = None
+        if previous and previous["last_page"] is not None:
+            try:
+                ref = AssetRef.model_validate(previous["last_page"])
+                await ctx.assets.read(ref.asset_id)
+                last_page = ref
+            except (KeyError, OSError, ValueError):
+                pass
+
         async def render(n, reference):
             cancel.raise_if_cancelled()
             page = story["pages"][n - 1]
             cast = cast_of(page)
+            if n == 1:
+                reference = last_page
             selected, missing = page_references(page["panels"], portraits, reference)
             labels = []
             if reference is not None:
                 labels.append(
-                    "上一页（画风和衔接）" if page.get("continues") else "第 1 页（画风）"
+                    "上一话最后一页（画风）"
+                    if n == 1
+                    else "上一页（画风和衔接）"
+                    if page.get("continues")
+                    else "第 1 页（画风）"
                 )
             for ref in selected[len(labels) :]:
                 labels.append(" / ".join(r for r in cast if ref in portraits[r]))
             prompt = render_prompt(story, n, cast, descriptions, style, labels)
+            if previous:
+                prompt += "\n上一话梗概（只用于衔接剧情，不画进本页）：" + previous["synopsis"]
             try:
                 result = await service.call(
                     "render",
@@ -245,13 +316,27 @@ class ComicTool:
         except PageError as exc:
             return failure(call_id, exc.code, str(exc))
         cancel.raise_if_cancelled()
+        serial_note = ""
+        if row is not None:
+            # image.render returns a grant that expires when this invocation ends.
+            # Resolve the existing product by its content digest before saving a reference.
+            try:
+                data = await ctx.assets.read(pages[-1].original.asset_id)
+                persistent = await ctx.assets.info(hashlib.sha256(data).hexdigest())
+            except (ValueError, OSError, KeyError):
+                persistent = None
+            async with self.plugin.series_lock:
+                cancel.raise_if_cancelled()
+                number = await self.plugin.series.finish(row["id"], story, descriptions, persistent)
+            serial_note = f" {row['id']}《{row['title']}》第 {number} 话。"
         await self.plugin.record_comic(inv.conversation, story)
         return ToolResult(
             call_id=call_id,
             status="ok",
             assets=[page.decorated for page in pages],
             data={},
-            content=f"共 {len(pages)} 页。\n" + "\n".join(page.summary for page in pages),
+            content=f"共 {len(pages)} 页。{serial_note}\n"
+            + "\n".join(page.summary for page in pages),
         )
 
 

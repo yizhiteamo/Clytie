@@ -10,7 +10,7 @@ from typing import NamedTuple
 from pydantic import TypeAdapter
 
 from clytie.backup.coordination import run_sync
-from clytie.kernel.feed import recent_feed
+from clytie.kernel.feed import feed_conversation, recent_feed
 from clytie.kernel.projection import visible
 from clytie.sdk.types import (
     Actor,
@@ -467,6 +467,24 @@ class Context:
                         ledger.audit("partial_group_context", group_id=group)
             return tables, pending
 
+    async def plugin_sections(self, conversation, actor, available_tools):
+        agent = self.agent
+        budget = agent.config.get("context", {}).get("material_budget_chars", 6000)
+        sections = await agent.host.context_sections(
+            agent.cid,
+            ContextRequest(
+                scene=conversation.scene,
+                actor=actor,
+                budget_chars=budget,
+                conversation=conversation,
+                has_appearance=bool(agent.appearance.description)
+                or any(ref.state == "current" for ref in agent.appearance.references),
+            ),
+            conversation_id=conversation.conversation_id,
+            available_tools=available_tools,
+        )
+        return [message("system", s.title + "\n" + s.text) for s in sections]
+
     async def build(
         self,
         conversation,
@@ -607,6 +625,8 @@ class Context:
                 images.feed_refs = numbers
         if writing_feed:
             result.extend(await agent.memory.build(memory_trace, conversation, extra))
+            target = feed_conversation(conversation.channel_id, conversation.scene)
+            result.extend(await self.plugin_sections(target, None, available_tools))
             result.append(message("system", extra))
             return result
         material_offsets = []
@@ -651,23 +671,9 @@ class Context:
             ]
             result.append(message("system", "上次拆分消息：" + "；".join(parts)))
         memory_position = len(result)
-        budget = agent.config.get("context", {}).get("material_budget_chars", 6000)
-        sections = await agent.host.context_sections(
-            agent.cid,
-            ContextRequest(
-                scene=conversation.scene,
-                actor=actor,
-                budget_chars=budget,
-                conversation=conversation,
-                has_appearance=bool(agent.appearance.description)
-                or any(ref.state == "current" for ref in agent.appearance.references),
-            ),
-            conversation_id=conversation.conversation_id,
-            available_tools=available_tools,
-        )
         if mode:
             result.append(message("system", "当前模式：" + mode.name))
-        result.extend(message("system", s.title + "\n" + s.text) for s in sections)
+        result.extend(await self.plugin_sections(conversation, actor, available_tools))
         history = []
         visible_sources = {}
         for item in self.history_rows(ledger, conversation, {e.event_id for e in events}):

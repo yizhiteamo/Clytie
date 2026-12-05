@@ -47,7 +47,7 @@ from .dependencies import DependencyError, resolve, stop_order
 from .journal import Journals
 from .locking import MetadataLockTimeout, OperationBusy, Operations, file_lock, process_identity
 from .manifests import discover
-from .memory import bind_scene, current_consolidator, current_scene
+from .memory import bind_scene, current_consolidator, current_scene, in_feed
 from .migration import MigrationMixin
 from .processes import ProcessPool
 from .registry import assemble, transcriber_options, validate_result
@@ -1345,6 +1345,8 @@ class PluginHost(MigrationMixin):
         sections = []
         for reg in self.registrations(companion_id, "context_section"):
             required_tool = reg.declaration.get("when_tool")
+            if in_feed() and not required_tool:
+                continue
             if required_tool and required_tool not in available_tools:
                 continue
             result = await self.invoke(

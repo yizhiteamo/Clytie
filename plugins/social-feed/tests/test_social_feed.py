@@ -22,7 +22,7 @@ async def setup(tmp_path, **config):
         plugin_id="social-feed",
         permissions=["feed.submit"],
         clock=MockClock(datetime(2000, 1, 2, tzinfo=TZ), local_tz=TZ),
-        config={"chances_per_day": 0, **config},
+        config={"chances_per_day": 0, "comic_days_per_week": 0, **config},
     )
     plugin = module.Plugin()
     await plugin.start(ctx)
@@ -122,6 +122,10 @@ async def test_config_rejects_inverted_limits(tmp_path):
     "setting",
     [
         {"min_daily": 4},
+        {"comic_days_per_week": -1},
+        {"comic_days_per_week": 8},
+        {"topics": {"comic": ""}},
+        {"topics": {"comic": "花" * 301}},
         {"chances_per_day": -1},
         {"max_daily": 21},
         {"retry_minutes": 29},
@@ -133,3 +137,69 @@ async def test_config_rejects_inverted_limits(tmp_path):
 def test_manifest_checks_config_ranges(setting):
     manifest = json.loads((ROOT / "plugin.json").read_text("utf-8"))
     assert not Draft202012Validator(manifest["config"]).is_valid(setting)
+
+
+async def test_weekly_comic_days_and_restart(tmp_path):
+    plugin, ctx = await setup(tmp_path, comic_days_per_week=3, min_daily=0)
+    sunday = await status(plugin)
+    assert sunday["comic_days"] == ["2000-01-02"]
+    assert sunday["comic_at"] == sunday["next_at"]
+    ctx.clock.set(datetime.fromisoformat(sunday["comic_at"]) + timedelta(seconds=1))
+    restarted = type(plugin)()
+    await restarted.start(ctx)
+    assert (await status(restarted))["next_at"] is None
+    assert (await status(restarted))["comic_at"] == sunday["comic_at"]
+    ctx.clock.set(datetime(2000, 1, 3, tzinfo=TZ))
+    days = (await status(restarted))["comic_days"]
+    assert len(set(days)) == 3 and min(days) >= "2000-01-03" and max(days) <= "2000-01-09"
+    ctx.clock.advance(24 * 3600)
+    assert (await status(restarted))["comic_days"] == days
+
+
+@pytest.mark.parametrize("admission", ["busy", "paused"])
+async def test_comic_retries_once_then_declines(tmp_path, admission):
+    plugin, ctx = await setup(
+        tmp_path,
+        comic_days_per_week=7,
+        min_daily=0,
+        retry_minutes=30,
+        topics={"comic": "虚构纸船剧场"},
+    )
+    # Keep both attempts inside the active window.
+    first = datetime(2000, 1, 2, 11, tzinfo=TZ)
+    plugin.state["queue"] = [{"kind": "comic", "at": first.isoformat()}]
+    ctx.feed.admission = admission
+    await next_tick(plugin, ctx)
+    assert datetime.fromisoformat((await status(plugin))["next_at"]) == first + timedelta(
+        minutes=30
+    )
+    ctx.feed.admission = "accepted"
+    await next_tick(plugin, ctx)
+    ctx.feed.outcomes[list(ctx.feed.outcomes)[-1]] = ProactiveOutcome(status="declined")
+    await plugin.on_tick(None)
+    assert (await status(plugin))["next_at"] is None
+    assert len(ctx.feed.calls) == 2
+    assert all(call["tools"] and call["topic"] == "虚构纸船剧场" for call in ctx.feed.calls)
+
+
+@pytest.mark.parametrize("hour, sent, delayed", [(11, 1, True), (22, 1, False), (11, 5, False)])
+async def test_comic_respects_gap_active_window_and_daily_cap(tmp_path, hour, sent, delayed):
+    plugin, ctx = await setup(tmp_path, comic_days_per_week=7, min_daily=0)
+    instant = datetime(2000, 1, 2, hour, tzinfo=TZ)
+    plugin.state["queue"] = [{"kind": "comic", "at": instant.isoformat()}]
+    ctx.clock.set(instant)
+    ctx.feed.sent_today = sent
+    ctx.feed.last_sent_at = instant
+    await plugin.on_tick(None)
+    assert not ctx.feed.calls
+    following = (await status(plugin))["next_at"]
+    if delayed:
+        assert datetime.fromisoformat(following) == instant + timedelta(hours=2)
+    else:
+        assert following is None
+
+
+async def test_comic_disabled(tmp_path):
+    plugin, _ = await setup(tmp_path, min_daily=0)
+    state = await status(plugin)
+    assert state["comic_days"] == [] and state["comic_at"] is None and not state["schedule"]

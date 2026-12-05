@@ -7,7 +7,7 @@
 `self` 表示本伴侣当前的形象。其他角色由主人登记。下面的命令以虚构角色为例，文件路径指向运行 CLI 的机器。
 
 ```sh
-clytie plugin comic-maker character-import '{"companion_id":"companion_a","character_id":"sprout","name":"嫩芽","description":"蓝色花冠，绿色围裙","keywords":["花店"],"file":"sprout.png"}'
+clytie plugin comic-maker character-import '{"companion_id":"companion_a","character_id":"sprout","name":"嫩芽","description":"蓝色花冠，绿色围裙","keywords":["花店"],"personality":"说话喜欢押韵","relation":"老搭档","file":"sprout.png"}'
 clytie plugin comic-maker character-import '{"companion_id":"companion_a","character_id":"sprout","file":"sprout-side.png"}'
 clytie plugin comic-maker character-set '{"companion_id":"companion_a","character_id":"sprout","conversations":["test_group"],"attribution":"虚构示例"}'
 ```
@@ -15,6 +15,8 @@ clytie plugin comic-maker character-set '{"companion_id":"companion_a","characte
 第一条命令会展示图像尺寸和检查结果，再由本机 API 请求确认。请勿导入真人照片。动画会完整解码，只保留第一帧。导入时去掉元数据，长边最多保留 2048 像素。每个角色最多六张图，第一张是主参考图。
 
 角色可只登记文字，在 `character-set` 中填写 ID、名字和外观描述即可。ID 只用小写字母、数字和连字符，`self` 为保留名。尚未设置 `conversations` 的角色可以出现在任何会话中。修改已有角色时，仅更新命令中给出的字段。
+
+角色性格和说话方式填在 `personality`（最多 200 字），和伴侣的关系填在 `relation`（最多 100 字）。两者都可通过 `character-set` 更新或清空。编剧时各展示前 40 字，画图时只传外观资料。
 
 ## 字体和页眉页脚
 
@@ -38,14 +40,30 @@ clytie plugin comic-maker font-import '{"companion_id":"companion_a","purpose":"
 
 ## 分镜与权限
 
-对方指定了页数或格数时按要求画。没说页数时按内容决定，通常 1–4 页，每页 4–9 格。铺垫可以少几格，热闹的页可以多几格。没指定内容时参考当前会话最近画过的五部漫画，换个题材和场景。插件按会话保存日期、标题、第一页第一格场景的前 20 字和每页格数。画漫画可用时，这些记录和可用角色合计最多占 600 字。
+对方指定了页数或格数时按要求画。没说页数时按内容决定，通常 1–4 页，每页 1–10 格，通常 4–9 格。铺垫可以多用小格，开场、高潮或反转可以用整页一格。没指定内容时参考当前会话最近画过的五部漫画，换个题材和场景。插件按会话保存日期、标题、第一页第一格场景的前 20 字和每页格数。画漫画可用时，角色、最近画过的漫画、连载中这三部分合计最多 1200 字。超出时依次去掉梗概、性格与关系，最后角色只保留名字。
 
 每页的 `panels` 至少有一格。每格用 `scene` 写清场景、动作和表情，用 `characters` 列出角色 ID，用 `dialogue` 列出每句的 `speaker` 和 `text`，可加拟声词 `sfx`。没有对白时传空列表。台词要短，准确的数字、产品名和来源放在配文中。真人用文字提到或画不露脸的剪影。可在工具参数中传 `style` 覆盖插件的默认画风。
 
+每页可写 `layout`（最多 100 字），每格可用 `size` 标记全宽 `wide`、竖长 `tall`、大格 `large`、小格 `small`、插入格 `inset` 或无边框 `borderless`。插入格压在上一格的一角，只能从本页第二格开始使用。每页最好不超过四个角色，以便分配参考图。
+
 先画第 1 页。后续页若延续上一页的场景，写 `"continues": true`，插件会等上一页画好并用它作参考。换场景、换话题的页可省略这个字段，它们以第 1 页为画风参考，可以同时画。第一页会忽略这个字段。从第 2 页起，每页的提示词都会带上上一页最后一格的场景和台词，用于衔接。
+
+## 连载
+
+默认画独立短篇。开新连载时，在分镜外层加上 `"series":{"new":{"title":"纸船游记","premise":"一艘纸船去找港口"},"synopsis":"纸船发现了第一座灯塔"}`。续画用 `"series":{"id":"s1","synopsis":"纸船找到了港口","finale":true}`，最后一话才设 `finale`。每次的 `title` 是本话标题。整次绘制成功后才记话数、日期、标题、梗概和末页图片引用。续画时用上一话梗概衔接，末页可读时也用作首页画风参考。
+
+连载属于创建它的私聊、群或动态账号，只能在原处续画。主人私聊可以看到其他地方的连载名、类型和话数。暂停后再次续画会恢复连载中，同时受活跃部数上限约束。管理命令沿用插件 CLI 的 JSON 参数。
+
+```sh
+clytie plugin comic-maker series-list '{"companion_id":"companion_a"}'
+clytie plugin comic-maker series-set '{"companion_id":"companion_a","id":"s1","status":"paused"}'
+```
+
+状态可选 `active`、`paused`、`finished`。列表显示最后更新日期，梗概仅在归属会话的漫画段落中出现。
 
 | 插件配置 | 默认值 | 用途 |
 | --- | --- | --- |
+| `max_active_series` | 3 | 同时连载中的部数，范围 1–10 |
 | `max_pages` | 10 | 单次最大页数 |
 | `max_parallel_pages` | 2 | 同时画 1–4 页；设为 1 时按页码逐页画 |
 | `max_panels` | 10 | 每页最多格数 |

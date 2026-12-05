@@ -56,8 +56,7 @@ from .addressed import ConversationMessages
 from .appearance import VIEW, Appearance, load_appearance, reference_message, self_check
 from .audio import VoiceIntake
 from .context import Context, message
-from .feed import INSTRUCTION as FEED_INSTRUCTION
-from .feed import FeedScene, owner_tool, prepare_post
+from .feed import FeedScene, owner_tool, prepare_post, writing_instruction
 from .feed import audit as audit_feed
 from .feed import tool_specs as feed_tool_specs
 from .image_context import ImageContext, Slot, view_tool, web_message, web_slots
@@ -2687,7 +2686,9 @@ class Agent:
                             [],
                             proactive=True,
                             proactive_tools=tools,
-                            extra=FEED_INSTRUCTION + "\n话题：" + topic,
+                            extra=writing_instruction(channel.features().feed.max_images)
+                            + "\n话题："
+                            + topic,
                         )
 
                 future = await self.kernel.submit(trace, None, write)

@@ -28,6 +28,10 @@ INSTRUCTION = (
 )
 
 
+def writing_instruction(max_images):
+    return INSTRUCTION + f"这次最多配 {max_images} 张图；画漫画时，页数不要超过这个数。"
+
+
 @dataclass(frozen=True)
 class FeedScene:
     scene: str
@@ -92,7 +96,7 @@ async def prepare_post(agent, trace, text, assets, token, *, writing_context=Non
             if writing_context is not None
             else [
                 message("system", agent.persona.render(target.scene)),
-                message("system", INSTRUCTION),
+                message("system", writing_instruction(features.max_images)),
             ]
         )
         messages.append(message("system", instruction))

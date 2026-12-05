@@ -7,7 +7,16 @@ import re
 
 from .media import font_name, reference_image, save_font
 
-ROLE_FIELDS = {"character_id", "name", "keywords", "description", "attribution", "conversations"}
+ROLE_FIELDS = {
+    "personality",
+    "relation",
+    "character_id",
+    "name",
+    "keywords",
+    "description",
+    "attribution",
+    "conversations",
+}
 IMAGE_NOTICE = "参考图会随画图请求发给画图服务商。请勿登记真人照片。"
 FONT_NOTICE = "请确认这个字体的许可证允许你这样使用。"
 
@@ -36,6 +45,9 @@ def role_record(entry, existing):
             raise ValueError("关键词和会话限制须为字符串列表。")
     if "attribution" in record and not isinstance(record["attribution"], str):
         raise ValueError("出处署名须为文字。")
+    for key, limit in (("personality", 200), ("relation", 100)):
+        if key in record and (not isinstance(record[key], str) or len(record[key]) > limit):
+            raise ValueError(f"{key} 须为最多 {limit} 字的文字。")
     return record
 
 

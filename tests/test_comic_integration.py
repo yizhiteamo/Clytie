@@ -27,6 +27,10 @@ async def test_comic_pages_share_record_and_deliver_in_order_or_none(tmp_path, f
         "pages": [{"panels": [{**panel, "sfx": f"rustle-{n}"}]} for n in range(1, 5)],
     }
     story["pages"][3]["continues"] = True
+    story["series"] = {
+        "new": {"title": "Paper port", "premise": "A garden by a port"},
+        "synopsis": "The garden gates opened.",
+    }
     if failure == "storyboard":
         story["pages"][1]["panels"] = []
     agent, channel, model = await make_agent(
@@ -51,6 +55,11 @@ async def test_comic_pages_share_record_and_deliver_in_order_or_none(tmp_path, f
     async def request(method, url, **options):
         assert method == "POST" and url.endswith("/images/edits")
         body = options["body"]
+        if b"episode-two" in body:
+            assert pages[-1] in body and b"The garden gates opened." in body
+            calls.append("sequel")
+            payload = {"data": [{"b64_json": base64.b64encode(pages[0]).decode()}]}
+            return HttpResponse(status=200, headers={}, body=json.dumps(payload).encode())
         (number,) = (n for n in range(1, 5) if f"rustle-{n}".encode() in body)
         calls.append(number)
         assert body.count(b'name="image[]"') == (1 if number == 1 else 2)
@@ -127,6 +136,26 @@ async def test_comic_pages_share_record_and_deliver_in_order_or_none(tmp_path, f
         )
         (invocation,) = agent.ledger.rows("invocation")
         assert invocation["asset_ids"] == ([] if failure else expected_pages)
+        if not failure:
+            sequel = {
+                "title": "episode-two",
+                "pages": [{"panels": [panel]}],
+                "series": {"id": "s1", "synopsis": "A paper boat arrived."},
+            }
+            model.turns.extend(
+                [
+                    {
+                        "finish": "tool_calls",
+                        "tool_calls": [
+                            {"tool": "draw_comic", "call_id": "sequel", "arguments": sequel}
+                        ],
+                    },
+                    {"finish": "stop", "text": ""},
+                ]
+            )
+            await agent.receive(event(agent))
+            await agent.drain()
+            assert calls[-1] == "sequel"
     finally:
         second_started.set()
         release_second.set()
