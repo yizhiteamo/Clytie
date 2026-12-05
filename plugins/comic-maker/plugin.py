@@ -12,21 +12,26 @@ from .media import typeset
 from .series import Series, origin
 from .storyboard import ComicTool, visible
 
+STAGE_NOTE = (
+    "小剧场默认在这个舞台上演；独立短篇和每日一报也可以换别的场景。"
+    "舞台只是漫画里的设定，聊天时不把它当成自己真实的经历。"
+)
+
 
 def recent_key(conversation):
     source = json.dumps([conversation.channel_id, conversation.conversation_id]).encode()
     return "recent." + hashlib.sha256(source).hexdigest()
 
 
-def recent_text(rows, budget):
+def recent_text(rows, budget=None):
     heading = "\n最近画过的："
-    if not rows or budget <= len(heading):
+    if not rows or (budget is not None and budget <= len(heading)):
         return ""
     lines = []
     for row in reversed(rows):
         panels = "、".join(map(str, row["panels"]))
         lines.append(f"{row['date']} · {panels} 格 · {row['scene']} · {row['title']}")
-    if sum(len(line) + 1 for line in lines) > budget - len(heading):
+    if budget is not None and sum(len(line) + 1 for line in lines) > budget - len(heading):
         # Share the remaining space so one long title cannot hide the other comics.
         width = (budget - len(heading)) // len(lines) - 1
         if width <= 0:
@@ -64,8 +69,7 @@ class Plugin:
             await self.ctx.storage.set(key, [*previous[-4:], row])
 
     async def contribute(self, request):
-        budget = min(1200, request.budget_chars)
-        if budget <= 0:
+        if request.budget_chars <= 0:
             return None
         conversation = request.conversation
         cid = conversation.conversation_id if conversation else None
@@ -97,7 +101,7 @@ class Plugin:
                 elif owner_private:
                     elsewhere.append(f"《{row['title']}》{row['origin']['kind']}，{count} 话")
 
-        def build(synopses, details, names_only):
+        def build(synopses, details, names_only, budget=None):
             lines = [status]
             for role in roles:
                 label = role["name"]
@@ -115,20 +119,37 @@ class Plugin:
             series_lines.extend(elsewhere)
             listing = "\n连载中：\n" + "\n".join(series_lines) if series_lines else ""
             recent = recent_text(rows, budget)
-            if names_only:
+            if names_only and budget is not None:
                 # Keep space for recent titles and series when even the short roster is long.
                 available = max(0, budget - len(listing))
                 recent = recent_text(rows, available - min(len(roster), available // 2))
                 roster = roster[: max(0, available - len(recent))]
             return roster + recent + listing
 
+        stage = self.ctx.config.get("stage", "")
+        if stage:
+            budget = min(1600, request.budget_chars)
+            for setting, synopses, details, names_only in [
+                (stage, True, True, False),
+                (stage, False, True, False),
+                (stage, False, False, False),
+                (stage[:150], False, False, False),
+                (stage[:150], False, False, True),
+            ]:
+                body = build(synopses, details, names_only)
+                text = f"舞台：{setting}\n{STAGE_NOTE}\n{body}"
+                if len(text) <= budget:
+                    return ContextSection(title="漫画角色表", text=text, priority=100)
+
+        # An absent stage and one that cannot fit both use the original C3 section.
+        budget = min(1200, request.budget_chars)
         for options in [
             (True, True, False),
             (False, True, False),
             (False, False, False),
             (False, False, True),
         ]:
-            text = build(*options)
+            text = build(*options, budget=budget)
             if len(text) <= budget:
                 break
         return ContextSection(title="漫画角色表", text=text[:budget], priority=100)

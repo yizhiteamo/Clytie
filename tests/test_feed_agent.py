@@ -640,7 +640,7 @@ async def test_feed_assembles_only_available_tool_sections_in_virtual_conversati
     )
     host = agent.host
     settings = {
-        "comic-maker": {},
+        "comic-maker": {"config": {"stage": "纸港的钟楼靠风上弦。"}},
         "image-gen": {
             "config": {"backends": [{"model": "fictional-image", "api_key_ref": "test_key"}]}
         },
@@ -683,6 +683,7 @@ async def test_feed_assembles_only_available_tool_sections_in_virtual_conversati
     messages = [text_parts(m.parts) for m in model.requests[-1].messages]
     sections = [s for s in messages if s.startswith("漫画角色表")]
     assert len(sections) == 1 and "动态纸船梗概" in sections[0]
+    assert "舞台：纸港的钟楼靠风上弦。" in sections[0]
     assert all(word not in sections[0] for word in ("私聊纸船", "群聊纸船", "其他地方"))
     assert not any("example_state" in s for s in messages)
     [(plugin_id, request)] = invoked
@@ -702,9 +703,11 @@ async def test_feed_assembles_only_available_tool_sections_in_virtual_conversati
     assert "core_recall" in model.requests[-1].callable_tools
     assert "draw_comic" not in model.requests[-1].callable_tools
     assert not invoked and "漫画角色表" not in str(model.requests[-1].messages)
+    assert "纸港的钟楼" not in str(model.requests[-1].messages)
     assert not channel.posts
     await agent.receive(event(agent))
     await agent.drain()
     assert {pid for pid, _ in invoked} == {"comic-maker", "example-behavior"}
     rendered = str(model.requests[-1].messages)
     assert "example_state" in rendered and "私聊纸船梗概" in rendered
+    assert "舞台：纸港的钟楼靠风上弦。" in rendered

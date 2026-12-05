@@ -20,6 +20,7 @@ from .test_vision_image import encoded_image
 
 @pytest.mark.parametrize("failure", [None, "render", "storyboard"])
 async def test_comic_pages_share_record_and_deliver_in_order_or_none(tmp_path, failure):
+    stage = "The paper tide rises at noon."
     single_reference(tmp_path)
     panel = {"scene": "fictional garden", "characters": ["self"], "dialogue": []}
     story = {
@@ -55,6 +56,7 @@ async def test_comic_pages_share_record_and_deliver_in_order_or_none(tmp_path, f
     async def request(method, url, **options):
         assert method == "POST" and url.endswith("/images/edits")
         body = options["body"]
+        assert stage.encode() not in body
         if b"episode-two" in body:
             assert pages[-1] in body and b"The garden gates opened." in body
             calls.append("sequel")
@@ -99,7 +101,7 @@ async def test_comic_pages_share_record_and_deliver_in_order_or_none(tmp_path, f
                     ]
                 }
             },
-            "comic-maker": {},
+            "comic-maker": {"config": {"stage": stage}},
         }
         h.configure(agent.cid, plugins=settings)
         await enable(h, "comic-maker")
@@ -107,6 +109,7 @@ async def test_comic_pages_share_record_and_deliver_in_order_or_none(tmp_path, f
         trace = await agent.receive(event(agent))
         # Bound a deadlocked test independently of the simulated business deadline.
         await asyncio.wait_for(asyncio.shield(agent.drain()), 10)  # noqa: TID251
+        assert stage in str(model.requests[0].messages)
         if failure == "storyboard":
             assert not calls and not agent.ledger.rows("invocation")
             errors = [
