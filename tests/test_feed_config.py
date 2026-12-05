@@ -176,9 +176,17 @@ async def test_feed_runs_through_bound_plugin_context_and_storage_owner(
             account = data["feed"]["account"]
             inbound = inbound.model_copy(
                 update={
-                    "event_id": account + ":fixture",
+                    "event_id": f"{account}:{inbound.message.ref.platform_message_id}",
                     "channel_id": account,
                     "conversation": inbound.conversation.model_copy(update={"channel_id": account}),
+                    "message": inbound.message.model_copy(
+                        update={
+                            "ref": inbound.message.ref.model_copy(update={"channel_id": account}),
+                            "sender": inbound.message.sender.model_copy(
+                                update={"channel_id": account}
+                            ),
+                        }
+                    ),
                 }
             )
             ledger = runtime.kernel.ledger
