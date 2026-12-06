@@ -72,21 +72,22 @@ class OpenAISearch:
             prompt += f" Only sources published from {since} through {today} inclusive."
         try:
             key = await self.ctx.credentials.read(self.ctx.config["credential"])
+            body = {
+                "model": self.ctx.config["model"],
+                "tools": [{"type": "web_search"}],
+                "tool_choice": "required",
+                "input": prompt,
+                "store": False,
+            }
+            if "reasoning_effort" in self.ctx.config:
+                body["reasoning"] = {"effort": self.ctx.config["reasoning_effort"]}
             response = await self.ctx.http.request(
                 "POST",
                 "https://api.openai.com/v1/responses",
                 headers=dict(
                     [("Authorization", "Bearer " + key), ("Content-Type", "application/json")]
                 ),
-                body=json.dumps(
-                    {
-                        "model": self.ctx.config["model"],
-                        "tools": [{"type": "web_search"}],
-                        "tool_choice": "required",
-                        "input": prompt,
-                        "store": False,
-                    }
-                ).encode(),
+                body=json.dumps(body).encode(),
                 follow_redirects=False,
             )
         except TimeoutError as exc:

@@ -136,7 +136,7 @@ async def test_asset_write_failure_cancels_other_downloads(tmp_path):
 
 def test_manifest_declares_limits_and_read_first():
     manifest = json.loads((Path(__file__).resolve().parents[1] / "plugin.json").read_text("utf-8"))
-    assert manifest["version"] == "0.2.0" and ">=0.31" in manifest["requires"]["sdk"]
+    assert manifest["version"] == "0.3.0" and ">=0.31" in manifest["requires"]["sdk"]
     assert "assets.write" in manifest["permissions"] and "network.public" in manifest["permissions"]
     assert all(tool["light"] for tool in manifest["contributes"]["tools"])
     read = next(t for t in manifest["contributes"]["tools"] if t["name"] == "read_url")
