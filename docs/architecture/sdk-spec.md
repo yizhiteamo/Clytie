@@ -51,6 +51,7 @@
 | `quote` | `message_ref: MessageRef` |
 | `sticker` | `sticker_id: str`，`asset: AssetRef?`，`raw_ref: str?`，`summary: str?`（最多 100 字，ADR 0033） |
 | `card` | `title: str`，`body: str`（发送用：阅读卡片） |
+| `forward` | `status: ok\|unavailable`，`messages: list[ForwardedMessage]`，`total: int?`（SDK 0.33，forward-spec §3） |
 | `unknown` | `raw_type: str` |
 
 **MessageRef**：`channel_id`、`conversation_id`、`platform_message_id`。

@@ -60,6 +60,7 @@
 ### 3.3 记录
 
 - 新增账本表 `inbound_media`：`record_id`、`part_index`、`asset_id`（可为空）、`status`（`ok`、`failed`、`unsupported`、`too_large`、`pending`）、`fetched_at`。迁移按 storage-spec 的规则。
+- B19 起新增列 `sub_index`，记录合并转发里的图片（forward-spec §6.1）。
 - 这个表的 `asset_id` 声明为账本资产依赖，备份与恢复按 backup-spec §2.2a。
 - 内容保留期（kernel-spec §13.2 的 `ledger.content_retention_days`）到期时，连同原文一起清除图片引用；没有其他引用的资产按资产库规则清理。
 - 不写图片内容、`raw_ref` 和平台链接到审计或日志。日志只写状态和字节数。
