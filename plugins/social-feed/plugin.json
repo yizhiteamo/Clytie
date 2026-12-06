@@ -4,8 +4,8 @@
   "name": "她的动态",
   "summary": "在活跃时间内提醒伴侣写动态。",
   "category": "behavior",
-  "version": "0.3.0",
-  "requires": {"sdk": ">=0.34,<1.0"},
+  "version": "0.4.0",
+  "requires": {"sdk": ">=0.35,<1.0"},
   "entry": "plugin:Plugin",
   "permissions": ["feed.submit"],
   "contributes": {
@@ -35,14 +35,17 @@
     },
     "properties": {
       "comic_days_per_week": {
+        "x-companion": {"adjustable": true},
         "x-ui": {"label": "每周小剧场", "help": "每周选几天提醒她画小剧场，设为零就不提醒。", "widget": "week-dots", "unit": "天"},
         "type": "integer", "minimum": 0, "maximum": 7, "default": 3
       },
       "min_daily": {
+        "x-companion": {"adjustable": true},
         "x-ui": {"label": "每天至少", "help": "当天发布的动态不够时，提醒她再发一条。设为零就不补。", "unit": "条"},
         "type": "integer", "minimum": 0, "maximum": 3, "default": 1
       },
       "chances_per_day": {
+        "x-companion": {"adjustable": true},
         "x-ui": {"label": "每天自由发挥的机会", "help": "每天给她几次机会，想发就发。", "unit": "次"},
         "type": "integer", "minimum": 0, "maximum": 10, "default": 3
       },
@@ -59,6 +62,7 @@
         "type": "integer", "minimum": 30, "maximum": 360, "default": 90
       },
       "active_hours": {
+        "x-companion": {"adjustable": true},
         "x-ui": {"label": "活跃时段", "help": "只在这段时间内安排她发动态。"},
         "type": "object", "additionalProperties": false,
         "properties": {

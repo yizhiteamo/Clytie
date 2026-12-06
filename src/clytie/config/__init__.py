@@ -500,6 +500,11 @@ class _Reader:
                     references(value, position + (index,))
 
         references(schema, parts)
+        if parts == ("config",):
+            from .self_config import marker_errors
+
+            for position, message in marker_errors(schema):
+                self.issue(file, parts + position, message, "invalid declaration")
         try:
             validate_asset_schema(schema)
         except (AssetDeclarationError, SchemaError, TypeError, ValueError) as exc:
@@ -902,6 +907,7 @@ def load_home(
             "ledger",
             "task_reactions",
             "task_card",
+            *(("self_config",) if "self_config" in data else ()),
             *(("feed",) if "feed" in data else ()),
         ):
             defaults, _ = _default_config(reader.schemas["companion"]["properties"][section], file)
@@ -1278,6 +1284,13 @@ def load_home(
                 model_config = merged
             elif kind == "channels":
                 channel_configs[position[1]] = merged
+        if isinstance(data.get("self_config"), dict):
+            from .self_config import allow_errors
+
+            for position, expected, actual in allow_errors(
+                data["self_config"], enabled_manifests, role_plugins
+            ):
+                reader.issue(file, ("self_config", "allow", *position), expected, actual)
         for tool in _entries(_entries(data.get("proactive")).get("tools")):
             if tool.startswith("core_") or tool not in tool_audiences:
                 reader.issue(file, ("proactive", "tools", tool), "assembled capability tool", tool)

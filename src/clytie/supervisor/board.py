@@ -10,6 +10,7 @@ from .common import read, write
 PROBLEMS = {"blocked", "restart_stopped", "auth_invalid", "quota_exhausted"}
 NOTICES = PROBLEMS | {"stop_killed", "platform_offline", "safety_belt"}
 LABELS = {
+    "setting_adjusted": "调整了习惯",
     "blocked": "伴侣启动受阻",
     "restart_stopped": "连续失败，已暂停重启",
     "auth_invalid": "登录已失效",
@@ -56,6 +57,8 @@ def _item(record, level):
         else:
             action = {"type": "cli", "command": "clytie supervisor status"}
     text = " · ".join(part for part in (cid, detail, LABELS[kind]) if part)
+    if kind == "setting_adjusted":
+        text = f"{cid} · {record.get('summary', LABELS[kind])}"
     if record.get("resolved"):
         text = "已解决 · " + text
     return dict(
@@ -151,6 +154,14 @@ class Board:
         self._sync(
             self._select({"applied_not_saved"}), {f"applied_not_saved:{c}" for c in companions}
         )
+
+    def setting_adjusted(self, cid, plugin, label, edit, requested_by):
+        origin = "你让她改的" if requested_by == "owner" else "她自己的想法"
+        record = self._record(f"setting_adjusted:{cid}")
+        record["summary"] = f"{plugin} · {label}：{edit['before']} → {edit['after']} · {origin}"
+        self.info.append(record)
+        self.dirty = True
+        self._flush()
 
     def config_result(self, cid, pid, result):
         key = f"saved_not_applied:{cid}:{pid}"

@@ -34,8 +34,8 @@ def test_official_tool_and_behavior_abilities():
     proactive = manifests["proactive-chat"].data
     assert proactive["ability"]["name"] == "主动聊天"
     assert proactive["ability"]["audience"] == ("owner",)
-    assert proactive["requires"]["sdk"] == ">=0.34,<1.0"
-    assert manifests["social-feed"].data["requires"]["sdk"] == ">=0.34,<1.0"
+    for pid in ("chat-timing", "social-feed", "proactive-chat"):
+        assert manifests[pid].data["requires"]["sdk"] == ">=0.35,<1.0"
 
     for plugin_id in ("chat-timing", "reply-form", "example-behavior", "echo-tool"):
         data = manifests[plugin_id].data

@@ -152,6 +152,14 @@ class FictionalAPI:
             assert data == {"id": "b"}
             self.dismissed = True
             return {"dismissed": True}
+        if route.endswith("/self-config"):
+            return dict(
+                items=[],
+                recent=[],
+                limits=dict(
+                    own_idea_per_day=1, owner_asked_per_day=10, cooldown_days=3, owner_lock_days=7
+                ),
+            )
         if route.endswith("/overview"):
             return dict(
                 persona=True,
@@ -475,7 +483,7 @@ class Tab:
     async def click(self, selector):
         await self.script(f"document.querySelector({json.dumps(selector)}).click()")
 
-    async def capture(self, page, width):
+    async def capture(self, page, width, *, milestone=None):
         assert await self.script("document.documentElement.scrollWidth <= innerWidth")
         assert await self.script("!document.querySelector('[style]')")
         small = await self.script("""[...document.querySelectorAll(
@@ -484,7 +492,7 @@ class Tab:
           .map(el => [el.className, el.offsetWidth, el.offsetHeight])""")
         assert not small, (page, width, small)
         mode = os.getenv("CLYTIE_WEBUI_SCREENSHOTS")
-        if not mode:
+        if not mode or (milestone == "b20") != (mode == "b20"):
             return
         if mode == "u1b" and page not in {
             "feed",
@@ -495,10 +503,12 @@ class Tab:
             "overview-panels",
         }:
             return
-        directory = Path(".cache/u1b/screenshots" if mode == "u1b" else ".cache/u1a/screenshots")
+        directory = Path(".cache") / (mode if mode in {"u1b", "b20"} else "u1a") / "screenshots"
         directory.mkdir(parents=True, exist_ok=True)
         height = (
-            940 if page == "viewer" else await self.script("document.documentElement.scrollHeight")
+            940
+            if page == "viewer" or mode == "b20"
+            else await self.script("document.documentElement.scrollHeight")
         )
         await self.call(
             "Emulation.setDeviceMetricsOverride",
@@ -507,14 +517,16 @@ class Tab:
             deviceScaleFactor=1,
             mobile=False,
         )
-        await self.script("scrollTo(0,0); document.fonts.ready.then(() => true)")
+        if mode != "b20":
+            await self.script("scrollTo(0,0)")
+        await self.script("document.fonts.ready.then(() => true)")
         await self.script("""Promise.all([...document.images].filter(i=>i.getClientRects().length)
             .map(i=>{i.loading="eager"; return i.decode()})).then(()=>true)""")
         result = await self.call(
             "Page.captureScreenshot",
             format="png",
             captureBeyondViewport=True,
-            clip=dict(x=0, y=0, width=width, height=height, scale=1),
+            clip=dict(x=0, y=await self.script("scrollY"), width=width, height=height, scale=1),
         )
         (directory / f"{page}-{width}.png").write_bytes(base64.b64decode(result["data"]))
         await self.call(

@@ -52,6 +52,7 @@ from clytie.sdk.types import (
 )
 from clytie.storage.owner import StorageBusy, StorageCancelled, StorageFailed
 
+from . import self_config
 from .addressed import ConversationMessages
 from .appearance import VIEW, Appearance, load_appearance, reference_message, self_check
 from .audio import VoiceIntake
@@ -365,6 +366,7 @@ class Agent:
         memory_context=None,
     ):
         self.kernel, self.host, self.config, self.instance = kernel, host, config, instance
+        self.adjust_setting = None
         from clytie.admission import Admission
 
         self.admission = Admission(
@@ -637,12 +639,14 @@ class Agent:
             return feed_tool_specs(delivery.channels[feed["account"]].features().feed.max_images)
         return []
 
-    def core_tools(self):
+    def core_tools(self, *, dialogue=True):
         limit = self.config.get("vision", {}).get("max_images", 30)
         specs = [*MEMORY_TOOLS, CANCEL_TASK, RECALL, VIEW, view_tool(limit)]
         if boundary := self.boundary_tool():
             specs.append(boundary)
         specs.extend(self.feed_tools())
+        if dialogue and self_config.enabled(self.config):
+            specs.append(self_config.ADJUST)
         return specs
 
     def visible_declarations(self, hide_private):
@@ -658,7 +662,7 @@ class Agent:
             if name in public or not tool_access(self.config, item[1]).private
         }
 
-    def scene_tools(self, *, hide_private=False):
+    def scene_tools(self, *, hide_private=False, dialogue=True):
         if not self.features.supports_tools:
             return []
         selected = self.visible_declarations(hide_private)
@@ -669,7 +673,7 @@ class Agent:
             for reg in self.host.registrations(self.cid, "tool")
             if reg.key in selected and reg.plugin_id == selected[reg.key][0]
         ]
-        specs.extend(self.core_tools())
+        specs.extend(self.core_tools(dialogue=dialogue))
         return sorted(specs, key=lambda spec: spec.name)
 
     def reason(self, actor, tool, conversation=None):
@@ -802,6 +806,8 @@ class Agent:
             and actor.actor_id == self.admission.owner
         ):
             specs.extend(self.feed_tools())
+            if self_config.enabled(self.config):
+                specs.append(self_config.ADJUST)
         if not proactive and await self.cancellable(conversation):
             specs.append(CANCEL_TASK)
         boundary = self.boundary_tool()
@@ -1559,9 +1565,32 @@ class Agent:
         stable_tools = (
             purpose == "reply" and manifest is not None and requires_sdk_at_least(manifest, "0.27")
         )
+        dialogue = purpose == "reply" and (prepared or self_config.is_dialogue(record))
+        if (
+            dialogue
+            and conversation.kind == "private"
+            and self_config.enabled(self.config)
+            and (
+                self_config.ADJUST in specs
+                if prepared
+                else self_config.owner_request(record, self.admission.owner)
+            )
+        ):
+            # Re-read at the model boundary so a settings-only reload takes effect
+            # in an existing tool loop. Keep the cached dialogue snapshot untouched.
+            state = await self_config.request(self, {"action": "list"}, private=True)
+            if section := self_config.section(state):
+                messages = [
+                    messages[0].model_copy(update={"cache_breakpoint": False}),
+                    message("system", section).model_copy(update={"cache_breakpoint": True}),
+                    *messages[1:],
+                ]
+            token.raise_if_cancelled()
+        if not dialogue or not self_config.enabled(self.config):
+            specs = [spec for spec in specs if spec.name != self_config.ADJUST.name]
         model_tools = specs
         if stable_tools and not isinstance(conversation, FeedScene):
-            model_tools = self.scene_tools(hide_private=hide_private)
+            model_tools = self.scene_tools(hide_private=hide_private, dialogue=dialogue)
         request = ModelRequest(
             messages=messages,
             tools=model_tools,
@@ -1638,10 +1667,19 @@ class Agent:
                 with self.ledger.transaction():
                     audit_usage(result, "late")
                     if not prepared and not share_lead:
+                        # The tool arguments or a follow-up reply may contain the
+                        # private reason. Do not store either in a late-result audit.
+                        adjusted = any(
+                            call.tool == self_config.ADJUST.name
+                            for turn in (*messages, result)
+                            for call in turn.tool_calls
+                        )
                         self.ledger.audit(
                             "model.late_result",
                             trace_id=trace,
-                            content=result.model_dump(mode="json"),
+                            content=result.model_dump(
+                                mode="json", include={"finish", "usage"} if adjusted else None
+                            ),
                         )
 
             await finalization.persist(audit_late_model_result)
@@ -2280,6 +2318,18 @@ class Agent:
             images=images,
             on_accepted=on_accepted if heavy else None,
         )
+        if call.tool == self_config.ADJUST.name:
+            # Only the supervisor's configuration history may retain the reason.
+            def record_adjustment():
+                with self.ledger.transaction():
+                    self.ledger.audit(
+                        "core.tool",
+                        trace_id=trace,
+                        tool=call.tool,
+                        result=result.error.code if result.error else result.status,
+                    )
+
+            await self.kernel.persist(trace, record_adjustment)
         if heavy:
 
             def record_outcome():
@@ -2304,6 +2354,14 @@ class Agent:
         on_accepted=None,
     ):
         permission_actor = self.proactive_actor(conversation) if proactive else actor
+        if call.tool == self_config.ADJUST.name and (
+            proactive
+            or isinstance(conversation, FeedScene)
+            or actor is None
+            or actor.role != "owner"
+            or actor.actor_id != self.admission.owner
+        ):
+            return self_config.failure(call, "not_owner")
         if not self.scope_allows(permission_actor, call.tool, conversation):
             return ToolResult(
                 data={},
@@ -2352,6 +2410,8 @@ class Agent:
                 error={"code": "invalid_arguments", "message": ""},
             )
         if call.tool.startswith("core_"):
+            if call.tool == self_config.ADJUST.name:
+                return await self_config.execute(self, trace, conversation, call, arguments, token)
             if call.tool in {"core_post_feed", "core_delete_feed"}:
                 return await owner_tool(self, trace, actor, call, images, token)
             if call.tool in {"core_remember", "core_forget", "core_recall"}:

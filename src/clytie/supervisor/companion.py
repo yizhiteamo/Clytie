@@ -69,6 +69,7 @@ class Companion:
         }
         self._memory_notices = set()
         self.agent = self.kernel = None
+        self.adjust_setting = None
         self.channels, self.feeds = {}, []
         self.catch_up = {}
         self._inbound_failed = 0
@@ -239,6 +240,7 @@ class Companion:
         except MemoryStartupError:
             raise StartupBlocked("migration_blocked") from None
         self.agent.forward_safety_trip = self.forward_safety_trip
+        self.agent.adjust_setting = self.adjust_setting
         await self.agent.start()
         await self.kernel.reactions.restart(interrupted)
         for channel in self.channels.values():

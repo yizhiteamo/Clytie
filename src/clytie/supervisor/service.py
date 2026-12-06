@@ -16,6 +16,7 @@ from clytie.plugin_host.support import HostLog, timed
 from .board import Board
 from .common import Audit, finish_shutdown, read, write
 from .notifications import Notifications
+from .settings_channel import respond
 
 FATAL = {
     "management_recovery_blocked",
@@ -64,6 +65,8 @@ class Supervisor:
         self.rows, self.children, self.monitors = {}, {}, {}
         self.conversations = {}
         self.safety_notifications = set()
+        self.adjust_setting = None
+        self.settings_requests = set()
         self.lock = None
         self.stopping = False
         self.seq = 0
@@ -394,6 +397,11 @@ class Supervisor:
                         fatal = msg.get("reason")
                         if fatal not in FATAL:
                             fatal = None
+                    elif kind == "settings_request":
+                        # Reload responses arrive on this same monitor. Keep pumping it.
+                        task = asyncio.create_task(respond(self, cid, child, msg))
+                        self.settings_requests.add(task)
+                        task.add_done_callback(self.settings_requests.discard)
                     elif kind == "response":
                         pending = self.requests.get((cid, msg.get("id")))
                         if pending and not pending.done():
@@ -962,6 +970,8 @@ class Supervisor:
         await asyncio.gather(
             *self.monitors.values(), *([self.ticker] if self.ticker else []), return_exceptions=True
         )
+        if self.settings_requests:
+            await asyncio.gather(*tuple(self.settings_requests), return_exceptions=True)
         if self.safety_notifications:
             await asyncio.gather(*tuple(self.safety_notifications), return_exceptions=True)
         if self.finalize:

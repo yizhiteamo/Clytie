@@ -108,6 +108,7 @@
               <h2 id="name"></h2>
               <div class="small muted" id="profile"></div>
               <div id="state"></div>
+              <button id="habits-link" class="link" type="button" hidden></button>
             </div>
           </div>
           <div id="health"></div>
@@ -185,6 +186,13 @@
     <div class="actions"><button id="cancel" class="btn" type="button">取消</button>
       <button class="btn primary" type="submit">确认</button></div>
   </form>
+</dialog>
+<dialog id="habits" aria-labelledby="habits-title">
+  <div class="spread">
+    <h2 id="habits-title"><span class="brush">她能调整的习惯</span></h2>
+    <button class="btn" type="button" id="habits-close">关闭</button>
+  </div>
+  <div id="habits-body"></div>
 </dialog>
 <dialog id="viewer" aria-labelledby="viewer-title">
   <div class="sheet viewer-in">

@@ -103,6 +103,7 @@ async def companion_main(home, cid):
     from clytie.backup.io_channel import IoChannel, pressure_updates
 
     from .heartbeat import Heartbeat
+    from .settings_channel import SettingsChannel
 
     clock = SystemClock()
     protocol = sys.stdout.buffer
@@ -139,6 +140,8 @@ async def companion_main(home, cid):
     if first is None:
         return 0
     runtime = Companion(home, cid, clock)
+    settings_channel = SettingsChannel(emit)
+    runtime.adjust_setting = settings_channel.request
     runtime.forward_safety_trip = lambda trip: emit("safety_belt", **trip)
     runtime.backup_io_client = io_channel.client
     runtime.on_phase = lambda phase: heartbeat.update(phase=phase)
@@ -247,15 +250,20 @@ async def companion_main(home, cid):
                     return 0
             msg = await read_task
             if msg is None:
+                settings_channel.close()
                 await orphan_exit(runtime, clock, protocol)
             kind = msg["type"]
             if kind == "backup_io_reply":
                 continue  # The pipe reader already delivered this to the I/O thread.
+            if kind == "settings_reply":
+                settings_channel.receive(msg)
+                continue
             if kind == "request":
                 task = asyncio.create_task(handle_request(msg))
                 requests.add(task)
                 task.add_done_callback(requests.discard)
             elif kind == "stop" and stopping is None:
+                settings_channel.close()
                 silence.close()
                 heartbeat.update(phase="stopping")
                 stopping = asyncio.create_task(runtime.stop(msg.get("task_mode", "cancel")))
@@ -267,6 +275,7 @@ async def companion_main(home, cid):
                 runtime.escalated.set()
                 runtime.cancel_management()
             elif kind == "session_ending":
+                settings_channel.close()
                 silence.close()
                 runtime.session_ending()
                 runtime.escalated.set()

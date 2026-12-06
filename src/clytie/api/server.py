@@ -19,6 +19,7 @@ ROUTES = [
     ("GET", "/board"),
     ("POST", "/board/dismiss"),
     ("GET", "/companions/<cid>/overview"),
+    ("GET", "/companions/<cid>/self-config"),
     ("GET", "/companions/<cid>/feed/recent"),
     ("GET", webui_assets.ROUTE),
     ("GET", "/companions/<cid>/config/plugins/<pid>"),
