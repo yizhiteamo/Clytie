@@ -28,7 +28,8 @@
   - 前端窗口模式：守护进程照常运行，前端显示"管理接口未启动：<原因码>"，`status` 和健康汇总里有提醒。这时只能通过前端窗口停止。
   - 后台模式（第 6 节）：**拒绝启动**，因为没有接口就无法停止它。
 - 服务就绪后写入 `run/api.json`：`{port, pid, started_at}`，原子替换写入。CLI 通过它找到端口。
-- 所有路径以 `/api/v1/` 开头，请求和响应都是 JSON。响应格式统一：
+- U1a 的 `GET /` 和 `GET /ui/<文件>` 只返回公开的静态页面和资源。两者都检查 Host 和 Origin，文件限制和安全头见 webui-spec §3。
+- 管理接口以 `/api/v1/` 开头，请求和响应都是 JSON。响应格式统一：
   - 成功：`{"ok": true, "result": ...}`；
   - 失败：`{"ok": false, "error": {"code": str, "message": str}}`。`message` 是给人看的固定说明，不包含原文或凭据。
 - 技术实现（HTTP 库、异步框架）由实现者选择并写 ADR，遵守 ADR 0003 的依赖规则。
@@ -86,6 +87,10 @@
 | 方法与路径 | 说明 | 确认 | 口令 |
 |---|---|---|---|
 | `GET /status` | 健康汇总（supervisor-spec §3.2）、静默状态、提醒、未送达通知的计数 | | |
+| `GET /auth/session` | 只接受有效会话 Cookie，返回防伪值 `csrf` 和重新验证的截止时间 `reauth_until`（Unix 秒）。无有效会话或使用通行证时返回 401 | | |
+| `GET /board` | 当前待处理事项和最近 24 小时内的消息（webui-spec §4.6） | | |
+| `POST /board/dismiss` | `{id}`，只能撤下消息 | | |
+| `GET /companions/<cid>/overview` | 人设与形象就绪状态、模型。运行时还返回最近回话时间、当日用量、委托摘要和当日事件 | | |
 | `POST /supervisor/stop` | `{task_mode?}`，安全停止整个守护进程（supervisor-spec §6.2）；先返回已受理，停止在后台进行 | 是 | |
 | `POST /supervisor/escalate` | 等待模式改为取消模式 | | |
 | `POST /supervisor/notify-test` | 通过 `notify.plugins` 发一条固定的测试通知，返回每个通知插件的结果（supervisor-spec §5.5，B10） | | |
@@ -174,10 +179,15 @@ API 拒绝文件路径参数。CLI 最多读取 20 MiB 图片。保存前显示�
 | 方法与路径 | 说明 | 确认 | 口令 |
 |---|---|---|---|
 | `GET /companions/<cid>/plugins` | 插件列表：id、版本、启用状态、启动失败原因码 | | |
+| `GET /companions/<cid>/plugins?detail=1` | 清单、权限状态、能力、服务、配置可编辑性和一层关系。伴侣停止时也可查看 | | |
+| `GET /companions/<cid>/config/plugins/<pid>` | 配置 Schema、各层及生效值、来源、只读原因和最近五次修改。`bindings` 按绑定顺序给出序号、角色、生效值和各项来源，不含账号或账号逻辑名 | | |
+| `POST /companions/<cid>/config/plugins/<pid>/plan` | `{changes, reset}`，路径为相对配置根的 JSON Pointer。校验后返回十分钟有效的计划、差异和生效方式 | | |
+| `POST /companions/<cid>/config/apply` | `{plan_id}`，核对文件版本、留副本、写回、按需热加载并记录结果（webui-spec §8） | | |
 | `POST /companions/<cid>/plugins/plan` | `{op: enable \| disable \| uninstall \| approve, target, restore_cascaded?}`，调用插件宿主的 `plan_*`，返回只读计划。`approve` 列出插件申请、还没确认的需要确认的权限（image-input-spec §6.3，2026-12-02） | | |
 | `POST /companions/<cid>/plugins/apply` | `{plan_id}`，调用宿主的 `apply` | 停用、卸载、确认权限，以及启用带有需要确认的权限的插件时要确认 | 卸载要口令；确认权限在已设置管理口令时要口令 |
 
-- 插件操作要求该伴侣正在运行，否则返回 409，错误码 `companion_not_running`。计划过期时返回宿主的 `PlanStale`（409，`plan_stale`）。
+- 普通插件列表和插件启停、卸载、确认权限要求该伴侣正在运行，否则返回 409，错误码 `companion_not_running`。宿主计划过期时返回 409 `plan_stale`。
+- U1a 的插件详情和配置路由也可在伴侣停止时使用。配置计划过期返回 409 `plan_expired`，文件变更返回 409 `plan_stale`。配置值只进修改记录和配置副本，审计记录插件编号与改动路径。
 - **卸载与其他伴侣**（用户已确认，Issue #56 U4）：卸载是实例级的，由守护进程协调。
   - 其他**运行中**的伴侣仍启用这个插件时，按 plugin-host-spec §2 要求先确认它们的停用计划。
   - 其他**已停止**、但配置中仍启用这个插件的伴侣，不阻止卸载，也不修改它们的配置；卸载计划和确认说明中逐个列出这些伴侣，写明"下次启动时这个插件不会加载"。它们下次启动时，按插件已卸载处理并在 `status` 中提醒。
@@ -214,6 +224,7 @@ API 拒绝文件路径参数。CLI 最多读取 20 MiB 图片。保存前显示�
 | 命令 | 对应 |
 |---|---|
 | `clytie supervisor start [--detach]` | 前端窗口模式（A4.1），或后台模式（第 6.2 节） |
+| `clytie webui open` | 从 `run/api.json` 读取端口，打开本机管理页面。未运行时退出码为 3 |
 | `clytie supervisor stop [--wait-tasks] [--yes]` | `POST /supervisor/stop` |
 | `clytie supervisor status [--json]` | 运行中时调用 `GET /status`，没有运行时读取 `run/health.json`（A4.1 行为） |
 | `clytie supervisor silence on\|off [--yes]` | `POST /silence` |

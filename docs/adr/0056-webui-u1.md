@@ -35,3 +35,9 @@
 - API：新增路由见规格第 7 节；`GET /companions/<cid>/plugins` 和 `GET /companions/<cid>/panels` 的返回值增加字段。
 - 存储：新增 `config-history/changes.jsonl`、`supervisor/board.json`、`run/webui-thumbs/`。
 - 隐私：页面和这些路由都只在本机、需要登录；返回值不含会话编号、平台账号、昵称、聊天原文、记忆和凭据。
+
+## U1a 实现补充（2026-12-06）
+
+页面冒烟使用 pytest 和已有的 aiohttp，通过 Chromium 的 DevTools 协议驱动无界面浏览器。测试只启动临时用户目录中的浏览器和回环服务，使用模拟时钟、虚构数据与假后端。登录、会话和防伪检查走实际 HTTP 服务。浏览器退出后不复用登录态。
+
+测试使用系统已有的 Chrome、Chromium 或 Edge。没有可用浏览器时只跳过浏览器用例，Python 对静态资源、页面结构和安全头的检查仍运行。截图由本机测试按需写到 `.cache/u1a/screenshots/`。不下载浏览器，不新增依赖，不改动 ADR 0003 的锁文件和 CI 安装流程。

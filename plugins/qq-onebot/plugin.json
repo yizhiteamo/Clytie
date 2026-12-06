@@ -66,42 +66,65 @@
     "network"
   ],
   "config": {
+    "x-ui": {"groups": [
+      {"title": "连接", "keys": ["url", "connect_timeout_s", "request_timeout_s", "heartbeat_timeout_s", "reconnect_delays", "queue_limit", "retcode_classes"]},
+      {"title": "收取消息", "keys": ["history", "history_page_size", "inbound_audio", "inbound_media", "max_message_bytes"]},
+      {"title": "发出消息", "keys": ["max_text_chars", "max_images_per_message", "emoji_ids", "react_remove", "media_limits"]}
+    ]},
     "type": "object",
     "properties": {
-      "history": {"type": "boolean", "default": false},
-      "inbound_audio": {"type": "boolean", "default": false},
-      "history_page_size": {"type": "integer", "minimum": 2, "default": 50},
+      "history": {
+        "x-ui": {"label": "补收历史消息", "help": "重连后读取掉线期间错过的消息。"},
+        "type": "boolean", "default": false
+      },
+      "inbound_audio": {
+        "x-ui": {"label": "接收语音", "help": "允许从协议端取得语音，供转写插件使用。"},
+        "type": "boolean", "default": false
+      },
+      "history_page_size": {
+        "x-ui": {"label": "每页历史消息", "help": "每次向协议端请求多少条历史消息。", "unit": "条"},
+        "type": "integer", "minimum": 2, "default": 50
+      },
       "url": {
+        "x-ui": {"label": "连接地址", "help": "同时提供事件和接口调用的 WebSocket 地址。"},
         "type": "string",
         "pattern": "^wss?://",
         "minLength": 6
       },
       "connect_timeout_s": {
+        "x-ui": {"label": "连接超时", "help": "建立连接时最多等多久。", "unit": "秒"},
         "type": "number",
         "exclusiveMinimum": 0,
         "maximum": 60,
         "default": 10
       },
       "request_timeout_s": {
+        "x-ui": {"label": "请求超时", "help": "发出请求后最多等多久收到回应。", "unit": "秒"},
         "type": "number",
         "exclusiveMinimum": 0,
         "maximum": 60,
         "default": 30
       },
       "heartbeat_timeout_s": {
+        "x-ui": {"label": "心跳超时", "help": "超过这段时间没收到心跳就检查连接。", "unit": "秒"},
         "type": "number",
         "exclusiveMinimum": 0,
         "maximum": 3600,
         "default": 60
       },
       "inbound_media": {
+        "x-ui": {"label": "接收媒体", "help": "限制从哪些地方下载收到的媒体。"},
         "type": "object",
         "properties": {
-          "allowed_hosts": {"type": "array", "items": {"type": "string", "minLength": 1}, "default": []}
+          "allowed_hosts": {
+            "x-ui": {"label": "允许下载的主机", "help": "只从列出的 HTTPS 主机取得图片。"},
+            "type": "array", "items": {"type": "string", "minLength": 1}, "default": []
+          }
         },
         "additionalProperties": false
       },
       "reconnect_delays": {
+        "x-ui": {"label": "重连间隔", "help": "断线后依次等待这些秒数再重试。", "unit": "秒"},
         "type": "array",
         "minItems": 1,
         "items": {
@@ -120,27 +143,32 @@
         ]
       },
       "queue_limit": {
+        "x-ui": {"label": "排队上限", "help": "限制同时排队等待处理的事件数。", "unit": "条"},
         "type": "integer",
         "minimum": 1,
         "maximum": 4096,
         "default": 128
       },
       "max_message_bytes": {
+        "x-ui": {"label": "消息大小上限", "help": "限制一条 WebSocket 消息的大小。", "unit": "字节"},
         "type": "integer",
         "minimum": 1
       },
       "max_text_chars": {
+        "x-ui": {"label": "文字长度上限", "help": "限制单条消息的文字长度。", "unit": "字"},
         "type": "integer",
         "minimum": 1,
         "default": 4000
       },
       "max_images_per_message": {
+        "x-ui": {"label": "每条最多图片", "help": "一条消息最多附上几张图片。", "unit": "张"},
         "type": "integer",
         "minimum": 1,
         "maximum": 9,
         "default": 4
       },
       "emoji_ids": {
+        "x-ui": {"label": "任务表情", "help": "把任务状态对应到协议端的表情编号。"},
         "type": "object",
         "properties": {
           "👌": {
@@ -168,6 +196,7 @@
         "default": {}
       },
       "retcode_classes": {
+        "x-ui": {"label": "返回码分类", "help": "标明哪些返回码表示限流或暂时失败。"},
         "type": "object",
         "patternProperties": {
           "^-?[0-9]+$": {
@@ -181,6 +210,7 @@
         "default": {}
       },
       "media_limits": {
+        "x-ui": {"label": "媒体限制", "help": "按媒体类型设置文件大小和格式限制。"},
         "type": "object",
         "properties": {
           "image": {
@@ -268,6 +298,7 @@
         "default": {}
       },
       "react_remove": {
+        "x-ui": {"label": "撤下旧表情", "help": "任务状态变化时，先尝试撤下上一个已发送的表情。"},
         "type": "boolean",
         "default": false
       }

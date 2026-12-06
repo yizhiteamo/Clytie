@@ -1,0 +1,316 @@
+"""插件配置的只读投影和短期计划。只允许修改 Schema 中可编辑的叶子。"""
+
+import asyncio
+import hashlib
+from collections import deque
+from dataclasses import dataclass
+from datetime import timedelta
+from uuid import uuid4
+
+from clytie.config import _default_config, _pointer, deep_merge, load_home, thaw
+from clytie.config.plugin_fields import (
+    editability,
+    fields_for_schema,
+    project,
+    public_schema,
+)
+from clytie.config.plugin_history import read_history
+from clytie.plugin_host.manifests import Manifest
+from clytie.plugin_host.snapshots import atomic_write, canonical, contained, identifier
+
+from .auth import APIError
+from .config_write import config_error_field, proposal_source
+
+GET = "/companions/<cid>/config/plugins/<pid>"
+PLAN = GET + "/plan"
+APPLY = "/companions/<cid>/config/apply"
+ROUTES = {GET, PLAN, APPLY}
+
+
+def _lookup(layers, parts):
+    for source, value in reversed(layers.items()):
+        for key in parts:
+            if not isinstance(value, dict) or key not in value:
+                break
+            value = value[key]
+        else:
+            return source, value
+    return None, None
+
+
+@dataclass
+class _Document:
+    source: bytes
+    digest: str
+    manifest: Manifest
+    layers: dict
+    bindings: list
+    fields: dict
+    editable: bool
+    reason: str | None
+
+
+def _document(home, cid, pid, *, expected=None):
+    from .plugin_details import configured, installed
+
+    identifier(cid)
+    identifier(pid)
+    manifest = installed(home).get(pid)
+    if not manifest:
+        raise APIError("plugin_unavailable", 404)
+    path = contained(home, home / "companions" / cid / "companion.yaml")
+    source = path.read_bytes()
+    instance = contained(home, home / "clytie.local.yaml").read_bytes()
+    digest = hashlib.sha256(
+        b"\0".join((source, instance, canonical(thaw(manifest.data))))
+    ).hexdigest()
+    if expected is not None and digest != expected:
+        raise APIError("plan_stale", 409)
+    report = load_home(home, _companion_source=(cid, source), _instance_source=instance)
+    if cid not in report.plugin_configs:
+        raise APIError("config_invalid")
+    config = thaw(report.plugin_configs[cid]["config"])
+    schema = thaw(manifest.data["config"])
+    defaults, _ = _default_config(schema, manifest.path)
+    layers = {
+        "default": defaults,
+        "instance": thaw(report.instance.get("plugins", {}).get(pid, {}).get("config", {})),
+        "companion": config.get("plugins", {}).get(pid, {}).get("config", {}),
+    }
+    editable, reason = editability(config, pid, configured(config, pid), schema)
+    bound = []
+    if reason == "bound_config":
+        settings = report.plugin_configs[cid]
+        channels = [
+            (item, settings["channels"][index])
+            for index, item in enumerate(config.get("channels", ()))
+            if item["plugin"] == pid
+        ]
+        if channels:
+            role = "channel"
+            units = channels
+        else:
+            role = "model"
+            primary = config.get("model", {})
+            if primary.get("plugin") == pid:
+                units = [(primary, settings["model"])]
+            else:
+                units = [(config["memory"]["recollect"]["model"], settings["recollect_model"])]
+        for index, (item, effective) in enumerate(units, start=1):
+            unit_layers = {**layers, "bound": item.get("config", {})}
+            bound.append(
+                {
+                    "index": index,
+                    "role": role,
+                    "effective": project(schema, thaw(effective or {})),
+                    "sources": {
+                        _pointer(parts): _lookup(unit_layers, parts)[0]
+                        for parts, _, _ in fields_for_schema(schema)
+                    },
+                }
+            )
+        # The general projection describes the primary unit, including its fourth layer.
+        layers["bound"] = units[0][0].get("config", {})
+    fields = {}
+    for parts, why, group in fields_for_schema(schema, inherited=reason):
+        fields[_pointer(parts)] = {
+            "source": _lookup(layers, parts)[0],
+            "editable": not why and not group,
+            "reason": why,
+        }
+    return _Document(source, digest, manifest, layers, bound, fields, editable, reason)
+
+
+def _history(home, cid):
+    path = contained(home, home / "companions" / cid / "config-history/changes.jsonl")
+    if not path.exists():
+        return path, []
+    try:
+        return path, read_history(path.read_bytes())
+    except (OSError, ValueError):
+        raise APIError("config_not_writable") from None
+
+
+def view(home, cid, pid):
+    doc = _document(home, cid, pid)
+    schema = thaw(doc.manifest.data["config"])
+    public = {name: project(schema, values) for name, values in doc.layers.items()}
+    visible = {
+        _pointer(parts) for parts, why, group in fields_for_schema(schema) if not why and not group
+    }
+    _, records = _history(home, cid)
+    history = []
+    for row in reversed(records):
+        if row["plugin_id"] == pid and all(change["path"] in visible for change in row["changes"]):
+            history.append(row)
+            if len(history) == 5:
+                break
+    return {
+        "schema": public_schema(schema),
+        "layers": public,
+        "bindings": doc.bindings,
+        "effective": thaw(deep_merge(*public.values())),
+        "fields": doc.fields,
+        "editable": doc.editable,
+        "reason": doc.reason,
+        "history": history,
+    }
+
+
+def _candidate(home, cid, pid, data, *, actor, check=None, expected=None):
+    doc = _document(home, cid, pid, expected=expected)
+    layers = doc.layers
+    changes, reset = data.get("changes", {}), data.get("reset", [])
+    if (
+        actor not in ("webui", "cli")
+        or data.keys() - {"changes", "reset"}
+        or not isinstance(changes, dict)
+        or not isinstance(reset, list)
+        or not all(isinstance(k, str) for k in reset)
+        or not (changes or reset)
+        or changes.keys() & set(reset)
+        or len(set(reset)) != len(reset)
+    ):
+        raise APIError("invalid_request")
+    edits = []
+    for path in [*changes, *reset]:
+        field = doc.fields.get(path, {})
+        if not field.get("editable"):
+            raise APIError(
+                "config_not_editable",
+                result={
+                    "path": path,
+                    "reason": field.get("reason") or doc.reason or "complex_field",
+                },
+            )
+        parts = [p.replace("~1", "/").replace("~0", "~") for p in path.split("/")[1:]]
+        previous, before = _lookup(layers, parts)
+        target = layers["companion"]
+        for key in parts[:-1]:
+            target = target.setdefault(key, {}) if path in changes else target.get(key, {})
+        if path in changes:
+            target[parts[-1]] = changes[path]
+        else:
+            target.pop(parts[-1], None)
+        current, after = _lookup(layers, parts)
+        edits.append(
+            dict(
+                path=path, before_source=previous, before=before, after_source=current, after=after
+            )
+        )
+    if check:
+        check(actor, cid, pid, edits)
+    candidate = proposal_source(
+        doc.source.decode("utf8"), pid, None, layers["companion"], exact=True
+    )
+    report = load_home(home, _companion_source=(cid, candidate.encode("utf8")))
+    if not report.valid or cid not in report.plugin_configs:
+        raise APIError(
+            "config_invalid",
+            result={"errors": [config_error_field(home, error) for error in report.errors]},
+        )
+    return doc, candidate, edits
+
+
+class PluginConfig:
+    def __init__(self, management):
+        self.api = management
+        self.plans = {}
+        self.expired = deque(maxlen=1024)
+
+    async def plan(self, cid, pid, data, *, actor, check=None):
+        doc, _, edits = await asyncio.to_thread(
+            _candidate, self.api.home, cid, pid, data, actor=actor, check=check
+        )
+        now = self.api.clock.now()
+        for key, plan in list(self.plans.items()):
+            if plan["expires"] <= now:
+                self.expired.append(key)
+                del self.plans[key]
+        plan_id = uuid4().hex
+        self.plans[plan_id] = dict(
+            cid=cid,
+            pid=pid,
+            data=thaw(data),
+            actor=actor,
+            digest=doc.digest,
+            expires=now + timedelta(minutes=10),
+        )
+        effect = (
+            ("hot" if doc.manifest.data.get("hot_reload") else "restart")
+            if self.api.running(cid)
+            else "stopped"
+        )
+        return dict(plan_id=plan_id, changes=edits, effect=effect)
+
+    async def apply(self, cid, data, *, actor, check=None):
+        if set(data) != {"plan_id"} or not isinstance(data["plan_id"], str):
+            raise APIError("invalid_request")
+        plan_id = data["plan_id"]
+        if plan_id in self.expired:
+            raise APIError("plan_expired", 409)
+        plan = self.plans.get(plan_id)
+        if not plan or plan["cid"] != cid or plan["actor"] != actor:
+            raise APIError("plan_stale", 409)
+        del self.plans[plan_id]
+        api = self.api
+        if api.clock.now() >= plan["expires"]:
+            raise APIError("plan_expired", 409)
+        pid = plan["pid"]
+
+        def save():
+            path, records = _history(api.home, cid)
+            doc, candidate, edits = _candidate(
+                api.home, cid, pid, plan["data"], actor=actor, check=check, expected=plan["digest"]
+            )
+
+            def prepare(source):
+                if doc.source != source.encode("utf8"):
+                    raise APIError("plan_stale", 409)
+                return candidate
+
+            api.writer._save(cid, prepare)
+            return path, records, candidate, edits, doc.manifest.data.get("hot_reload", False)
+
+        path, records, candidate, edits, hot = await asyncio.to_thread(save)
+        if not api.running(cid):
+            result = "saved"
+        elif not hot:
+            result = "restart_required"
+        else:
+            try:
+                response = await api.transfer(
+                    cid,
+                    "config/reload",
+                    {"pid": pid, "sha256": hashlib.sha256(candidate.encode("utf8")).hexdigest()},
+                )
+                applied = response.get("outcome") == "applied"
+            except Exception:
+                applied = False
+            result = "applied" if applied else "saved_not_applied"
+            api.svc.board.config_result(cid, pid, result)
+        records.append(
+            dict(
+                at=api.clock.now().isoformat(),
+                actor=actor,
+                plugin_id=pid,
+                plan_id=plan_id,
+                result=result,
+                changes=edits,
+            )
+        )
+
+        def record():
+            content = b"".join(canonical(row) + b"\n" for row in records[-200:])
+            with api.writer._commit():
+                atomic_write(path, content)
+
+        await asyncio.to_thread(record)
+        api.svc.audit.append(
+            "plugin_config",
+            cid,
+            result=result,
+            actor=actor,
+            target={"pid": pid, "paths": [item["path"] for item in edits]},
+        )
+        return {"result": result}

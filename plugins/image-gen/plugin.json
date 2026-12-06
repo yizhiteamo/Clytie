@@ -147,6 +147,7 @@
     "type": "object",
     "properties": {
       "backends": {
+        "x-ui": {"label": "绘图服务", "help": "按使用顺序列出绘图模型、服务地址和凭据引用。"},
         "type": "array",
         "minItems": 1,
         "items": {
@@ -161,6 +162,7 @@
               "minLength": 1
             },
             "api_key_ref": {
+              "x-ui": {"label": "绘图凭据", "help": "由实例配置授权给绘图服务的凭据引用。", "readonly": true},
               "type": "string",
               "minLength": 1
             },
@@ -185,8 +187,12 @@
           "additionalProperties": false
         }
       },
-      "self_references": {"type": "integer", "minimum": 1, "maximum": 4, "default": 2},
+      "self_references": {
+        "x-ui": {"label": "形象参考图数量", "help": "画到她自己时，按顺序取用前几张当前参考图。", "unit": "张"},
+        "type": "integer", "minimum": 1, "maximum": 4, "default": 2
+      },
       "fallback_on_refusal": {
+        "x-ui": {"label": "内容被拒时换服务", "help": "仅当绘图服务拒绝内容时，尝试列表中的下一个服务。"},
         "type": "boolean",
         "default": false
       }

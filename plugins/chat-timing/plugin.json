@@ -47,6 +47,7 @@
     "additionalProperties": false,
     "properties": {
       "judge": {
+        "x-ui": {"label": "接话判断", "help": "选择由模型还是固定规则判断她要不要接话。"},
         "type": "string",
         "enum": [
           "model",
@@ -55,6 +56,7 @@
         "default": "model"
       },
       "activity": {
+        "x-ui": {"label": "接话积极程度", "help": "没有单独设置时，各群都用这个积极程度。"},
         "type": "string",
         "enum": [
           "low",
@@ -64,6 +66,7 @@
         "default": "medium"
       },
       "conversations": {
+        "x-ui": {"label": "各会话的积极程度", "help": "为不同会话单独设置接话的积极程度。", "hidden": true},
         "type": "object",
         "additionalProperties": {
           "type": "string",
@@ -76,6 +79,7 @@
         "default": {}
       },
       "schedule": {
+        "x-ui": {"label": "分时设置", "help": "按实例当地时间调整不同时段的接话积极程度。"},
         "type": "array",
         "items": {
           "type": "object",
@@ -107,127 +111,152 @@
         "default": []
       },
       "tuning": {
+        "x-ui": {"label": "接话节奏", "help": "调整等候消息、接话和暂时休息的时机。"},
         "type": "object",
         "properties": {
           "addressed_quiet": {
+            "x-ui": {"label": "被叫到后等多久", "help": "等对方说完，再一起回复。", "unit": "秒"},
             "type": "number",
             "exclusiveMinimum": 0,
             "default": 3
           },
           "addressed_max": {
+            "x-ui": {"label": "被叫到后最长等待", "help": "收到第一条消息后最多等这么久。", "unit": "秒"},
             "type": "number",
             "exclusiveMinimum": 0,
             "default": 8
           },
           "group_quiet": {
+            "x-ui": {"label": "群聊等待时间", "help": "群里暂时没人再说话时，开始判断是否接话。", "unit": "秒"},
             "type": "number",
             "exclusiveMinimum": 0,
             "default": 5
           },
           "group_max": {
+            "x-ui": {"label": "群聊最长等待", "help": "群里一直有人说话时，最多等这么久。", "unit": "秒"},
             "type": "number",
             "exclusiveMinimum": 0,
             "default": 20
           },
           "judge_interval": {
+            "x-ui": {"label": "判断间隔", "help": "相邻两次判断至少隔这么久。", "unit": "秒"},
             "type": "number",
             "exclusiveMinimum": 0,
             "default": 30
           },
           "follow_up_seconds": {
+            "x-ui": {"label": "接着聊的时长", "help": "发出群回复后，在这段时间内更容易接着聊。", "unit": "秒"},
             "type": "number",
             "exclusiveMinimum": 0,
             "default": 120
           },
           "follow_up_gap_seconds": {
+            "x-ui": {"label": "接着聊的间隔", "help": "接着聊时，两次接话至少隔这么久。", "unit": "秒"},
             "type": "number",
             "exclusiveMinimum": 0,
             "default": 10
           },
           "low_probability": {
+            "x-ui": {"label": "低积极程度", "help": "积极程度为低时，尝试接话的基础概率。", "widget": "slider"},
             "type": "number",
             "minimum": 0,
             "maximum": 1,
             "default": 0.05
           },
           "medium_probability": {
+            "x-ui": {"label": "中积极程度", "help": "积极程度为中时，尝试接话的基础概率。", "widget": "slider"},
             "type": "number",
             "minimum": 0,
             "maximum": 1,
             "default": 0.15
           },
           "high_probability": {
+            "x-ui": {"label": "高积极程度", "help": "积极程度为高时，尝试接话的基础概率。", "widget": "slider"},
             "type": "number",
             "minimum": 0,
             "maximum": 1,
             "default": 0.3
           },
           "question_boost": {
+            "x-ui": {"label": "遇到提问", "help": "群里有人提问时，接话概率乘以这个数。"},
             "type": "number",
             "exclusiveMinimum": 0,
             "default": 2
           },
           "recent_boost": {
+            "x-ui": {"label": "刚聊过天", "help": "她最近参与过聊天时，接话概率乘以这个数。"},
             "type": "number",
             "exclusiveMinimum": 0,
             "default": 1.5
           },
           "recent_seconds": {
+            "x-ui": {"label": "近期发言时长", "help": "回看这段时间，判断她最近有没有参与聊天。", "unit": "秒"},
             "type": "number",
             "exclusiveMinimum": 0,
             "default": 300
           },
           "share_window": {
+            "x-ui": {"label": "发言占比统计时长", "help": "用这段时间内的消息统计她的发言占比。", "unit": "秒"},
             "type": "number",
             "exclusiveMinimum": 0,
             "default": 600
           },
           "half_life": {
+            "x-ui": {"label": "疲劳减半时间", "help": "没有新增疲劳时，经过这么久疲劳值减半。", "unit": "秒"},
             "type": "number",
             "exclusiveMinimum": 0,
             "default": 600
           },
           "fatigue_start": {
+            "x-ui": {"label": "开始减少接话", "help": "疲劳达到这个数值时，开始降低接话频率。"},
             "type": "number",
             "exclusiveMinimum": 0,
             "default": 3
           },
           "fatigue_stop": {
+            "x-ui": {"label": "暂停接话", "help": "疲劳达到这个数值时，暂时不主动接话。"},
             "type": "number",
             "exclusiveMinimum": 0,
             "default": 8
           },
           "low_scale": {
+            "x-ui": {"label": "低积极程度系数", "help": "积极程度为低时，用这个系数调整接话节奏。"},
             "type": "number",
             "exclusiveMinimum": 0,
             "default": 0.67
           },
           "high_scale": {
+            "x-ui": {"label": "高积极程度系数", "help": "积极程度为高时，用这个系数调整接话节奏。"},
             "type": "number",
             "exclusiveMinimum": 0,
             "default": 1.5
           },
           "pair_rounds": {
+            "x-ui": {"label": "两人连续对话轮数", "help": "连续来回达到这个轮数后，减少插话。", "unit": "轮"},
             "type": "integer",
             "exclusiveMinimum": 0,
             "default": 4
           },
           "fast_seconds": {
+            "x-ui": {"label": "快速接话间隔", "help": "间隔短于这个值时，视为快速接话。", "unit": "秒"},
             "type": "number",
             "exclusiveMinimum": 0,
             "default": 5
           },
           "ignore_wait": {
+            "x-ui": {"label": "等回应的时间", "help": "过了这段时间再判断刚才的话有没有人接。", "unit": "秒"},
             "type": "number",
             "exclusiveMinimum": 0,
             "default": 180
           },
           "backoff_start": {
+            "x-ui": {"label": "第一次冷场后等待", "help": "第一次冷场后，等这么久再尝试主动接话。", "unit": "秒"},
             "type": "number",
             "exclusiveMinimum": 0,
             "default": 900
           },
           "backoff_max": {
+            "x-ui": {"label": "冷场后最长等待", "help": "连续冷场时，等待时间最多增加到这么久。", "unit": "秒"},
             "type": "number",
             "exclusiveMinimum": 0,
             "default": 7200

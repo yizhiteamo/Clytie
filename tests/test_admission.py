@@ -241,7 +241,6 @@ async def test_counters_reach_health_and_local_http_without_identifiers(tmp_path
 
     svc, launcher, clock = await make(tmp_path)
     api = Management(svc, None)
-    api.configuration_status = lambda: {"valid": True}
     server = Server(tmp_path, clock, api, Audit(tmp_path, clock), {"port": 0})
     await server.start()
     try:

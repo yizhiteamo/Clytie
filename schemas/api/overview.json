@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["persona", "appearance", "model"],
+  "properties": {
+    "persona": {"type": "boolean"},
+    "appearance": {"type": "boolean"},
+    "model": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["plugin", "name"],
+      "properties": {"plugin": {"type": ["string", "null"]}, "name": {"type": ["string", "null"]}}
+    },
+    "last_reply_at": {"type": ["string", "null"], "format": "date-time"},
+    "usage": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["tool", "label", "used", "limit"],
+        "properties": {
+          "tool": {"type": "string"},
+          "label": {"type": "string"},
+          "used": {"type": "integer", "minimum": 0},
+          "limit": {"type": "integer", "minimum": 1}
+        }
+      }
+    },
+    "recent_tasks": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "tool", "label", "scene", "requester", "status", "started_at", "duration_seconds"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^[a-f0-9]{8}$"},
+          "tool": {"type": "string"},
+          "label": {"type": "string"},
+          "scene": {"enum": ["private", "group", "feed", "proactive"]},
+          "requester": {"enum": ["owner", "member", "self"]},
+          "status": {"enum": ["pending", "running", "ok", "error", "denied", "cancelled", "interrupted"]},
+          "started_at": {"type": "string", "format": "date-time"},
+          "duration_seconds": {"type": "integer", "minimum": 0}
+        }
+      }
+    },
+    "today_events": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["at", "kind", "label"],
+        "properties": {
+          "at": {"type": "string", "format": "date-time"},
+          "kind": {"enum": ["feed", "task"]},
+          "label": {"type": "string"}
+        }
+      }
+    }
+  }
+}

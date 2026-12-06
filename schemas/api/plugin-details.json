@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "array",
+  "items": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "id", "name", "summary", "version", "category", "source", "enabled", "reason",
+      "backup", "permissions", "tools", "services", "hot_reload", "config_editable",
+      "config_reason", "relations"
+    ],
+    "properties": {
+      "id": {"type": "string"},
+      "name": {"type": "string"},
+      "summary": {"type": "string"},
+      "version": {"type": "string"},
+      "category": {"type": "string"},
+      "source": {"enum": ["official", "third_party"]},
+      "enabled": {"type": "boolean"},
+      "reason": {"type": ["string", "null"]},
+      "backup": {
+        "type": ["object", "null"],
+        "required": ["mode", "supported", "reason"],
+        "additionalProperties": false,
+        "properties": {
+          "mode": {"type": "string"},
+          "supported": {"type": "boolean"},
+          "reason": {"type": ["string", "null"]}
+        }
+      },
+      "permissions": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "status"],
+          "properties": {
+            "name": {"type": "string"},
+            "status": {"enum": ["granted", "pending", "disabled", "restart"]}
+          }
+        }
+      },
+      "tools": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "name", "scope"],
+          "properties": {
+            "id": {"type": "string"},
+            "name": {"type": "string"},
+            "scope": {"type": "string"}
+          }
+        }
+      },
+      "services": {"type": "array", "items": {"type": "string"}},
+      "hot_reload": {"type": "boolean"},
+      "config_editable": {"type": "boolean"},
+      "config_reason": {"type": ["string", "null"]},
+      "relations": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["direction", "kind", "id", "name", "enabled", "reason"],
+          "properties": {
+            "direction": {"enum": ["in", "out"]},
+            "kind": {"enum": ["required", "optional", "proactive", "core"]},
+            "id": {"type": ["string", "null"]},
+            "name": {"type": "string"},
+            "enabled": {"type": "boolean"},
+            "reason": {"type": "string"}
+          }
+        }
+      }
+    }
+  }
+}

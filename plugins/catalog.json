@@ -21,6 +21,7 @@
       "conflicts": [],
       "dependencies": {
         "image-gen": {
+          "reason": "用它把分镜和角色参考图画成漫画。",
           "version": ">=0.1,<1"
         }
       },
@@ -201,6 +202,7 @@
       "dependencies": {
         "proactive-chat": {
           "optional": true,
+          "reason": "把突发新闻和每日简报交给它，在私聊里主动分享。",
           "version": ">=0.1,<1"
         }
       },

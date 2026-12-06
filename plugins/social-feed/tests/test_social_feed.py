@@ -122,6 +122,8 @@ async def test_config_rejects_inverted_limits(tmp_path):
     "setting",
     [
         {"min_daily": 4},
+        {"min_daily": 2, "max_daily": 1},
+        {"min_daily": 3, "max_daily": 2},
         {"comic_days_per_week": -1},
         {"comic_days_per_week": 8},
         {"topics": {"comic": ""}},

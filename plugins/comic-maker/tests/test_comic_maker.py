@@ -492,7 +492,9 @@ def test_manifest_tool_constraints_and_confirmation():
     assert (
         page["properties"]["continues"]["type"] == "boolean" and "continues" not in page["required"]
     )
-    assert manifest["config"]["properties"]["max_parallel_pages"] == {
+    parallel = manifest["config"]["properties"]["max_parallel_pages"].copy()
+    assert parallel.pop("x-ui")["unit"] == "页"
+    assert parallel == {
         "type": "integer",
         "minimum": 1,
         "maximum": 4,

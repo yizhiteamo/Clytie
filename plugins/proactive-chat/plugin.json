@@ -23,38 +23,75 @@
     }]
   },
   "config": {
+    "x-ui": {"groups": [
+      {"title": "主动开口", "keys": ["conversation", "topics", "max_openings_per_day", "max_attempts_per_day", "min_gap_minutes", "chatting_minutes"]},
+      {"title": "休息和早安", "keys": ["owner_rest", "companion_rest", "morning_jitter_minutes", "breaking_at_night"]},
+      {"title": "等待和重试", "keys": ["silence_hours", "backoff_minutes", "retry_after_decline_hours"]}
+    ]},
     "type": "object",
     "additionalProperties": false,
     "required": ["conversation"],
     "properties": {
-      "conversation": {"type": "string", "minLength": 1},
-      "breaking_at_night": {"type": "string", "enum": ["off", "always"], "default": "off"},
+      "conversation": {
+        "x-ui": {"label": "主人私聊", "help": "指定她主动开口时使用的主人私聊。", "hidden": true},
+        "type": "string", "minLength": 1
+      },
+      "breaking_at_night": {
+        "x-ui": {"label": "夜间突发新闻", "help": "选择休息时是否也能立即分享突发新闻。"},
+        "type": "string", "enum": ["off", "always"], "default": "off"
+      },
       "silence_hours": {
+        "x-ui": {"label": "多久没聊再开口", "help": "在这个小时范围内随机选择等待时间。", "unit": "小时"},
         "type": "array", "minItems": 2, "maxItems": 2, "default": [2, 3],
         "items": {"type": "number", "minimum": 1, "maximum": 24}
       },
-      "min_gap_minutes": {"type": "integer", "minimum": 5, "maximum": 240, "default": 30},
+      "min_gap_minutes": {
+        "x-ui": {"label": "最短间隔", "help": "两次主动开口至少间隔这么久。", "unit": "分钟"},
+        "type": "integer", "minimum": 5, "maximum": 240, "default": 30
+      },
       "backoff_minutes": {
+        "x-ui": {"label": "未回复时的间隔", "help": "连续没有收到回复时，依次延长下次开口前的等待。", "unit": "分钟"},
         "type": "array", "minItems": 1, "default": [30, 60, 120, 240],
         "items": {"type": "integer", "minimum": 5, "maximum": 1440}
       },
-      "max_openings_per_day": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
-      "max_attempts_per_day": {"type": "integer", "minimum": 1, "maximum": 200, "default": 40},
-      "chatting_minutes": {"type": "integer", "minimum": 1, "maximum": 60, "default": 10},
+      "max_openings_per_day": {
+        "x-ui": {"label": "每天最多开口", "help": "每天主动发起聊天的次数上限。", "unit": "次"},
+        "type": "integer", "minimum": 1, "maximum": 100, "default": 20
+      },
+      "max_attempts_per_day": {
+        "x-ui": {"label": "每天最多尝试", "help": "即使她最终没说话，也算一次尝试。", "unit": "次"},
+        "type": "integer", "minimum": 1, "maximum": 200, "default": 40
+      },
+      "chatting_minutes": {
+        "x-ui": {"label": "正在聊天的时长", "help": "最近这段时间聊过天时，先不主动开口。", "unit": "分钟"},
+        "type": "integer", "minimum": 1, "maximum": 60, "default": 10
+      },
       "retry_after_decline_hours": {
+        "x-ui": {"label": "放弃后再等多久", "help": "她决定暂时不说时，在这个范围内随机选取等待时间。", "unit": "小时"},
         "type": "array", "minItems": 2, "maxItems": 2, "default": [1, 2],
         "items": {"type": "number", "minimum": 0.5, "maximum": 24}
       },
       "owner_rest": {
+        "x-ui": {"label": "主人的休息时间", "help": "休息期间尽量不打扰主人。"},
         "type": "object", "additionalProperties": false,
         "default": {"from": "00:00", "to": "08:00", "active_minutes": 30},
         "properties": {
-          "from": {"type": "string", "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"},
-          "to": {"type": "string", "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"},
-          "active_minutes": {"type": "integer", "minimum": 0, "maximum": 120, "default": 30}
+          "from": {
+            "x-ui": {"label": "开始时间", "widget": "time"},
+            "type": "string", "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"
+          },
+          "to": {
+            "x-ui": {"label": "结束时间", "widget": "time"},
+            "type": "string", "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"
+          },
+          "active_minutes": {
+            "x-ui": {"label": "判断主人是否醒着", "help": "最近这段时间内主人发过言，就视为还醒着。", "unit": "分钟"},
+            "type": "integer", "minimum": 0, "maximum": 120, "default": 30
+          }
         }
       },
       "companion_rest": {
+        "x-ui": {"label": "她的休息时间", "help": "按工作日和休息日分别设置她的作息。"},
         "type": "object", "additionalProperties": false,
         "default": {
           "workday": {"from": "01:00", "to": "09:30"},
@@ -62,23 +99,41 @@
         },
         "properties": {
           "workday": {
+            "x-ui": {"label": "工作日", "help": "工作日按这个时段休息。"},
             "type": "object", "additionalProperties": false,
             "properties": {
-              "from": {"type": "string", "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"},
-              "to": {"type": "string", "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"}
+              "from": {
+                "x-ui": {"label": "开始时间", "widget": "time"},
+                "type": "string", "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"
+              },
+              "to": {
+                "x-ui": {"label": "结束时间", "widget": "time"},
+                "type": "string", "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"
+              }
             }
           },
           "restday": {
+            "x-ui": {"label": "休息日", "help": "休息日按这个时段休息。"},
             "type": "object", "additionalProperties": false,
             "properties": {
-              "from": {"type": "string", "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"},
-              "to": {"type": "string", "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"}
+              "from": {
+                "x-ui": {"label": "开始时间", "widget": "time"},
+                "type": "string", "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"
+              },
+              "to": {
+                "x-ui": {"label": "结束时间", "widget": "time"},
+                "type": "string", "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"
+              }
             }
           }
         }
       },
-      "morning_jitter_minutes": {"type": "integer", "minimum": 0, "maximum": 60, "default": 20},
+      "morning_jitter_minutes": {
+        "x-ui": {"label": "早安时间浮动", "help": "让每天的早安时间稍有变化。", "unit": "分钟"},
+        "type": "integer", "minimum": 0, "maximum": 60, "default": 20
+      },
       "topics": {
+        "x-ui": {"label": "主动聊天话题", "help": "选择早安、久未聊天和节日等开口时机。"},
         "type": "array", "uniqueItems": true, "default": ["good_morning", "long_silence", "festival"],
         "items": {"enum": ["good_morning", "long_silence", "festival"]}
       }

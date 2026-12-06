@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["items"],
+  "properties": {
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "level", "kind", "companion", "text", "since", "action"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
+          "level": {"enum": ["act", "info"]},
+          "kind": {"enum": ["blocked", "restart_stopped", "auth_invalid", "quota_exhausted",
+            "stop_killed", "platform_offline", "safety_belt",
+            "plugin_permission_pending", "applied_not_saved", "saved_not_applied", "undelivered"]},
+          "companion": {"type": ["string", "null"]},
+          "text": {"type": "string"},
+          "since": {"type": "string", "format": "date-time"},
+          "action": {
+            "oneOf": [
+              {"type": "null"},
+              {"type": "object", "additionalProperties": false, "required": ["type"],
+               "properties": {"type": {"const": "restart"}}},
+              {"type": "object", "additionalProperties": false, "required": ["type", "plugin"],
+               "properties": {"type": {"const": "plugin"}, "plugin": {"type": "string"}}},
+              {"type": "object", "additionalProperties": false, "required": ["type", "command"],
+               "properties": {"type": {"const": "cli"}, "command": {"type": "string"}}}
+            ]
+          }
+        },
+        "if": {"properties": {"level": {"const": "info"}}},
+        "then": {"properties": {"action": {"type": "null"}}},
+        "else": {"properties": {"action": {"type": "object"}}}
+      }
+    }
+  }
+}
