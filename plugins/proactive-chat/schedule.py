@@ -6,7 +6,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, time, timedelta
 
 DAY = 24 * 3600
-TOPICS = ("good_morning", "long_silence", "festival")
+TOPICS = ("good_morning", "long_silence", "festival", "whim")
+BUSY_MINUTES = (1, 2, 5, 10)
 OWNER_REST = {"from": "00:00", "to": "08:00", "active_minutes": 30}
 REST = {
     "workday": {"from": "01:00", "to": "09:30"},
@@ -52,6 +53,7 @@ class Opening:
     festivals: list = field(default_factory=list)
     fresh_key: str | None = None
     news_keys: list = field(default_factory=list)
+    whim_index: int | None = None
 
 
 @dataclass
@@ -83,6 +85,10 @@ class State:
     brief_unconfirmed_today: bool = False
     brief_panel: dict | None = None
     opening_panel: list = field(default_factory=list)
+    whim_slots: list = field(default_factory=list)
+    whim_reduced: bool = False
+    busy_step: int = 0
+    busy_until: float = 0
 
 
 class Schedule:
@@ -90,6 +96,8 @@ class Schedule:
         self.config, self.random, self.tz = config, random, tz
         self.calendar = Calendar(directory)
         self.topics = config.get("topics", TOPICS)
+        self.whim_count = config.get("whim_per_day", 5) if "whim" in self.topics else 0
+        self.gap = config.get("min_gap_minutes", 30)
         self.silence = config.get("silence_hours", (2, 3))
         self.retry = config.get("retry_after_decline_hours", (1, 2))
         self.backoff = config.get("backoff_minutes", (30, 60, 120, 240))
@@ -134,6 +142,13 @@ class Schedule:
         stamp = now.timestamp()
         s = self.state
         self.abandon_submission(now)
+        if saved and "whim_slots" not in saved and saved.get("day") == s.day:
+            # 升级前没有计划，不为已经过去的时刻补记面板记录。
+            self.plan_whims(self.date(stamp))
+            s.whim_slots = [slot for slot in s.whim_slots if slot["at"] >= stamp]
+        for slot in s.whim_slots:
+            if slot["state"] == "planned" and (not self.whim_count or slot["at"] < stamp):
+                slot["state"] = "expired"
         if s.silence_at <= stamp:
             s.silence_at = stamp + self.hours(self.silence)
         if self.rest_end(s.morning_at, owner=True) < stamp:
@@ -145,7 +160,13 @@ class Schedule:
         day = now.astimezone(self.tz).date()
         s = self.state
         if s.day >= day.isoformat():
-            return False
+            changed = False
+            stamp = now.timestamp()
+            for slot in s.whim_slots:
+                if slot["state"] == "planned" and stamp >= slot["end"]:
+                    slot["state"] = "expired"
+                    changed = True
+            return changed
         s.day = day.isoformat()
         s.openings = s.unconfirmed_openings = s.attempts = s.declines = 0
         s.morning_done = False
@@ -164,7 +185,48 @@ class Schedule:
         s.festival_at = self.at(day, "10:00") + self.random.randint(0, 600) * 60
         if any(row["tier"] == "brief" and not row.get("closed") for row in s.news.values()):
             s.brief_delay_minutes = self.random.randint(30, 90)
+        self.plan_whims(day)
         return True
+
+    def plan_whims(self, day):
+        s = self.state
+        s.whim_slots = []
+        s.whim_reduced = False
+        if not self.whim_count:
+            return
+        start = self.at(day, "00:00")
+        end = self.at(day + timedelta(days=1), "00:00")
+        # 跨夜休息沿用前一天的结束时间。当天凌晨才开始休息的，等睡醒再排。
+        for previous, today in (
+            (self.owner, self.owner),
+            (self.period(day - timedelta(days=1)), self.period(day)),
+        ):
+            if previous["from"] > previous["to"]:
+                start = max(start, self.at(day, previous["to"]))
+            if today["from"] < today["to"]:
+                start = max(start, self.at(day, today["to"]))
+            elif today["from"] > today["to"]:
+                end = min(end, self.at(day, today["from"]))
+
+        minutes = max(0, int((end - start) // 60))
+        count = min(self.whim_count, (minutes + self.gap - 1) // self.gap)
+        s.whim_reduced = count < self.whim_count
+        # 先扣掉每对相邻点之间必须空出的分钟，抽取不重复的分钟后再按序加回。
+        choices = range(minutes - (count - 1) * (self.gap - 1))
+        offsets = sorted(self.random.sample(choices, count))
+        times = [start + (offset + i * (self.gap - 1)) * 60 for i, offset in enumerate(offsets)]
+        s.whim_slots = [
+            {"at": at, "end": until, "state": "planned"}
+            for at, until in zip(times, times[1:] + [end])
+        ]
+
+    def submission_result(self, status, now):
+        s = self.state
+        if status == "busy":
+            s.busy_until = now.timestamp() + BUSY_MINUTES[s.busy_step] * 60
+            s.busy_step = min(s.busy_step + 1, len(BUSY_MINUTES) - 1)
+        else:
+            s.busy_until = s.busy_step = 0
 
     def dump(self):
         return asdict(self.state)
@@ -250,6 +312,7 @@ class Schedule:
 
     def waits(self, stamp, reason):
         s = self.state
+        yield "busy", s.busy_until
         yield "companion_rest", self.rest_end(stamp)
         if s.last_chat is None or stamp - s.last_chat > self.owner["active_minutes"] * 60:
             yield "owner_rest", self.rest_end(stamp, owner=True)
@@ -260,7 +323,7 @@ class Schedule:
                 wait = self.backoff[min(s.unanswered, len(self.backoff)) - 1]
                 yield f"unanswered_{wait}", s.last_opening + wait * 60
             if reason != "fresh":
-                yield "minimum_gap", s.last_opening + self.config.get("min_gap_minutes", 30) * 60
+                yield "minimum_gap", s.last_opening + self.gap * 60
         if reason in s.retries:
             retry = s.retries[reason]
             yield retry["cause"], retry["at"]
@@ -302,7 +365,7 @@ class Schedule:
             yield Opening("good_morning", names), s.morning_at, until + 60
             greeting_due = s.morning_at
             festival_due = max(festival_due, until + 60)
-            if now.timestamp() >= wake - self.config.get("min_gap_minutes", 30) * 60:
+            if now.timestamp() >= wake - self.gap * 60:
                 silence_due = max(silence_due, s.morning_at)
         stamp = now.timestamp()
         brief_due = min(
@@ -326,17 +389,22 @@ class Schedule:
             yield Opening("festival", names), festival_due, self.at(day, "20:00") + 1
         if "long_silence" in self.topics:
             yield Opening("long_silence"), silence_due, float("inf")
+        for index, slot in enumerate(s.whim_slots):
+            if slot["state"] == "planned":
+                yield Opening("whim", whim_index=index), max(greeting_due, slot["at"]), slot["end"]
 
     def next_topic(self, now):
         self.refresh(now)
         stamp = now.timestamp()
+        if stamp < self.state.busy_until:
+            return None
         breaking = self.news_keys("breaking", stamp)
         if breaking and not self.state.pending and self.state.submitting is None:
             if self.breaking_ready(now):
                 return Opening("news_breaking", news_keys=breaking)
         if self.quota():
             for opening, due, end in self.candidates(now):
-                if self.ready_at(max(due, stamp), opening.reason) <= stamp < end:
+                if due <= stamp < end and self.ready_at(stamp, opening.reason) <= stamp:
                     return opening
         return None
 
@@ -402,6 +470,8 @@ class Schedule:
             s.festivals_done.extend(opening["festivals"])
             if opening["reason"] == "good_morning":
                 s.morning_done = True
+            if opening["reason"] == "whim":
+                s.whim_slots[opening["whim_index"]]["state"] = "expired"
             if opening["reason"] == "news_brief":
                 s.brief_unconfirmed_today = True
                 if s.brief_panel:
@@ -419,6 +489,8 @@ class Schedule:
         s.retries.pop(opening.reason, None)
         if opening.reason == "good_morning":
             s.morning_done = True
+        elif opening.reason == "whim":
+            s.whim_slots[opening.whim_index]["state"] = "pending"
         elif opening.reason == "long_silence":
             s.silence_at = now.timestamp() + self.hours(self.silence)
         if opening.fresh_key:
@@ -435,7 +507,7 @@ class Schedule:
             s.openings += 1
             if opening["reason"] == "news_brief":
                 s.brief_sent_today = True
-            elif confirmed:
+            elif confirmed and opening["reason"] != "whim":
                 s.opening_panel.append(
                     {
                         "at": now.astimezone(self.tz).strftime("%H:%M"),
@@ -464,8 +536,8 @@ class Schedule:
             if reason == "news_brief":
                 s.retries[reason] = {"at": due, "cause": cause}
             return
-        # 新鲜事以各自的去重键区分，同一件事已经消耗。其他话题独立重试。
-        if reason == "fresh":
+        # 新鲜事的去重键和“想起来就说”的时间点都只使用一次。
+        if reason in {"fresh", "whim"}:
             return
         s.retries[reason] = {"at": due, "cause": cause}
         if reason == "good_morning" and opening["day"] == s.day:
@@ -483,7 +555,8 @@ class Schedule:
             return False
         if self.date(now.timestamp()).isoformat() == s.day:
             s.declines += 1
-        self.retry_at(opening, now.timestamp() + self.hours(self.retry), "after_decline")
+        if opening["reason"] != "whim":
+            self.retry_at(opening, now.timestamp() + self.hours(self.retry), "after_decline")
         return True
 
     def resolve(self, trace, outcome, now):
@@ -493,6 +566,9 @@ class Schedule:
             return False
         if opening["reason"] == "news_brief" and opening["day"] == s.day and s.brief_panel:
             s.brief_panel["state"] = "done" if outcome.status in {"sent", "unknown"} else "skipped"
+        if opening["reason"] == "whim" and opening["day"] == s.day:
+            slot = s.whim_slots[opening["whim_index"]]
+            slot["state"] = "done" if outcome.status in {"sent", "unknown"} else "skipped"
         if outcome.status in {"sent", "unknown"}:
             return self.sent(trace, outcome.sent_at or now, confirmed=outcome.status == "sent")
         if outcome.status == "declined":
@@ -519,7 +595,7 @@ class Schedule:
         if not self.state.pending:
             for item in self.state.news.values():
                 if item["tier"] == "breaking" and not item.get("closed"):
-                    due = max(stamp, item["due"])
+                    due = max(stamp, item["due"], self.state.busy_until)
                     if not self.breaking_ready(datetime.fromtimestamp(due, self.tz)):
                         due = self.rest_end(due, owner=True)
                     if due < item["expires"]:
