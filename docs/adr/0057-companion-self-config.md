@@ -12,7 +12,7 @@
 1. **本体工具 `core_adjust_setting`**，有 `list`、`change`、`revert` 三种动作。做成本体工具，因为它经过边界判断（只有主人）和本体的改配置服务。
 2. **两道门**：
    - 插件作者在配置 Schema 上标 `x-companion: {adjustable: true}`，表示这一项适合她改（SDK 0.35）；
-   - 主人在伴侣配置的 `self_config.allow` 中逐项开放，可以收窄范围，可以标 `ask_first`。默认一项都不开。
+   - 主人在伴侣配置的 `self_config.allow` 中逐项开放，可以收窄范围，可以标 `ask_first`。默认一项都不开。平时在 WebUI 的配置表单中设置：只有标了 `x-companion` 的项出现"让她自己调整"，其他项不变；总览汇总开放的项和她最近的修改（用户 2026-12-06 确认）。
 3. **只能改插件配置中的简单叶子**：数字、布尔、枚举、时刻、固定长度的数字数组。人设、模型、平台、凭据、准入、边界、`tool_scopes`、`proactive.tools`、插件启停和权限、`self_config` 本身都不能改。
 4. **规则**：自己起意只在主人私聊、每天有次数、同一项有间隔、主人亲自定的值一段时间内不能自己改掉；主人让她改只核实说话人是主人。
 5. **记录**：修改记录的 `actor` 为 `companion`，新增可选的 `requested_by` 和 `reason`。告示牌每次加一条通知，WebUI 显示"她改的"并能改回。
@@ -30,5 +30,6 @@
 - 公共契约：SDK 0.35 新增 Schema 关键字 `x-companion`，可选，旧插件不受影响。
 - 配置：伴侣配置新增可选的 `self_config` 一节，没有时功能关闭。
 - 存储：`changes.jsonl` 增加两个可选字段，旧记录照常读取。
-- API：`GET /companions/<cid>/config/plugins/<pid>` 的返回值增加开放范围和修改记录的新字段。
+- API：计划请求增加可选的 `self_config`；`GET /companions/<cid>/config/plugins/<pid>` 的返回值增加可开放的项、开放范围和修改记录的新字段；新增 `GET /companions/<cid>/self-config`。
+- 改配置服务：除了 `plugins.<pid>.config`，还写伴侣配置中的 `self_config.allow.<pid>`。
 - 隐私：她给的理由只存在修改记录中，不进日志、审计和告示牌；工具返回值不含其他配置和凭据。
