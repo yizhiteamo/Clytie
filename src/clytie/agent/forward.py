@@ -39,7 +39,7 @@ def render_forward(part, zone, render_plain):
         newline = "\n" + indent
         write(f"{indent}[聊天记录{count}]")
         for row in forward.messages:
-            stamp = row.sent_at.astimezone(zone).strftime("（%m-%d %H:%M）") if row.sent_at else ""
+            stamp = f"（{row.sent_at.astimezone(zone):%m-%d %H:%M}）" if row.sent_at else ""
             name = (row.sender_name or "某人").replace("\n", newline)
             write(f"{newline}{name}{stamp}：")
             for index, child in enumerate(row.parts):
