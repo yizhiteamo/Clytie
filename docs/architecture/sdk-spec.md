@@ -316,7 +316,7 @@ async execute(plan: Plan, inv: Invocation, cancel) -> ToolResult
 | `cli_command` | 清单声明 `{name, help, args: JSON Schema}`；`async run(args: dict, api: ApiClient) -> int`（只能通过 API 操作）。SDK 0.15 起确认由本体负责，见下方说明（Issue #137） |
 | `smoke_driver`（SDK 0.13） | 平台插件在 `contributes.smoke_driver.factory` 声明工厂。冒烟 CLI 用注入的时钟构造测试方驱动；伴侣启动不装配此扩展点。 |
 | `api_route` | 清单声明 `{method, path}`，路径固定在 `/plugins/<id>/` 下；实际挂载 `/api/v1/companions/<cid>/plugins/<pid>/`；非 GET 必须声明 `audit: true`；handler 与边界见 §7.3 |
-| `webui_panel` | 声明式：`{id, title, kind: kv|table|text, data_route}`，不允许插件自带脚本 |
+| `webui_panel` | 声明式：`{id, title, kind, data_route, placement?}`，不允许插件自带脚本。`kind` 原有 `kv`、`table`、`text`，SDK 0.34 新增 `gallery`、`cards`、`schedule`；`placement` 和各种 `kind` 的数据格式见 webui-spec §9.2 |
 
 冒烟驱动契约位于 `clytie.sdk.smoke`。本体按测试会话的 `channel` 解析目标，核对其与
 `driver.plugin` 一致。CLI 只把 `driver.config` 和本次测试凭据读取能力交给

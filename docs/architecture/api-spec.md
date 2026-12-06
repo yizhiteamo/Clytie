@@ -204,7 +204,7 @@ API 拒绝文件路径参数。CLI 最多读取 20 MiB 图片。保存前显示�
 - 登录、防伪、确认的规则与本体路由相同。非 GET 路由必须在清单中声明 `audit: true`，宿主写审计。SDK 0.20 起，路由可以在清单中声明 `confirm: true` 和可选的 `admin_password: true`，宿主按第 2.3 节执行；没有声明的路由仍然不能作为"确认"或"口令"级操作使用（comic-spec §8.4）。
 - 插件导入大文件走本体的临时上传区：`POST /companions/<cid>/uploads`、`PUT .../uploads/<id>/<序号>`、`POST .../uploads/<id>/complete`，每块最多 768 KiB 原始字节，上传编号 10 分钟有效，只交给声明了 `uploads` 的指定插件（comic-spec §8.4）。
 - 伴侣没有运行，或者插件没有启用时，返回 404，错误码 `plugin_unavailable`。
-- `webui_panels` 的 `data_route` 必须是同一个插件的 GET 路由（现有校验）。A4.2 提供 `GET /companions/<cid>/panels`，返回声明了的面板列表；页面的渲染在阶段三实现。
+- `webui_panels` 的 `data_route` 必须是同一个插件的 GET 路由（现有校验）。A4.2 提供 `GET /companions/<cid>/panels`，返回声明了的面板列表；页面的渲染在阶段三实现。U1 增加面板的 `placement` 和三种新的 `kind`，数据格式由宿主校验（webui-spec §9.2）。
 - **插件的 CLI 命令**：`cli_commands` 挂在 `clytie plugin <pid> <命令名>` 之下。只允许加载至少在一个伴侣配置中启用、且没有被卸载的插件（用户已确认，Issue #56 U3）；其他插件的命令不出现在帮助中，调用时以退出码 2 报"插件未启用"。CLI 进程加载插件的清单和模块，只把绑定了 CLI 通行证的 `ApiClient` 交给 `run`，不提供 `ctx`。插件只能通过 API 做事。
 
 ## 6. CLI
@@ -331,7 +331,7 @@ API 拒绝文件路径参数。CLI 最多读取 20 MiB 图片。保存前显示�
 ## 12. 不在 A4.2 范围
 
 - 完整备份系统、保留策略、副本目录、日志轮转、导出密钥（A4.3）；本里程碑仅实现第 4.3a 节管理操作必需的中断核验与恢复。
-- WebUI 页面本身、托盘图标（阶段三）。
+- WebUI 页面本身、托盘图标（阶段三）。U1 精简版的页面、新增路由和改配置服务见 `webui-spec.md`。
 - 局域网或手机访问（不在计划内）。
 
 ## A4.3 备份管理与维护模式（待实现）

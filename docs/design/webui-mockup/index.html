@@ -1,0 +1,947 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clytie WebUI 样稿 · 水彩羊皮纸（假数据）</title>
+<style>
+:root{
+  /* 羊皮纸与墨色 */
+  --parch:#EBDDBC; --parch-light:#F8EFD9; --parch-edge:#CFB78A;
+  --ink:#3A281B; --ink-2:#5A422E; --muted:#6B543E;
+  /* 水彩颜料：每一类用一种颜色，都要和墨色字有足够对比 */
+  --indigo:#3F5F8C; --indigo-wash:rgba(92,128,176,.30);
+  --rose:#A4484A;   --rose-wash:rgba(199,107,107,.28);
+  --leaf:#3F6B3A;   --leaf-wash:rgba(110,154,98,.30);
+  --ochre:#8A5E12;  --ochre-wash:rgba(215,166,74,.34);
+  --plum:#6A4A78;   --plum-wash:rgba(140,106,160,.26);
+  --hand:"LXGW WenKai","LXGW WenKai Screen","霞鹜文楷","KaiTi","STKaiti","楷体",serif;
+  --sans:"LXGW WenKai Screen","Microsoft YaHei UI","Microsoft YaHei","PingFang SC","Noto Sans SC",sans-serif;
+  --mono:"Cascadia Mono",Consolas,ui-monospace,monospace;
+}
+*{box-sizing:border-box}
+html{background:var(--parch)}
+body{margin:0;font-family:var(--sans);color:var(--ink);font-size:15.5px;line-height:1.7;min-height:100vh;position:relative;overflow-x:hidden;
+  background:
+    radial-gradient(ellipse at 50% 40%, transparent 55%, rgba(120,80,30,.22) 100%),
+    var(--parch)}
+/* 纸的纤维和颗粒 */
+body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;opacity:.55;mix-blend-mode:multiply;
+  background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='300' height='300'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 .45  0 0 0 0 .33  0 0 0 0 .18  0 0 0 .55 0'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>")}
+/* 大块的水彩晕染，边缘用位移滤镜弄得不规则 */
+.bloom{position:fixed;pointer-events:none;z-index:0;border-radius:50%;filter:url(#bleed) blur(2px)}
+.b1{width:520px;height:420px;top:-120px;right:-80px;background:radial-gradient(circle at 45% 45%,rgba(92,128,176,.42),rgba(92,128,176,.12) 60%,transparent 72%)}
+.b2{width:560px;height:460px;bottom:-160px;left:-140px;background:radial-gradient(circle at 50% 50%,rgba(199,107,107,.36),rgba(199,107,107,.10) 60%,transparent 72%)}
+.b3{width:380px;height:320px;top:38%;left:58%;background:radial-gradient(circle,rgba(110,154,98,.26),transparent 70%)}
+.b4{width:300px;height:260px;top:12%;left:-90px;background:radial-gradient(circle,rgba(215,166,74,.34),transparent 70%)}
+#login-root,#app{position:relative;z-index:1}
+
+a{color:var(--indigo);text-decoration-thickness:1px;text-underline-offset:3px}a:hover{color:#2C466B}
+h1,h2,h3{font-family:var(--hand);font-weight:700;margin:0;color:var(--ink);letter-spacing:.5px}
+/* 标题下的笔刷线 */
+.brush{position:relative;display:inline-block;z-index:0}
+.brush::after{content:"";position:absolute;left:-6px;right:-10px;bottom:2px;height:.5em;z-index:-1;border-radius:40% 60% 55% 45%;filter:url(#rough);
+  background:linear-gradient(90deg,var(--w,var(--ochre-wash)),rgba(255,255,255,0) 105%)}
+
+/* 纸片：底层单独画，加毛边滤镜，文字不受滤镜影响 */
+.sheet{position:relative;padding:22px 26px;isolation:isolate}
+.sheet::before{content:"";position:absolute;inset:0;z-index:-1;filter:url(#deckle);
+  background:linear-gradient(160deg,rgba(255,252,242,.95),var(--parch-light) 60%,#F2E4C6);
+  border:1.5px solid rgba(86,64,45,.55);border-radius:6px;box-shadow:2px 3px 0 rgba(86,64,45,.12),0 10px 24px -16px rgba(60,35,10,.6)}
+.tilt-l{transform:rotate(-.35deg)}.tilt-r{transform:rotate(.3deg)}
+/* 纸胶带 */
+.tape{position:absolute;top:-11px;width:92px;height:24px;z-index:2;opacity:.85;filter:url(#rough);
+  background:repeating-linear-gradient(90deg,rgba(255,255,255,.25) 0 6px,transparent 6px 12px),var(--tc,rgba(199,107,107,.55))}
+.tape.l{left:28px;transform:rotate(-4deg)}.tape.r{right:30px;transform:rotate(3deg)}
+
+/* 颜料按钮 */
+.btn{font:inherit;font-family:var(--hand);font-size:16px;font-weight:700;cursor:pointer;position:relative;isolation:isolate;border:0;background:none;color:var(--ink);
+  padding:10px 20px;min-height:44px;display:inline-flex;align-items:center;justify-content:center;text-decoration:none}
+.btn::before{content:"";position:absolute;inset:0;z-index:-1;filter:url(#rough);border-radius:14px 10px 16px 9px;
+  background:var(--bw,rgba(215,166,74,.38));border:1.5px solid rgba(86,64,45,.6)}
+.btn:hover::before{background:var(--bh,rgba(215,166,74,.55))}
+.btn:focus-visible{outline:2px dashed var(--indigo);outline-offset:4px}
+.btn.primary{color:#FFF9EC;--bw:#3F5F8C;--bh:#344F75}
+.btn.danger{--bw:rgba(199,107,107,.42);--bh:rgba(199,107,107,.6)}
+
+/* 状态印记 */
+.stamp{display:inline-flex;align-items:center;gap:6px;padding:1px 12px;font-size:13.5px;white-space:nowrap;position:relative;isolation:isolate;font-weight:500}
+.stamp::before{content:"";position:absolute;inset:0;z-index:-1;border-radius:50% 45% 55% 48%;filter:url(#rough);background:var(--sw)}
+.s-leaf{--sw:var(--leaf-wash);color:#2C4D28}.s-rose{--sw:var(--rose-wash);color:#7A2F31}.s-ochre{--sw:var(--ochre-wash);color:#6A4508}
+.s-indigo{--sw:var(--indigo-wash);color:#2C466B}.s-plum{--sw:var(--plum-wash);color:#4F3359}.s-ink{--sw:rgba(86,64,45,.16);color:var(--ink-2)}
+.dot{width:10px;height:10px;border-radius:50% 40% 55% 45%;background:currentColor;opacity:.85}
+
+.muted{color:var(--muted)}.small{font-size:13.5px}.mono{font-family:var(--mono);font-size:13px}
+.field{font:inherit;color:var(--ink);background:rgba(255,251,240,.85);border:0;border-bottom:2px solid rgba(86,64,45,.55);border-radius:4px 4px 0 0;padding:8px 10px;min-height:44px;width:100%}
+.field:focus{outline:none;border-bottom-color:var(--indigo);background:#FFFBF0}
+/* 画框：配图和漫画页的占位 */
+.wash{position:relative;display:flex;align-items:flex-end;padding:8px;font-size:12.5px;color:var(--ink-2);font-family:var(--hand);isolation:isolate}
+.wash::before{content:"";position:absolute;inset:0;z-index:-1;filter:url(#deckle);border:1.5px solid rgba(86,64,45,.5);
+  background:radial-gradient(ellipse at 70% 30%,var(--a,rgba(92,128,176,.45)),transparent 60%),radial-gradient(ellipse at 25% 75%,var(--b,rgba(215,166,74,.5)),transparent 58%),#F6EBD2}
+
+/* 页头：书签式导航 */
+header.top{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:14px;padding:20px 40px 0;position:relative}
+header.top::after{content:"";position:absolute;left:24px;right:24px;bottom:0;height:3px;filter:url(#rough);background:rgba(86,64,45,.45);border-radius:2px}
+.brand{display:flex;align-items:center;gap:12px;font-family:var(--hand);font-weight:700;font-size:30px;padding-bottom:12px}
+nav.main{display:flex;gap:6px;flex-wrap:wrap;align-items:flex-end}
+nav.main a{position:relative;isolation:isolate;text-decoration:none;color:var(--ink-2);font-family:var(--hand);font-size:18px;font-weight:700;
+  padding:10px 20px 8px;min-height:44px;display:inline-flex;align-items:center}
+nav.main a::before{content:"";position:absolute;inset:4px 0 0;z-index:-1;filter:url(#rough);border-radius:10px 12px 0 0;
+  border:1.5px solid rgba(86,64,45,.45);border-bottom:0;background:var(--nw);opacity:.55}
+nav.main a[data-page=overview]{--nw:var(--ochre-wash)}nav.main a[data-page=plugins]{--nw:var(--indigo-wash)}nav.main a[data-page=works]{--nw:var(--rose-wash)}
+nav.main a:hover::before{opacity:.85}
+nav.main a[aria-current=page]{color:var(--ink);padding-top:14px}
+nav.main a[aria-current=page]::before{inset:0;opacity:1}
+.tools{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding-bottom:12px}
+
+main{max-width:1200px;margin:0 auto;padding:34px 40px 64px;display:flex;flex-direction:column;gap:28px}
+.row{display:flex;flex-wrap:wrap;gap:28px}
+.stat{position:relative;isolation:isolate;padding:10px 14px}
+.stat::before{content:"";position:absolute;inset:0;z-index:-1;filter:url(#rough);border-radius:12px 16px 10px 14px;background:var(--sw,rgba(215,166,74,.18))}
+.big{font-family:var(--hand);font-size:38px;font-weight:700;line-height:1.15}
+.banner{margin:22px 40px 0;padding:14px 22px;display:flex;align-items:center;gap:12px;font-family:var(--hand);font-size:18px;font-weight:700;color:#FFF6EA;position:relative;isolation:isolate}
+.banner::before{content:"";position:absolute;inset:0;z-index:-1;filter:url(#rough);background:#8E3B3D;border-radius:8px 14px 10px 12px}
+.plugin{font:inherit;text-align:left;cursor:pointer;width:100%;border:0;background:none;padding:12px 14px;min-height:44px;color:var(--ink);position:relative;isolation:isolate}
+.plugin::before{content:"";position:absolute;inset:2px;z-index:-1;filter:url(#rough);border-radius:10px;background:transparent}
+.plugin:hover::before{background:rgba(215,166,74,.16)}
+.plugin[aria-pressed=true]::before{background:var(--indigo-wash);border:1.5px solid rgba(63,95,140,.5)}
+.tab{font:inherit;font-family:var(--hand);font-size:17px;font-weight:700;cursor:pointer;border:0;background:none;color:var(--ink-2);padding:8px 18px;min-height:44px;position:relative;isolation:isolate}
+.tab::before{content:"";position:absolute;inset:0;z-index:-1;filter:url(#rough);border-radius:50% 45% 55% 48%/60% 50% 55% 45%;border:1.5px solid rgba(86,64,45,.4);background:rgba(255,250,236,.6)}
+.tab[aria-selected=true]{color:#FFF9EC}.tab[aria-selected=true]::before{background:var(--rose);border-color:var(--rose)}
+.grid-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:26px}
+table{width:100%;border-collapse:collapse;min-width:640px}
+th{text-align:left;color:var(--muted);font-weight:500;font-size:13.5px;padding:10px 12px}
+td{padding:14px 12px;border-top:1.5px dashed rgba(86,64,45,.3);vertical-align:top}
+.sr{position:absolute;left:-9999px}
+.note{position:relative;isolation:isolate;padding:12px 18px;font-size:14.5px}
+.note::before{content:"";position:absolute;inset:0;z-index:-1;filter:url(#rough);border-radius:8px 12px 9px 11px;background:var(--nb,rgba(215,166,74,.22));border:1.5px dashed rgba(138,94,18,.55)}
+/* —— 总览页细节 —— */
+.ico{width:22px;height:22px;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.hero{display:flex;flex-wrap:wrap;gap:28px;align-items:flex-end;justify-content:space-between}
+.hero p.lead{margin:10px 0 0;font-size:17px;color:var(--ink-2);max-width:620px}
+.daemon{flex:0 1 340px;padding:16px 20px;display:flex;flex-direction:column;gap:6px;font-size:14px}
+.daemon div{display:flex;align-items:center;gap:10px}
+.portrait{width:118px;height:144px;flex:none;position:relative}
+.portrait .oval{position:absolute;inset:9px;border-radius:50%;overflow:hidden;
+  background:radial-gradient(ellipse 70% 55% at 50% 30%,rgba(255,243,222,.95),transparent 70%),
+    radial-gradient(ellipse 60% 50% at 25% 80%,rgba(199,107,107,.38),transparent 70%),
+    radial-gradient(ellipse 60% 55% at 80% 70%,rgba(92,128,176,.32),transparent 70%),
+    radial-gradient(ellipse 80% 60% at 50% 100%,rgba(215,166,74,.45),transparent 75%),#F3E5C6}
+.portrait .oval svg{position:absolute;left:50%;top:10%;transform:translateX(-50%);width:104%}
+.portrait .ring{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+.health{display:flex;gap:12px;align-items:center;padding:12px 14px;position:relative;isolation:isolate;min-width:0}
+.health::before{content:"";position:absolute;inset:0;z-index:-1;filter:url(#rough);border-radius:12px 16px 10px 14px;background:var(--sw,rgba(215,166,74,.18))}
+.health b{font-family:var(--hand);font-size:19px}
+.health .k{font-size:13px;color:var(--muted);line-height:1.3}
+.switch{display:inline-flex;align-items:center;gap:12px;cursor:pointer;min-height:44px;position:relative}
+.switch input{position:absolute;opacity:0;width:1px;height:1px}
+.switch .track{width:54px;height:30px;position:relative;flex:none}
+.switch .track::before{content:"";position:absolute;inset:0;filter:url(#rough);border-radius:15px;border:1.5px solid rgba(86,64,45,.6);background:rgba(86,64,45,.14);transition:background .2s}
+.switch .knob{position:absolute;top:5px;left:5px;width:20px;height:20px;border-radius:50% 45% 55% 48%;background:#FFF9EC;border:1.5px solid rgba(86,64,45,.65);transition:left .2s}
+.switch input:checked + .track::before{background:rgba(63,107,58,.75)}
+.switch input:checked + .track .knob{left:29px}
+.switch input:focus-visible + .track{outline:2px dashed var(--indigo);outline-offset:4px}
+.gauge{height:12px;position:relative;margin:6px 0 2px}
+.gauge::before{content:"";position:absolute;inset:0;filter:url(#rough);border-radius:8px 5px 7px 4px;background:rgba(86,64,45,.12)}
+.gauge span{position:absolute;left:0;top:0;bottom:0;filter:url(#rough);border-radius:8px 4px 6px 3px;background:var(--g)}
+.tl-wrap{overflow-x:auto;margin:0 -6px}
+.tl{position:relative;height:176px;min-width:680px;margin:0 34px}
+.tl-band{position:absolute;top:68px;height:26px;background:rgba(215,166,74,.32);filter:url(#rough);border-radius:13px}
+.tl-line{position:absolute;left:-20px;right:-20px;top:80px;height:3px;background:rgba(86,64,45,.5);filter:url(#rough)}
+.tl-hour{position:absolute;top:150px;transform:translateX(-50%);font-size:12.5px;color:var(--muted);font-family:var(--mono)}
+.tl-hour::before{content:"";position:absolute;left:50%;top:-66px;height:10px;border-left:1.5px solid rgba(86,64,45,.45)}
+.ev{position:absolute;top:0;bottom:0;width:0}
+.ev-dot{position:absolute;top:73px;left:-9px;width:18px;height:18px;border-radius:50% 45% 55% 48%;background:var(--c);border:1.5px solid rgba(58,40,27,.55)}
+.ev.todo .ev-dot{background:#FFF9EC;border:2px dashed var(--c)}
+.ev-label{position:absolute;left:0;transform:translateX(-50%);white-space:nowrap;font-size:13.5px;text-align:center;line-height:1.35}
+.ev-label b{font-family:var(--hand);font-size:16px;display:block}
+.ev.up .ev-label{bottom:112px}.ev.down .ev-label{top:100px}
+.ev.up::before,.ev.down::before{content:"";position:absolute;left:-1px;border-left:1.5px dashed rgba(86,64,45,.45)}
+.ev.up::before{top:58px;height:14px}.ev.down::before{top:92px;height:8px}
+.ev.todo .ev-label{color:var(--muted)}
+.now{position:absolute;top:22px;height:96px;border-left:2px solid var(--rose)}
+.now span{position:absolute;top:-4px;left:6px;font-size:12.5px;color:var(--rose);font-weight:700;white-space:nowrap}
+.task{display:flex;align-items:center;gap:12px;padding:10px 4px;border-bottom:1.5px dashed rgba(86,64,45,.25)}
+.task:last-child{border-bottom:0}
+.task .ic{width:38px;height:38px;flex:none;display:flex;align-items:center;justify-content:center;position:relative;isolation:isolate;color:var(--ink)}
+.task .ic::before{content:"";position:absolute;inset:0;z-index:-1;border-radius:50% 45% 55% 48%;filter:url(#rough);background:var(--sw)}
+.pulse{animation:pulse 1.6s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.35}}
+.pinned{position:relative}
+.pin{position:absolute;top:-9px;left:50%;width:18px;height:18px;border-radius:50%;background:radial-gradient(circle at 35% 35%,#E7A6A0,#9C3E40);box-shadow:1px 2px 2px rgba(60,30,20,.35);z-index:2}
+.alert{display:flex;gap:12px;align-items:flex-start;padding:8px 0}
+.alert .ico{margin-top:3px}
+footer.foot{max-width:1200px;margin:0 auto;padding:0 40px 36px;font-size:13px;color:var(--muted);display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}
+@media (prefers-reduced-motion:reduce){.pulse{animation:none}}
+.ov-grid{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:28px;align-items:start}
+.ov-main{display:flex;flex-direction:column;gap:28px;min-width:0}
+.ov-side{position:sticky;top:18px;display:flex;flex-direction:column;gap:26px}
+@media (max-width:1040px){.ov-grid{grid-template-columns:minmax(0,1fr)}.ov-side{position:static;order:-1}}
+.board{position:relative;padding:28px 18px 22px;isolation:isolate;color:var(--ink)}
+.board::before{content:"";position:absolute;inset:0;z-index:-1;filter:url(#deckle);border-radius:6px;border:1.5px solid rgba(86,64,45,.6);
+  background:radial-gradient(ellipse at 30% 15%,rgba(255,242,214,.45),transparent 60%),radial-gradient(ellipse at 80% 90%,rgba(140,90,40,.18),transparent 60%),#DBC092;
+  box-shadow:2px 4px 0 rgba(86,64,45,.15),0 14px 26px -16px rgba(60,35,10,.7)}
+.board > .pin{left:calc(50% - 9px)}
+.slip{position:relative;margin-top:18px;padding:16px 16px 14px;isolation:isolate}
+.slip::before{content:"";position:absolute;inset:0;z-index:-1;filter:url(#deckle);background:#FFF9EC;border:1px solid rgba(86,64,45,.45);box-shadow:1px 4px 8px -3px rgba(60,35,10,.45)}
+.slip.act::before{background:linear-gradient(170deg,#FFF1EA,#F7DFD5)}
+.slip::after{content:"";position:absolute;top:-7px;left:calc(50% - 7px);width:14px;height:14px;border-radius:50%;background:radial-gradient(circle at 35% 35%,#9FB6D6,#3F5F8C);box-shadow:1px 2px 2px rgba(60,30,20,.35)}
+.slip.act::after{background:radial-gradient(circle at 35% 35%,#E7A6A0,#9C3E40)}
+.slip-head{display:flex;gap:8px;align-items:center;font-family:var(--hand);font-weight:700;font-size:16.5px}
+.slip p{margin:6px 0 12px;font-size:14.5px;line-height:1.65}
+.ov-side .daemon{flex:none}
+.nav-badge{display:inline-flex;align-items:center;justify-content:center;min-width:20px;height:20px;padding:0 5px;margin-left:6px;border-radius:10px;background:var(--rose);color:#FFF9EC;font:700 12px var(--sans)}
+/* —— 插件页细节 —— */
+.grp-title{font-family:var(--hand);font-weight:700;font-size:15px;color:var(--ink-2);margin:16px 10px 4px;display:flex;align-items:center;gap:10px}
+.grp-title::after{content:"";flex:1;height:2px;background:rgba(86,64,45,.22);filter:url(#rough)}
+.blob-ic{width:36px;height:36px;flex:none;display:flex;align-items:center;justify-content:center;position:relative;isolation:isolate;color:var(--ink)}
+.blob-ic::before{content:"";position:absolute;inset:0;z-index:-1;border-radius:50% 45% 55% 48%;filter:url(#rough);background:var(--sw,var(--ochre-wash))}
+.blob-ic.lg{width:56px;height:56px}.blob-ic.lg .ico{width:28px;height:28px}
+.plugin .in{display:flex;align-items:center;gap:12px}
+.plugin.is-off{opacity:.72}
+.perm-row{display:flex;flex-wrap:wrap;gap:8px;margin-top:6px}
+.gives{display:flex;gap:10px;align-items:flex-start;margin-top:14px;font-size:14.5px;color:var(--ink-2)}
+fieldset.fs{border:0;margin:22px 0 0;padding:18px 0 0;border-top:1.5px dashed rgba(86,64,45,.3);min-width:0}
+fieldset.fs legend{font-family:var(--hand);font-weight:700;font-size:20px;padding:0;margin-bottom:12px;float:left;width:100%}
+.fs-grid{clear:both;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px 30px}
+.fld{display:flex;flex-direction:column;gap:4px;min-width:0}
+.fld .lab{font-family:var(--hand);font-weight:700;font-size:17px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.fld .key{font-family:var(--mono);font-size:12px;color:var(--muted)}
+.fld .hint{font-size:13.5px;color:var(--muted)}
+.fld.dirty .lab::after{content:"已修改";font-family:var(--sans);font-weight:500;font-size:12px;padding:0 8px;border-radius:9px;background:var(--ochre-wash);color:#6A4508}
+.fld.bad .lab::after{content:"要改一下";background:var(--rose-wash);color:#7A2F31}
+.err{color:#8E3B3D;font-size:13.5px;font-weight:500}
+.stepper{display:inline-flex;align-items:center;gap:4px}
+.stepper .btn{width:44px;padding:0;font-size:22px;--bw:rgba(255,250,236,.8);--bh:rgba(215,166,74,.35)}
+.stepper output{min-width:58px;text-align:center;font-family:var(--hand);font-size:28px;font-weight:700}
+.week{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.week i{width:22px;height:22px;border-radius:50% 45% 55% 48%;border:1.5px dashed rgba(164,72,74,.6);display:inline-block}
+.week i.on{background:rgba(164,72,74,.6);border-style:solid;border-color:rgba(120,50,50,.7)}
+.savebar{position:sticky;bottom:14px;margin-top:26px;padding:12px 16px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;isolation:isolate;z-index:3}
+.savebar::before{content:"";position:absolute;inset:0;z-index:-1;filter:url(#rough);border-radius:10px 14px 9px 12px;background:rgba(255,249,236,.97);border:1.5px dashed rgba(138,94,18,.6);box-shadow:0 8px 18px -10px rgba(60,35,10,.55)}
+.savebar.clean::before{border-color:rgba(63,107,58,.45)}
+.btn[disabled]{opacity:.45;cursor:not-allowed}
+/* —— 作品页细节 —— */
+.tab .cnt{font-family:var(--sans);font-size:12.5px;font-weight:500;margin-left:6px;opacity:.85}
+.daygroup{display:flex;flex-direction:column;gap:22px}
+.dayhead{font-family:var(--hand);font-weight:700;font-size:22px;display:flex;align-items:center;gap:12px;color:var(--ink-2)}
+.dayhead::after{content:"";flex:1;height:2px;background:rgba(86,64,45,.25);filter:url(#rough)}
+.post{display:grid;grid-template-columns:92px minmax(0,1fr) auto;gap:22px;align-items:start}
+.post .when{font-family:var(--hand);font-size:26px;font-weight:700;line-height:1.1}
+.post .text{font-family:var(--hand);font-size:19.5px;line-height:1.8;margin:0}
+.post .meta{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.thumbs{display:flex;gap:10px}
+.thumb{font:inherit;cursor:zoom-in;border:0;background:none;padding:0;width:88px}
+.thumb .wash{aspect-ratio:2/3;width:100%}
+.thumb:focus-visible{outline:2px dashed var(--indigo);outline-offset:4px}
+.comic{padding:18px;display:flex;flex-direction:column;gap:12px}
+.comic .cover{font:inherit;cursor:zoom-in;border:0;background:none;padding:0;display:grid;grid-template-columns:2fr 1fr;gap:8px}
+.comic .cover .wash{aspect-ratio:auto}
+.comic .cover .side{display:grid;gap:8px}
+.series{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:20px;align-items:center;padding:20px 24px}
+.spine{width:46px;height:96px;position:relative;isolation:isolate;display:flex;align-items:center;justify-content:center;font-family:var(--mono);font-size:13px;color:#FFF9EC;writing-mode:vertical-rl}
+.spine::before{content:"";position:absolute;inset:0;z-index:-1;filter:url(#rough);border-radius:4px 7px 5px 6px;background:var(--c);box-shadow:inset -6px 0 0 rgba(0,0,0,.12)}
+.eps{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:8px}
+.eps i{width:14px;height:14px;border-radius:50% 45% 55% 48%;background:var(--c);opacity:.75;display:inline-block}
+.eps i:last-of-type{outline:2px solid var(--c);outline-offset:2px;opacity:1}
+.card{padding:0 0 18px;display:flex;flex-direction:column}
+.card .face{margin:18px 18px 0;aspect-ratio:4/3;position:relative}
+.card .face .wash{position:absolute;inset:0}
+.card .face .refs{position:absolute;right:10px;top:10px}
+.card .body{padding:12px 20px 0}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.chip{font-size:12.5px;padding:1px 10px;border-radius:10px;border:1.5px solid rgba(86,64,45,.35);color:var(--ink-2);background:rgba(255,250,236,.7)}
+dialog#viewer{border:0;padding:0;background:transparent;width:min(1080px,94vw);max-height:92vh;color:var(--ink)}
+dialog#viewer::backdrop{background:rgba(40,25,12,.55)}
+.viewer-in{padding:26px 28px;max-height:88vh;overflow:auto}
+.viewer-pages{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:18px;margin-top:18px}
+.viewer-pages .wash{aspect-ratio:2/3;font-size:16px}
+@media (max-width:720px){.post{grid-template-columns:1fr}.series{grid-template-columns:1fr}.fs-grid{grid-template-columns:1fr}}
+/* —— 插件之间的关系 —— */
+.rel-sec{margin-top:22px;padding-top:18px;border-top:1.5px dashed rgba(86,64,45,.3)}
+.rel-cols{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px 26px;margin-top:10px}
+.rel-col h3{font-size:17px;margin-bottom:6px;display:flex;align-items:center;gap:8px}
+.rel{display:flex;gap:10px;align-items:flex-start;padding:8px 6px;border-radius:10px;width:100%;text-align:left;font:inherit;color:var(--ink);background:none;border:0;min-height:44px}
+button.rel{cursor:pointer}button.rel:hover{background:rgba(215,166,74,.16)}
+.rel .blob-ic{width:30px;height:30px}.rel .blob-ic .ico{width:18px;height:18px}
+.rel .t{display:block;font-size:13.5px;color:var(--ink-2);line-height:1.45}
+.rk{font-size:12px;font-weight:500;padding:0 8px;border-radius:9px;margin-left:6px;white-space:nowrap}
+.rk-need{background:rgba(58,40,27,.85);color:#FFF9EC}.rk-call{background:var(--indigo-wash);color:#2C466B}
+.rk-hint{background:var(--ochre-wash);color:#6A4508;border:1px dashed rgba(138,94,18,.6)}.rk-core{background:rgba(86,64,45,.14);color:var(--ink-2)}
+.rel-none{font-size:13.5px;color:var(--muted);padding:6px}
+.plugin.related::after{content:attr(data-rel);position:absolute;right:12px;top:6px;font-size:11.5px;color:#6A4508;font-weight:500}
+.plugin.related::before{background:rgba(215,166,74,.12);border:1.5px dashed rgba(138,94,18,.5)}
+/* —— 关系图（选中插件的一层关系） —— */
+.rmap{margin-top:20px;padding:16px 4px 6px;border-top:1.5px dashed rgba(86,64,45,.3)}
+.rmap-grid{position:relative;display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);gap:0 64px;align-items:center;margin-top:10px}
+.rmap-col{display:flex;flex-direction:column;gap:10px;position:relative;z-index:1}
+.rmap-col h3{font-size:15px;color:var(--ink-2);margin:0 0 2px}
+.rmap-col[data-side=by] h3{text-align:right}
+.rmap-me{position:relative;z-index:1;display:flex;flex-direction:column;align-items:center;gap:6px;padding:14px 18px;isolation:isolate;text-align:center}
+.rmap-me::before{content:"";position:absolute;inset:0;z-index:-1;filter:url(#rough);border-radius:50% 45% 55% 48%/55% 50% 50% 45%;background:rgba(255,250,236,.95);border:2px solid rgba(86,64,45,.65)}
+.rmap-me b{font-family:var(--hand);font-size:19px}
+.rnode{display:flex;gap:10px;align-items:flex-start;padding:8px 10px;width:100%;text-align:left;font:inherit;color:var(--ink);border:0;position:relative;isolation:isolate;min-height:44px;background:none}
+.rnode::before{content:"";position:absolute;inset:0;z-index:-1;filter:url(#rough);border-radius:10px 13px 9px 12px;background:rgba(255,250,236,.92);border:1.5px solid rgba(86,64,45,.35)}
+button.rnode{cursor:pointer}button.rnode:hover::before{background:rgba(246,225,200,.95)}
+.rnode .blob-ic{width:30px;height:30px}.rnode .blob-ic .ico{width:18px;height:18px}
+.rnode .t{display:block;font-size:13px;color:var(--ink-2);line-height:1.45}
+.rmap-lines{position:absolute;inset:0;width:100%;height:100%;overflow:visible;z-index:0;pointer-events:none}
+.ln{fill:none;stroke-width:2;stroke-linecap:round}
+.ln-need{stroke:#3A281B}.ln-hint{stroke:#8A5E12;stroke-dasharray:7 6}.ln-core{stroke:#8B7A66;stroke-dasharray:2 5}
+.rmap-none{font-size:13.5px;color:var(--muted);padding:8px 4px}
+.list-tools{display:flex;flex-direction:column;gap:8px;margin:12px 6px 0}
+.list-tools .field{min-height:40px;padding:6px 10px}
+.chip-btn{font:inherit;font-size:13.5px;cursor:pointer;align-self:flex-start;padding:4px 12px;min-height:36px;border-radius:18px;border:1.5px dashed rgba(138,94,18,.6);background:rgba(255,250,236,.7);color:#6A4508}
+.chip-btn[aria-pressed=true]{background:rgba(215,166,74,.4);border-style:solid}
+@media (max-width:860px){.rmap-grid{grid-template-columns:1fr;gap:14px}.rmap-lines{display:none}.rmap-col[data-side=by] h3{text-align:left}}
+/* 关系：默认收起，放在配置之后 */
+.rel-fold{margin-top:26px;padding-top:16px;border-top:1.5px dashed rgba(86,64,45,.3)}
+.rel-fold > summary{cursor:pointer;list-style:none;display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;min-height:44px}
+.rel-fold > summary::-webkit-details-marker{display:none}
+.rel-fold > summary .caret{display:inline-block;transition:transform .2s;font-size:13px;color:var(--ink-2)}
+.rel-fold[open] > summary .caret{transform:rotate(90deg)}
+.rel-fold > summary:focus-visible{outline:2px dashed var(--indigo);outline-offset:4px}
+.rel-fold .rmap{border-top:0;margin-top:4px;padding-top:4px}
+.mini{font-size:13px;padding:1px 10px;border-radius:10px;border:1.5px solid rgba(86,64,45,.3);background:rgba(255,250,236,.8);color:var(--ink-2)}
+.mini.need{border-color:rgba(58,40,27,.7)}.mini.hint{border-style:dashed;border-color:rgba(138,94,18,.6)}.mini.core{border-style:dotted}
+.rnode{padding:6px 10px}
+.rnode .t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rnode > span:last-child{min-width:0;flex:1}
+[hidden]{display:none!important}
+.login-wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:40px 20px}
+@media (max-width:720px){header.top,main{padding-left:18px;padding-right:18px}.banner{margin:16px 18px 0}.tilt-l,.tilt-r{transform:none}}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<!-- 水彩和毛边用到的滤镜 -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <filter id="rough"><feTurbulence type="fractalNoise" baseFrequency=".035" numOctaves="3" seed="4"/><feDisplacementMap in="SourceGraphic" scale="5"/></filter>
+  <filter id="deckle"><feTurbulence type="fractalNoise" baseFrequency=".06" numOctaves="4" seed="9"/><feDisplacementMap in="SourceGraphic" scale="7"/></filter>
+  <filter id="bleed"><feTurbulence type="fractalNoise" baseFrequency=".012" numOctaves="3" seed="2"/><feDisplacementMap in="SourceGraphic" scale="70"/></filter>
+  <symbol id="logo" viewBox="0 0 48 48">
+    <circle cx="24" cy="24" r="17" fill="rgba(215,166,74,.45)" filter="url(#rough)"/>
+    <g fill="none" stroke="#3A281B" stroke-width="2" stroke-linecap="round">
+      <circle cx="24" cy="24" r="6.5"/>
+      <path d="M24 8.5v7M24 32.5v7M8.5 24h7M32.5 24h7M13 13l5 5M30 30l5 5M35 13l-5 5M18 30l-5 5"/>
+    </g>
+  </symbol>
+</svg>
+<div class="bloom b1"></div><div class="bloom b2"></div><div class="bloom b3"></div><div class="bloom b4"></div>
+
+<!-- 登录 -->
+<section id="login-root" hidden>
+  <div class="login-wrap">
+    <div class="sheet tilt-l" style="width:100%;max-width:430px;padding:46px 40px 36px">
+      <span class="tape l" style="--tc:rgba(92,128,176,.5)"></span><span class="tape r"></span>
+      <div class="brand" style="font-size:38px;padding:0"><svg width="52" height="52" aria-hidden="true"><use href="#logo"/></svg>Clytie</div>
+      <p class="muted" style="margin:8px 0 28px">本机管理页面，只能在这台电脑上打开。</p>
+      <form id="login-form" style="display:flex;flex-direction:column;gap:22px">
+        <label style="display:flex;flex-direction:column;gap:4px"><span style="font-family:var(--hand);font-weight:700;font-size:17px">管理口令</span>
+          <input class="field" type="password" autocomplete="current-password" placeholder="样稿里随便输"></label>
+        <button class="btn primary" type="submit" style="width:100%;font-size:18px">推门进去</button>
+      </form>
+      <p class="small muted" style="margin:22px 0 0">忘了口令？在命令行重新设置。连续输错会暂时锁定。</p>
+    </div>
+  </div>
+</section>
+
+<div id="app" hidden>
+  <header class="top">
+    <div style="display:flex;align-items:flex-end;gap:30px;flex-wrap:wrap">
+      <div class="brand"><svg width="44" height="44" aria-hidden="true"><use href="#logo"/></svg>Clytie</div>
+      <nav class="main" aria-label="主导航">
+        <a href="#overview" data-page="overview">总览<span class="nav-badge" aria-label="1 件要处理">1</span></a>
+        <a href="#plugins" data-page="plugins">插件与配置</a>
+        <a href="#works" data-page="works">她的作品</a>
+      </nav>
+    </div>
+    <div class="tools">
+      <span class="small muted">关闭浏览器不会停止伴侣</span>
+      <button class="btn danger" type="button" id="silence-btn">全部静默</button>
+      <a class="btn" href="#login" style="--bw:rgba(86,64,45,.12);--bh:rgba(86,64,45,.22)">退出</a>
+    </div>
+  </header>
+  <div class="banner" id="silence-banner" role="status" hidden>
+    <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4V5zM16 9l5 6M21 9l-5 6" fill="none" stroke="#FFF6EA" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    全部静默中（自 <span id="silence-since"></span> 起）：所有伴侣暂停对外发言，进程和账本照常。
+  </div>
+
+  <!-- 总览 -->
+  <main id="page-overview" hidden>
+    <div class="hero">
+      <div>
+        <div class="muted" style="font-family:var(--hand);font-size:17px">12 月 5 日 · 星期六 · 傍晚</div>
+        <h1 style="font-size:40px;margin-top:2px"><span class="brush">晚上好，今天也在好好运转</span></h1>
+        <p class="lead">示例伴侣运行正常。今天发了 2 条动态、画了 1 部漫画；19:40 还有一场小剧场。</p>
+      </div>
+    </div>
+
+    <div class="ov-grid">
+      <div class="ov-main">
+      <section class="sheet tilt-l" aria-label="示例伴侣" style="padding:30px 32px;display:flex;flex-wrap:wrap;gap:30px">
+        <span class="tape l"></span>
+        <div style="flex:1 1 340px;display:flex;gap:24px;align-items:center">
+          <div class="portrait" aria-hidden="true">
+            <div class="oval"><svg viewBox="0 0 100 100" stroke="#5A422E" stroke-width="1" stroke-linejoin="round">
+              <path d="M50 58c-1 14 0 28 2 46" fill="none" stroke="#3F6B3A" stroke-width="3" stroke-linecap="round"/>
+              <path d="M51 80c8-9 19-11 27-7-6 8-17 11-27 7z" fill="rgba(110,154,98,.75)" stroke="#3F6B3A"/>
+              <path d="M50 88c-7-7-17-8-24-4 6 7 16 8 24 4z" fill="rgba(110,154,98,.6)" stroke="#3F6B3A"/>
+              <g stroke="rgba(120,72,20,.55)"><ellipse cx="50" cy="25" rx="6.5" ry="13" transform="rotate(0.0 50 42)" fill="rgba(226,178,80,.78)"/><ellipse cx="50" cy="25" rx="6.5" ry="13" transform="rotate(25.7 50 42)" fill="rgba(215,160,60,.78)"/><ellipse cx="50" cy="25" rx="6.5" ry="13" transform="rotate(51.4 50 42)" fill="rgba(226,178,80,.78)"/><ellipse cx="50" cy="25" rx="6.5" ry="13" transform="rotate(77.1 50 42)" fill="rgba(215,160,60,.78)"/><ellipse cx="50" cy="25" rx="6.5" ry="13" transform="rotate(102.9 50 42)" fill="rgba(226,178,80,.78)"/><ellipse cx="50" cy="25" rx="6.5" ry="13" transform="rotate(128.6 50 42)" fill="rgba(215,160,60,.78)"/><ellipse cx="50" cy="25" rx="6.5" ry="13" transform="rotate(154.3 50 42)" fill="rgba(226,178,80,.78)"/><ellipse cx="50" cy="25" rx="6.5" ry="13" transform="rotate(180.0 50 42)" fill="rgba(215,160,60,.78)"/><ellipse cx="50" cy="25" rx="6.5" ry="13" transform="rotate(205.7 50 42)" fill="rgba(226,178,80,.78)"/><ellipse cx="50" cy="25" rx="6.5" ry="13" transform="rotate(231.4 50 42)" fill="rgba(215,160,60,.78)"/><ellipse cx="50" cy="25" rx="6.5" ry="13" transform="rotate(257.1 50 42)" fill="rgba(226,178,80,.78)"/><ellipse cx="50" cy="25" rx="6.5" ry="13" transform="rotate(282.9 50 42)" fill="rgba(215,160,60,.78)"/><ellipse cx="50" cy="25" rx="6.5" ry="13" transform="rotate(308.6 50 42)" fill="rgba(226,178,80,.78)"/><ellipse cx="50" cy="25" rx="6.5" ry="13" transform="rotate(334.3 50 42)" fill="rgba(215,160,60,.78)"/></g>
+              <circle cx="50" cy="42" r="11" fill="#7A4A1E"/><circle cx="46" cy="39" r="1.1" fill="rgba(255,230,190,.8)" stroke="none"/><circle cx="53" cy="37" r="1.1" fill="rgba(255,230,190,.8)" stroke="none"/><circle cx="55" cy="44" r="1.1" fill="rgba(255,230,190,.8)" stroke="none"/><circle cx="48" cy="46" r="1.1" fill="rgba(255,230,190,.8)" stroke="none"/><circle cx="50" cy="42" r="1.1" fill="rgba(255,230,190,.8)" stroke="none"/><circle cx="44" cy="44" r="1.1" fill="rgba(255,230,190,.8)" stroke="none"/><circle cx="53" cy="48" r="1.1" fill="rgba(255,230,190,.8)" stroke="none"/>
+            </svg></div>
+            <svg class="ring" viewBox="0 0 118 144">
+              <ellipse cx="59" cy="72" rx="54" ry="67" fill="none" stroke="rgba(138,94,18,.55)" stroke-width="1.2"/>
+              <ellipse cx="59" cy="72" rx="57.5" ry="70.5" fill="none" stroke="#5A422E" stroke-width="2" filter="url(#rough)"/>
+              <path d="M44 3c5 4 10 5 15 5s10-1 15-5" fill="none" stroke="#5A422E" stroke-width="1.4" stroke-linecap="round"/>
+              <circle cx="59" cy="8" r="3" fill="#A4484A"/>
+            </svg>
+          </div>
+          <div style="min-width:0">
+            <div class="mono muted">companion_a</div>
+            <h2 style="font-size:32px;line-height:1.25">示例伴侣</h2>
+            <div class="small muted" style="margin:2px 0 8px">人设：示例人设 · 形象资料已导入</div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <span class="stamp s-leaf"><span class="dot"></span>运行中 · 5 小时 12 分</span>
+              <span class="stamp s-ink">保障模式：关</span>
+            </div>
+          </div>
+        </div>
+        <div style="flex:2 1 480px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-content:center">
+          <div class="health" style="--sw:var(--leaf-wash)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 9a14 14 0 0 1 20 0M5 12.5a10 10 0 0 1 14 0M8 16a6 6 0 0 1 8 0"/><circle cx="12" cy="19.5" r="1.2"/></svg><div><div class="k">QQ 平台</div><b style="color:#2C4D28">在线</b> <span class="small muted">已连 5 小时</span></div></div>
+          <div class="health" style="--sw:var(--leaf-wash)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5 18 18M18 6l-2.5 2.5M8.5 15.5 6 18"/></svg><div><div class="k">模型</div><b style="color:#2C4D28">正常</b> <span class="small muted">2 分钟前回过话</span></div></div>
+          <div class="health" style="--sw:var(--indigo-wash)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v10H9l-5 4z"/></svg><div><div class="k">在聊</div><b>1</b> <span class="small muted">排队 0 · 上限 3</span></div></div>
+          <div class="health" style="--sw:var(--rose-wash)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 3l3 3-9 9-3-3z"/><path d="M9 12c-3 0-5 2-5 5 0 1.5-1 2.5-2 3 3 1 7 0 8-3"/></svg><div><div class="k">委托</div><b>1</b> <span class="small muted">排队 0 · 上限 2</span></div></div>
+        </div>
+        <div style="flex:1 1 100%;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:14px;padding-top:18px;border-top:1.5px dashed rgba(86,64,45,.35)">
+          <label class="switch">
+            <input type="checkbox" role="switch" checked>
+            <span class="track" aria-hidden="true"><span class="knob"></span></span>
+            <span><b style="font-family:var(--hand);font-size:17px">主动聊天</b> <span class="muted small">关掉后她不再主动开口，也不发动态</span></span>
+          </label>
+          <div style="display:flex;gap:12px;flex-wrap:wrap">
+            <button class="btn" type="button" data-confirm="安全停止这位伴侣？进行中的委托会等它做完。">安全停止</button>
+            <button class="btn primary" type="button" data-confirm="重启这位伴侣？">重启</button>
+          </div>
+        </div>
+      </section>
+  
+      <section class="sheet" aria-label="今天的安排" style="padding:24px 28px 14px">
+        <div style="display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:10px">
+          <h2 style="font-size:24px"><span class="brush" style="--w:var(--ochre-wash)">今天的安排</span></h2>
+          <span class="small muted">黄色一段是活跃时间 10:00–23:00 · 实心是已经发生的，虚线圈是今天还会发生的</span>
+        </div>
+        <ol class="sr">
+          <li>09:05 每日一报，已发送</li><li>11:20 保底动态，已发</li><li>15:12 漫画（主人私聊里的委托），已完成</li>
+          <li>现在 18:30</li><li>19:40 小剧场，待发生</li><li>21:05 想发就发，待发生</li>
+        </ol>
+        <div class="tl-wrap" aria-hidden="true">
+          <div class="tl">
+            <div class="tl-band" style="left:12.5%;width:81.25%"></div>
+            <div class="tl-line"></div>
+            <span class="tl-hour" style="left:0">08:00</span><span class="tl-hour" style="left:25%">12:00</span><span class="tl-hour" style="left:50%">16:00</span><span class="tl-hour" style="left:75%">20:00</span><span class="tl-hour" style="left:100%">24:00</span>
+            <div class="ev up" style="left:6.8%;--c:var(--indigo)"><span class="ev-dot"></span><span class="ev-label"><b>09:05</b>每日一报</span></div>
+            <div class="ev down" style="left:20.8%;--c:var(--leaf)"><span class="ev-dot"></span><span class="ev-label"><b>11:20</b>保底动态</span></div>
+            <div class="ev up" style="left:45%;--c:var(--rose)"><span class="ev-dot"></span><span class="ev-label"><b>15:12</b>漫画 · 主人私聊</span></div>
+            <div class="now" style="left:65.6%"><span>现在 18:30</span></div>
+            <div class="ev todo down" style="left:72.9%;--c:var(--rose)"><span class="ev-dot"></span><span class="ev-label"><b>19:40</b>小剧场</span></div>
+            <div class="ev todo up" style="left:81.8%;--c:var(--leaf)"><span class="ev-dot"></span><span class="ev-label"><b>21:05</b>想发就发</span></div>
+          </div>
+        </div>
+      </section>
+  
+      <div class="row">
+        <section class="sheet tilt-r" style="flex:1 1 340px">
+          <span class="tape r" style="--tc:rgba(110,154,98,.5)"></span>
+          <h2 style="font-size:24px;margin-bottom:14px"><span class="brush" style="--w:var(--leaf-wash)">今天用了多少</span></h2>
+          <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px 26px">
+            <div><div style="display:flex;justify-content:space-between;align-items:baseline"><span>动态</span><span><b class="big" style="font-size:28px;color:var(--rose)">2</b> <span class="small muted">/ 5</span></span></div><div class="gauge"><span style="width:40%;--g:rgba(164,72,74,.6)"></span></div></div>
+            <div><div style="display:flex;justify-content:space-between;align-items:baseline"><span>主动画漫画</span><span><b class="big" style="font-size:28px;color:var(--indigo)">1</b> <span class="small muted">/ 2</span></span></div><div class="gauge"><span style="width:50%;--g:rgba(63,95,140,.6)"></span></div></div>
+            <div><div style="display:flex;justify-content:space-between;align-items:baseline"><span>主动画图</span><span><b class="big" style="font-size:28px;color:var(--ochre)">6</b> <span class="small muted">/ 40</span></span></div><div class="gauge"><span style="width:15%;--g:rgba(138,94,18,.55)"></span></div></div>
+            <div><div style="display:flex;justify-content:space-between;align-items:baseline"><span>主动开口</span><span><b class="big" style="font-size:28px;color:var(--leaf)">1</b> <span class="small muted">次</span></span></div><div class="small muted" style="margin-top:4px">主人上次回复 16:02</div></div>
+          </div>
+          <a href="#works" style="display:inline-flex;align-items:center;min-height:44px;margin-top:8px;font-family:var(--hand);font-weight:700;font-size:17px">去看她的作品 →</a>
+        </section>
+        <section class="sheet tilt-l" style="flex:1 1 380px">
+          <h2 style="font-size:24px;margin-bottom:8px"><span class="brush" style="--w:var(--indigo-wash)">最近的委托</span></h2>
+          <div>
+            <div class="task"><span class="ic" style="--sw:var(--rose-wash)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 3l3 3-9 9-3-3z"/><path d="M9 12c-3 0-5 2-5 5 0 1.5-1 2.5-2 3 3 1 7 0 8-3"/></svg></span>
+              <div style="flex:1;min-width:0"><div>画漫画 · 2 页</div><div class="small muted">主人私聊 · 18:28 开始 · <span class="mono">b35c25d9</span></div></div>
+              <span class="stamp s-ochre"><span class="dot pulse"></span>已做 2 分钟</span></div>
+            <div class="task"><span class="ic" style="--sw:var(--indigo-wash)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h9l4 4v14H6z"/><path d="M9 11h7M9 15h7"/></svg></span>
+              <div style="flex:1;min-width:0"><div>读网页</div><div class="small muted">一个群 · 17:51 · 用时 9 秒</div></div>
+              <span class="stamp s-leaf">已完成</span></div>
+            <div class="task"><span class="ic" style="--sw:var(--ochre-wash)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18c1.5 0 2-1 2-2s-1-1.5-1-2.5 1-1.5 2-1.5h2a4 4 0 0 0 4-4c0-4.5-4-8-9-8z"/><circle cx="7.5" cy="11" r="1"/><circle cx="10" cy="7" r="1"/><circle cx="15" cy="7.5" r="1"/></svg></span>
+              <div style="flex:1;min-width:0"><div>画图</div><div class="small muted">主人私聊 · 16:40 · 用时 1 分 12 秒</div></div>
+              <span class="stamp s-leaf">已完成</span></div>
+          </div>
+        </section>
+      </div>
+      </div>
+      <aside class="ov-side">
+        <section class="board" aria-labelledby="board-title">
+          <span class="pin" aria-hidden="true"></span>
+          <h2 id="board-title" style="font-size:26px">告示牌</h2>
+          <div style="font-size:14px;color:var(--ink-2)">1 件要你处理 · 1 条消息</div>
+          <div class="slip act tilt-r">
+            <div class="slip-head"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" style="color:var(--rose)"><path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18v.5"/></svg>要你处理</div>
+            <p>插件 <b>web-tools</b> 申请了新的权限：读取聊天中的图片。确认后才能使用。</p>
+            <a class="btn primary" href="#plugins" onclick="picked='web-tools';renderPlugins()" style="font-size:15px;padding:6px 18px">去确认</a>
+          </div>
+          <div class="slip tilt-l">
+            <div class="slip-head"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" style="color:var(--ochre)"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/></svg>告诉你一声 <span class="small" style="font-family:var(--sans);font-weight:400;color:var(--ink-2)">14:05</span></div>
+            <p style="margin-bottom:0">平台离线 38 秒，已自动恢复，不用处理。</p>
+          </div>
+        </section>
+        <section class="sheet daemon" aria-label="守护进程">
+          <span class="tape r" style="--tc:rgba(215,166,74,.6)"></span>
+          <div><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>守护进程已运行 <b>3 天 6 小时</b></span></div>
+          <div><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v4H3zM5 9v10h14V9M10 13h4"/></svg><span>最近备份 今天 04:00 · <span style="color:#2C4D28">校验通过</span></span></div>
+          <div><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11l9-7 9 7M5 10v10h14V10"/></svg><span>只在本机：<span class="mono">127.0.0.1:8765</span></span></div>
+        </section>
+      </aside>
+    </div>
+  </main>
+  <footer class="foot" data-foot="overview"><span>Clytie · 只在本机运行</span><span>样稿 · 全部是假数据</span></footer>
+
+  <!-- 插件与配置 -->
+  <main id="page-plugins" hidden>
+    <div class="row" style="align-items:flex-start">
+      <section class="sheet tilt-l" aria-label="插件列表" style="flex:1 1 330px;max-width:380px;padding:22px 14px 16px">
+        <span class="tape l" style="--tc:rgba(92,128,176,.5)"></span>
+        <h1 style="font-size:30px;margin:0 10px 2px"><span class="brush" style="--w:var(--indigo-wash)">插件</span></h1>
+        <p class="small" style="margin:0 10px;color:var(--ink-2)">11 个插件 · <span style="color:#7A2F31;font-weight:500">1 个等你确认权限</span></p>
+        <p class="small muted" style="margin:2px 10px 0">本体模块不能停用，不列在这里。</p>
+        <div class="list-tools">
+          <label><span class="sr">找插件</span><input class="field" id="pl-search" type="search" placeholder="找插件：名字或用途"></label>
+          <button class="chip-btn" type="button" id="pl-related" aria-pressed="false">只看和 <b id="pl-related-name">social-feed</b> 有关的</button>
+        </div>
+        <div id="plugin-list"></div>
+      </section>
+      <section class="sheet" id="pd" style="flex:999 1 560px;min-width:0;padding:30px 34px 24px"></section>
+    </div>
+  </main>
+
+  <!-- 她的作品 -->
+  <main id="page-works" hidden>
+    <div style="display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:16px">
+      <div>
+        <h1 style="font-size:40px"><span class="brush" style="--w:var(--rose-wash)">她的作品</span></h1>
+        <p class="muted" style="margin:4px 0 0">她发过的动态、画过的漫画，和画漫画时用的角色。这里只能看，不能改。</p>
+      </div>
+      <div role="tablist" aria-label="作品类型" style="display:flex;gap:10px;flex-wrap:wrap">
+        <button class="tab" role="tab" data-tab="feed" aria-selected="true">动态<span class="cnt">4</span></button>
+        <button class="tab" role="tab" data-tab="comics" aria-selected="false">漫画<span class="cnt">3</span></button>
+        <button class="tab" role="tab" data-tab="series" aria-selected="false">连载<span class="cnt">3</span></button>
+        <button class="tab" role="tab" data-tab="cast" aria-selected="false">角色表<span class="cnt">3</span></button>
+      </div>
+    </div>
+
+    <div data-panel="feed" style="display:flex;flex-direction:column;gap:30px">
+      <div class="daygroup">
+        <div class="dayhead">今天 · 12 月 5 日</div>
+        <article class="sheet tilt-l post">
+          <span class="tape l"></span>
+          <div><div class="when">19:42</div><span class="stamp s-rose" style="margin-top:6px">小剧场</span></div>
+          <div><p class="text">今天的小剧场：一把雨伞决定离家出走，去看看晴天是什么样子。<br>结局有点出乎它的意料。</p>
+            <div class="meta"><span class="stamp s-leaf">公开</span><span class="stamp s-indigo">已分享到 1 个群</span><span class="stamp s-ink">3 张图 · 漫画《离家出走的雨伞》</span></div></div>
+          <div class="thumbs">
+            <button class="thumb" type="button" data-view="离家出走的雨伞|3 页 · 动态 · 今天 19:40 · 用时 4 分钟|3" aria-label="查看第 1 页"><div class="wash">1</div></button>
+            <button class="thumb" type="button" data-view="离家出走的雨伞|3 页 · 动态 · 今天 19:40 · 用时 4 分钟|3" aria-label="查看第 2 页"><div class="wash" style="--a:rgba(199,107,107,.45)">2</div></button>
+            <button class="thumb" type="button" data-view="离家出走的雨伞|3 页 · 动态 · 今天 19:40 · 用时 4 分钟|3" aria-label="查看第 3 页"><div class="wash" style="--a:rgba(110,154,98,.45)">3</div></button>
+          </div>
+        </article>
+        <article class="sheet tilt-r post">
+          <div><div class="when">11:20</div><span class="stamp s-leaf" style="margin-top:6px">保底</span></div>
+          <div><p class="text">早上的阳光把桌上的水彩纸晒得暖暖的，适合画点什么。</p>
+            <div class="meta"><span class="stamp s-leaf">公开</span><span class="stamp s-ink">没有分享</span></div></div>
+          <div class="thumbs"><button class="thumb" type="button" data-view="今天早上的配图|1 张图 · 动态 · 今天 11:18|1" aria-label="查看配图"><div class="wash" style="--a:rgba(215,166,74,.6);--b:rgba(110,154,98,.4)">配图</div></button></div>
+        </article>
+      </div>
+      <div class="daygroup">
+        <div class="dayhead">昨天 · 12 月 4 日</div>
+        <article class="sheet tilt-l post">
+          <div><div class="when">21:05</div><span class="stamp s-ochre" style="margin-top:6px">想发就发</span></div>
+          <div><p class="text">晚上读到一篇讲苔藓的文章，原来它们能在石头上住几百年。</p>
+            <div class="meta"><span class="stamp s-plum">好友可见</span><span class="stamp s-ink">没有分享</span></div></div>
+          <div></div>
+        </article>
+        <article class="sheet tilt-r post">
+          <div><div class="when">13:30</div><span class="stamp s-indigo" style="margin-top:6px">主人让发</span></div>
+          <div><p class="text">被拜托发一条：今天的云像一整片撕开的棉花糖。</p>
+            <div class="meta"><span class="stamp s-leaf">公开</span><span class="stamp s-ink">主人让发的不分享到群</span></div></div>
+          <div class="thumbs"><button class="thumb" type="button" data-view="云|1 张图 · 动态 · 昨天 13:29|1" aria-label="查看配图"><div class="wash" style="--a:rgba(92,128,176,.5);--b:rgba(255,255,255,.4)">配图</div></button></div>
+        </article>
+      </div>
+    </div>
+
+    <div data-panel="comics" class="grid-cards" style="grid-template-columns:repeat(auto-fill,minmax(300px,1fr))" hidden>
+      <article class="sheet tilt-l comic"><span class="tape l" style="--tc:rgba(92,128,176,.5)"></span>
+        <button class="cover" type="button" data-view="离家出走的雨伞|3 页 · 动态 · 今天 19:40 · 用时 4 分钟|3" aria-label="打开《离家出走的雨伞》" style="height:250px"><div class="wash" style="height:100%">第 1 页</div><div class="side"><div class="wash" style="--a:rgba(199,107,107,.45)">2</div><div class="wash" style="--a:rgba(110,154,98,.45)">3</div></div></button>
+        <div><h2 style="font-size:23px">离家出走的雨伞</h2><div class="small muted">今天 19:40 · 3 页 · 用时 4 分钟</div></div>
+        <div style="display:flex;flex-wrap:wrap;gap:8px"><span class="stamp s-rose">动态 · 小剧场</span><span class="stamp s-ink">短篇</span></div></article>
+      <article class="sheet tilt-r comic">
+        <button class="cover" type="button" data-view="雨天的信 · 第 3 话|2 页 · 主人私聊 · 今天 15:12 · 用时 3 分钟|2" aria-label="打开《雨天的信》第 3 话" style="height:250px"><div class="wash" style="height:100%;--a:rgba(140,106,160,.45)">第 1 页</div><div class="side"><div class="wash">2</div></div></button>
+        <div><h2 style="font-size:23px">雨天的信 · 第 3 话</h2><div class="small muted">今天 15:12 · 2 页 · 用时 3 分钟</div></div>
+        <div style="display:flex;flex-wrap:wrap;gap:8px"><span class="stamp s-indigo">主人私聊</span><span class="stamp s-plum">连载 s2</span></div></article>
+      <article class="sheet tilt-l comic"><span class="tape r" style="--tc:rgba(215,166,74,.6)"></span>
+        <button class="cover" type="button" data-view="今日简报 · 晴|4 页 · 主人私聊 · 今天 09:05 · 用时 5 分钟|4" aria-label="打开《今日简报 · 晴》" style="height:250px"><div class="wash" style="height:100%;--a:rgba(215,166,74,.6)">第 1 页</div><div class="side"><div class="wash">2</div><div class="wash" style="--a:rgba(199,107,107,.45)">3</div><div class="wash" style="--a:rgba(110,154,98,.45)">4</div></div></button>
+        <div><h2 style="font-size:23px">今日简报 · 晴</h2><div class="small muted">今天 09:05 · 4 页 · 用时 5 分钟</div></div>
+        <div style="display:flex;flex-wrap:wrap;gap:8px"><span class="stamp s-indigo">主人私聊</span><span class="stamp s-ochre">每日一报</span></div></article>
+    </div>
+
+    <div data-panel="series" style="display:flex;flex-direction:column;gap:22px" hidden>
+      <p class="muted" style="margin:0">同时连载中的最多 3 部 · 连载只在开始它的地方续画</p>
+      <article class="sheet tilt-l series" style="--c:#3F5F8C">
+        <div class="spine">s1</div>
+        <div style="min-width:0"><h2 style="font-size:24px">灯塔看守</h2>
+          <div style="color:var(--ink-2)">上一话：雾里的船终于靠岸了。</div>
+          <div class="eps" aria-label="已画 5 话"><i></i><i></i><i></i><i></i><i></i><span class="small muted" style="margin-left:6px">第 5 话 · 12-05 · 在动态上画</span></div></div>
+        <span class="stamp s-leaf">连载中</span></article>
+      <article class="sheet tilt-r series" style="--c:#6A4A78">
+        <div class="spine">s2</div>
+        <div style="min-width:0"><h2 style="font-size:24px">雨天的信</h2>
+          <div style="color:var(--ink-2)">上一话：回信夹在了旧伞里。</div>
+          <div class="eps" aria-label="已画 3 话"><i></i><i></i><i></i><span class="small muted" style="margin-left:6px">第 3 话 · 12-05 · 在主人私聊里画</span></div></div>
+        <span class="stamp s-leaf">连载中</span></article>
+      <article class="sheet tilt-l series" style="--c:#8A5E12">
+        <div class="spine">s3</div>
+        <div style="min-width:0"><h2 style="font-size:24px">茶馆夜话</h2>
+          <div style="color:var(--ink-2)">上一话：老板讲完了第一个故事。</div>
+          <div class="eps" aria-label="已画 2 话"><i></i><i></i><span class="small muted" style="margin-left:6px">第 2 话 · 11-30 · 在一个群里画</span></div></div>
+        <span class="stamp s-ochre">暂停</span></article>
+    </div>
+
+    <div data-panel="cast" class="grid-cards" style="grid-template-columns:repeat(auto-fill,minmax(280px,1fr))" hidden>
+      <article class="sheet tilt-l card"><span class="tape l" style="--tc:rgba(110,154,98,.55)"></span>
+        <div class="face"><div class="wash" style="--a:rgba(110,154,98,.55)"></div><span class="stamp s-ink refs">3 张参考图</span></div>
+        <div class="body"><div class="mono muted">sprout</div><h2 style="font-size:25px">嫩芽</h2>
+          <p style="margin:6px 0 0;font-size:14.5px"><b>性格</b>　说话喜欢押韵，遇事先乐观再说。</p>
+          <p style="margin:4px 0 0;font-size:14.5px"><b>关系</b>　花店的老搭档。</p>
+          <div class="chips"><span class="chip">示例花店</span><span class="chip">发芽计划</span><span class="chip">所有会话</span></div></div></article>
+      <article class="sheet tilt-r card">
+        <div class="face"><div class="wash" style="--a:rgba(199,107,107,.55)"></div><span class="stamp s-ink refs">2 张参考图</span></div>
+        <div class="body"><div class="mono muted">cinder</div><h2 style="font-size:25px">余烬</h2>
+          <p style="margin:6px 0 0;font-size:14.5px"><b>性格</b>　嘴硬心软，吐槽总比帮忙快半拍。</p>
+          <p style="margin:4px 0 0;font-size:14.5px"><b>关系</b>　自称宿敌的邻居。</p>
+          <div class="chips"><span class="chip">示例火炉</span><span class="chip">所有会话</span></div></div></article>
+      <article class="sheet tilt-l card"><span class="tape r" style="--tc:rgba(140,106,160,.5)"></span>
+        <div class="face"><div class="wash" style="--a:rgba(140,106,160,.55)"></div><span class="stamp s-ink refs">1 张参考图</span></div>
+        <div class="body"><div class="mono muted">moss</div><h2 style="font-size:25px">青苔</h2>
+          <p style="margin:6px 0 0;font-size:14.5px"><b>性格</b>　慢吞吞，喜欢讲很长的冷知识。</p>
+          <p style="margin:4px 0 0;font-size:14.5px"><b>关系</b>　图书馆的前辈。</p>
+          <div class="chips"><span class="chip">示例图书馆</span><span class="chip" style="border-color:rgba(164,72,74,.5)">只在主人私聊</span></div></div></article>
+    </div>
+  </main>
+</div>
+
+<dialog id="viewer" aria-labelledby="viewer-title">
+  <div class="sheet viewer-in">
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:16px">
+      <div><h2 id="viewer-title" style="font-size:28px"></h2><div class="small muted" id="viewer-meta"></div></div>
+      <button class="btn" type="button" id="viewer-close" style="--bw:rgba(86,64,45,.12);--bh:rgba(86,64,45,.22)">关闭</button>
+    </div>
+    <div class="viewer-pages" id="viewer-pages"></div>
+    <p class="small muted" style="margin:16px 0 0">正式版这里显示原图，按顺序排列；图片只从本机读取。</p>
+  </div>
+</dialog>
+
+<script>
+// 样稿：全部是假数据，不连接任何服务。
+const $ = (s, r=document) => r.querySelector(s);
+const ICON = {
+  platform:'<path d="M2 9a14 14 0 0 1 20 0M5 12.5a10 10 0 0 1 14 0M8 16a6 6 0 0 1 8 0"/><circle cx="12" cy="19.5" r="1.2"/>',
+  model:'<path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5 18 18M18 6l-2.5 2.5M8.5 15.5 6 18"/>',
+  ability:'<path d="M18 3l3 3-9 9-3-3z"/><path d="M9 12c-3 0-5 2-5 5 0 1.5-1 2.5-2 3 3 1 7 0 8-3"/>',
+  behavior:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  transcriber:'<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>',
+  gift:'<path d="M4 10h16v10H4zM3 7h18v3H3zM12 7v13M12 7c-2-4-6-4-6-1s4 1 6 1c2 0 6 2 6-1s-4-3-6 1"/>'
+};
+const ico = (k, extra='') => `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true" ${extra}>${ICON[k]}</svg>`;
+const WASH = {platform:'var(--indigo-wash)', model:'var(--indigo-wash)', ability:'var(--rose-wash)', behavior:'var(--ochre-wash)', transcriber:'var(--plum-wash)'};
+const KIND = {platform:'平台插件', model:'模型插件', ability:'能力插件', behavior:'行为插件', transcriber:'转写插件'};
+const GROUPS = [['behavior','行为 · 决定她什么时候做什么'],['ability','能力 · 她会做的事'],['platform','平台'],['model','模型'],['transcriber','转写']];
+const plugins = [
+  {id:'social-feed', v:'0.2.0', k:'behavior', st:'on', desc:'她的动态安排：每天什么时候想发、哪几天画小剧场', perms:[['定时安排','ok'],['读取她的动态记录','ok']], gives:'不提供能力，只按时间提醒她发动态、画小剧场。'},
+  {id:'proactive-chat', v:'0.4.2', k:'behavior', st:'on', desc:'主动开口、每日一报', perms:[['定时安排','ok'],['主动发起私聊','ok']], gives:'不提供能力，只决定她什么时候主动找你。'},
+  {id:'chat-timing', v:'0.2.0', k:'behavior', st:'on', desc:'群聊里什么时候接话', perms:[['读取群聊节奏','ok']], gives:'不提供能力。'},
+  {id:'reply-form', v:'0.1.0', k:'behavior', st:'on', desc:'回复拆成几条、多长', perms:[], gives:'不提供能力。'},
+  {id:'comic-maker', v:'0.3.0', k:'ability', st:'on', desc:'漫画、连载、角色表', perms:[['调用画图服务','ok'],['读取她的形象资料','ok']], gives:'能力：画漫画。主人在任何会话都能用；群友只在已开放的群里能用。'},
+  {id:'image-gen', v:'0.5.0', k:'ability', st:'on', desc:'画图、改图', perms:[['联网：画图服务','ok'],['凭据：画图 API','ok']], gives:'能力：画图、改图。'},
+  {id:'sticker-pack', v:'0.1.0', k:'ability', st:'on', src:'第三方', desc:'表情包：按心情挑一张表情', perms:[['调用画图服务','ok']], gives:'能力：发表情包。'},
+  {id:'web-tools', v:'0.2.0', k:'ability', st:'warn', desc:'搜索、读网页', perms:[['联网：只访问公网','ok'],['读取聊天中的图片','pending']], gives:'能力：搜索、读网页。'},
+  {id:'qq-onebot', v:'0.9.4', k:'platform', st:'on', desc:'QQ：私聊、群聊、QQ 空间', perms:[['连接本机协议端','ok'],['发动态','ok']], gives:'平台：收发消息、发说说。'},
+  {id:'openai-api', v:'0.6.1', k:'model', st:'on', desc:'聊天和看图', perms:[['联网：模型服务','ok'],['凭据：模型 API','ok']], gives:'模型：她说话和看图都靠它。'},
+  {id:'local-whisper', v:'0.2.0', k:'transcriber', st:'off', desc:'在本机把语音转成文字', perms:[['使用本机显卡','ok']], gives:'转写：听语音。'}
+];
+// 插件之间的关系。need：缺了它就不能用（用途说明来自插件清单 dependencies.<id>.reason，可以不写）；hint：她主动开口或写动态时，可以用它（来自伴侣配置的"主动开口时可用的能力"）；core：经由本体
+const USES = {
+  'comic-maker': [['image-gen','need','画每一页都调用它的 image.render 服务'],['core:形象资料','core','画到她自己时，读取她的形象资料']],
+  'social-feed': [['qq-onebot','core','经由本体的"发动态"，发到 QQ 空间'],['comic-maker','hint','小剧场日提醒她画漫画，每天最多 2 部'],['image-gen','hint','写动态时可以配图，每天最多 40 张']],
+  'sticker-pack': [['image-gen','need',null]],
+  'proactive-chat': [['web-tools','hint','每日一报前先搜索、读网页'],['comic-maker','hint','可以把每日一报画成漫画'],['image-gen','hint','主动开口时可以画图']],
+};
+const CORE_USERS = {
+  'openai-api':'她说的每句话、看的每张图都经过它',
+  'qq-onebot':'收发私聊和群聊消息',
+  'local-whisper':'收到语音时，请它转成文字',
+  'chat-timing':'群里每来一条消息都告诉它，由它判断要不要接话',
+  'reply-form':'她每次回复前，请它决定拆成几条',
+  'web-tools':'她在聊天里也可以直接用',
+  'image-gen':'她在聊天里也可以直接用',
+  'comic-maker':'她在聊天里也可以直接用'
+};
+const RK = {need:['rk-need','必须'], call:['rk-call','会调用'], hint:['rk-hint','可以让她用'], core:['rk-core','经由本体']};
+function usedBy(id){ const out=[]; for (const [src, list] of Object.entries(USES)) for (const [t, k, why] of list) if (t===id) out.push([src,k,why]); return out; }
+function relRow(target, k, why){
+  const core = target.startsWith('core:');
+  const p = plugins.find(x => x.id===target);
+  const icon = core ? '<span class="blob-ic" style="--sw:rgba(86,64,45,.16)">'+ico('behavior')+'</span>' : `<span class="blob-ic" style="--sw:${WASH[p.k]}">${ico(p.k)}</span>`;
+  const name = core ? '本体 · ' + target.slice(5) : target;
+  const text = why ? `<span class="t">${why}</span>` : `<span class="t" style="color:var(--muted)">缺了它就不能用。<i>（插件没有写用途）</i></span>`;
+  const inner = `${icon}<span style="min-width:0"><b>${name}</b><span class="rk ${RK[k][0]}">${RK[k][1]}</span>${text}</span>`;
+  return core ? `<div class="rel">${inner}</div>` : `<button class="rel" type="button" data-goto="${target}">${inner}</button>`;
+}
+function rnode(target, k, why){
+  const core = target.startsWith('core:');
+  const p = plugins.find(x => x.id===target);
+  const icon = core ? '<span class="blob-ic" style="--sw:rgba(86,64,45,.16)">'+ico('behavior')+'</span>' : `<span class="blob-ic" style="--sw:${WASH[p.k]}">${ico(p.k)}</span>`;
+  const name = core ? '本体 · ' + target.slice(5) : target;
+  const full = why || '缺了它就不能用。（插件没有写用途）';
+  const text = why ? `<span class="t">${why}</span>` : `<span class="t" style="color:var(--muted)">缺了它就不能用。<i>（插件没有写用途）</i></span>`;
+  const inner = `${icon}<span><b>${name}</b><span class="rk ${RK[k][0]}">${RK[k][1]}</span>${text}</span>`;
+  return core ? `<div class="rnode" data-kind="${k}" title="${full}">${inner}</div>` : `<button class="rnode" type="button" data-kind="${k}" data-goto="${target}" title="${full}">${inner}</button>`;
+}
+function relMap(p){
+  const uses = USES[p.id] || [];
+  const by = usedBy(p.id).concat(CORE_USERS[p.id] ? [['core:对话','core',CORE_USERS[p.id]]] : []);
+  const chip = ([t, k]) => `<span class="mini ${k}">${t.startsWith('core:') ? '本体' : t}</span>`;
+  const usesChips = uses.map(chip).join(''), byChips = by.map(chip).join('');
+  return `<details class="rel-fold" id="rel-fold"${relOpen ? ' open' : ''}>
+    <summary><span class="caret" aria-hidden="true">▶</span><b style="font-family:var(--hand);font-size:18px">和其他插件的关系</b>
+      <span class="small muted">它用到 ${uses.length} 个${usesChips ? '：' : ''}</span>${usesChips}
+      <span class="small muted">· 用到它的 ${by.length} 个${byChips ? '：' : ''}</span>${byChips}</summary>
+    <section class="rmap" aria-label="关系图"><div class="small muted">箭头从"用的一方"指向"被用的一方"</div>
+    <div class="rmap-grid">
+      <svg class="rmap-lines" aria-hidden="true"><defs>
+        <marker id="ah-need" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#3A281B"/></marker>
+        <marker id="ah-hint" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#8A5E12"/></marker>
+        <marker id="ah-core" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#8B7A66"/></marker>
+      </defs><g></g></svg>
+      <div class="rmap-col" data-side="by"><h3>用到它的</h3>${by.length ? by.map(r => rnode(...r)).join('') : '<div class="rmap-none" style="text-align:right">目前没有。</div>'}</div>
+      <div class="rmap-me"><span class="blob-ic lg" style="--sw:${WASH[p.k]}">${ico(p.k)}</span><b>${p.id}</b></div>
+      <div class="rmap-col" data-side="uses"><h3>它用到</h3>${uses.length ? uses.map(r => rnode(...r)).join('') : '<div class="rmap-none">不依赖其他插件。</div>'}</div>
+    </div>
+    <p class="small muted" style="margin:12px 0 0"><span class="rk rk-need" style="margin:0">必须</span> 实线：缺了它就不能用　<span class="rk rk-hint" style="margin:0">可以让她用</span> 虚线：她主动开口或写动态时可以用　<span class="rk rk-core" style="margin:0">经由本体</span> 点线：通过本体转一道</p>
+  </section></details>`;
+}
+function drawLines(){
+  const g = $('.rmap-grid'); if (!g || getComputedStyle(g.querySelector('.rmap-lines')).display === 'none') return;
+  const gb = g.getBoundingClientRect(), me = g.querySelector('.rmap-me').getBoundingClientRect();
+  const my = me.top + me.height/2 - gb.top;
+  let out = '';
+  g.querySelectorAll('.rnode').forEach(n => {
+    const b = n.getBoundingClientRect(), k = n.dataset.kind, y = b.top + b.height/2 - gb.top;
+    const by = n.closest('[data-side]').dataset.side === 'by';
+    const x1 = by ? b.right - gb.left : me.right - gb.left, y1 = by ? y : my;
+    const x2 = by ? me.left - gb.left - 4 : b.left - gb.left - 4, y2 = by ? my : y;
+    const mx = (x1 + x2) / 2;
+    out += `<path class="ln ln-${k}" d="M${x1} ${y1} C${mx} ${y1} ${mx} ${y2} ${x2} ${y2}" marker-end="url(#ah-${k})"/>`;
+  });
+  g.querySelector('.rmap-lines g').innerHTML = out;
+}
+window.addEventListener('resize', drawLines);
+function relatedMap(id){
+  const m = {};
+  for (const [t, k] of USES[id] || []) if (!t.startsWith('core:')) m[t] = '它用到';
+  for (const [s] of usedBy(id)) m[s] = m[s] ? '互相用到' : '用到它';
+  return m;
+}
+const STAMP = {on:['s-leaf','已启用'], warn:['s-rose','等你确认'], off:['s-ink','已停用']};
+let picked = 'social-feed';
+
+// social-feed 的配置（假数据）
+const saved = {min_daily:1, max_daily:5, chances:3, start:'10:00', end:'23:00', comic:3};
+let cur = {...saved};
+let justSaved = false;
+const LIMIT = {min_daily:[0,3], max_daily:[1,10], chances:[0,6]};
+
+function problems(){
+  const p = {};
+  if (cur.min_daily > cur.max_daily) p.min_daily = '不能比"每天最多"还多。';
+  if (cur.start >= cur.end) p.end = '结束时间要晚于开始时间。';
+  return p;
+}
+function stepper(key, label, hint){
+  const bad = problems()[key];
+  return `<div class="fld${cur[key]!==saved[key]?' dirty':''}${bad?' bad':''}">
+    <span class="lab" id="lab-${key}">${label}</span>
+    <div class="stepper" role="group" aria-labelledby="lab-${key}">
+      <button class="btn" type="button" data-step="${key}:-1" aria-label="减少">−</button>
+      <output aria-live="polite">${cur[key]}</output>
+      <button class="btn" type="button" data-step="${key}:1" aria-label="增加">＋</button>
+    </div>
+    <span class="key">${key === 'chances' ? 'chances_per_day' : key} · ${LIMIT[key][0]}–${LIMIT[key][1]}</span>
+    ${bad ? `<span class="err">${bad}</span>` : `<span class="hint">${hint}</span>`}
+  </div>`;
+}
+function feedForm(){
+  const bad = problems();
+  const dirtyTime = cur.start!==saved.start || cur.end!==saved.end;
+  const week = Array.from({length:7}, (_, i) => `<i class="${i < cur.comic ? 'on' : ''}"></i>`).join('');
+  return `
+  <fieldset class="fs"><legend>每天发多少</legend><div class="fs-grid">
+    ${stepper('min_daily','每天至少','0 表示不保底；到点还没发，会提醒她一次。')}
+    ${stepper('max_daily','每天最多','只防异常；你让她发的不算在里面。')}
+    ${stepper('chances','"想发就发"的机会','每天随机几个时间点，发不发由她决定。')}
+  </div></fieldset>
+  <fieldset class="fs"><legend>什么时候发</legend><div class="fs-grid">
+    <div class="fld${dirtyTime?' dirty':''}${bad.end?' bad':''}"><span class="lab">活跃时间</span>
+      <div style="display:flex;align-items:center;gap:8px">
+        <label style="flex:1"><span class="sr">开始</span><input class="field" type="time" data-time="start" value="${cur.start}"></label><span aria-hidden="true">—</span>
+        <label style="flex:1"><span class="sr">结束</span><input class="field" type="time" data-time="end" value="${cur.end}"></label></div>
+      <span class="key">active_hours</span>
+      ${bad.end ? `<span class="err">${bad.end}</span>` : '<span class="hint">睡眠作息上线后，改成跟着她的作息走。</span>'}</div>
+    <div class="fld${cur.comic!==saved.comic?' dirty':''}"><label class="lab" for="comic-days">每周小剧场日：<span style="color:var(--rose);font-size:26px">${cur.comic}</span> 天</label>
+      <input id="comic-days" type="range" min="0" max="7" value="${cur.comic}" style="accent-color:var(--rose);min-height:44px">
+      <div class="week" aria-hidden="true">${week}</div>
+      <span class="key">comic_days_per_week · 0–7</span>
+      <span class="hint">每周随机挑几天提醒她画小剧场；0 就不提醒。画的漫画算进每天的上限。</span></div>
+  </div></fieldset>`;
+}
+function saveBar(){
+  const dirty = Object.keys(saved).filter(k => cur[k] !== saved[k]).length;
+  const bad = Object.keys(problems()).length;
+  let msg, cls = '';
+  if (bad) msg = `<span class="err">有 ${bad} 处要改一下，改好才能保存。</span>`;
+  else if (dirty) msg = `<span style="color:#6A4508;font-weight:500">有 ${dirty} 项修改还没保存</span>`;
+  else { cls = ' clean'; msg = justSaved ? '<span class="stamp s-leaf">已保存并生效 · 旧配置已留副本</span>' : '<span class="stamp s-leaf">当前配置已生效</span>'; }
+  return `<div class="savebar${cls}" role="status">${msg}
+    <div style="display:flex;gap:12px;flex-wrap:wrap">
+      <button class="btn" type="button" id="pd-reset" ${dirty?'':'disabled'} style="--bw:rgba(86,64,45,.12);--bh:rgba(86,64,45,.22)">恢复成保存的值</button>
+      <button class="btn primary" type="button" id="pd-save" ${dirty && !bad?'':'disabled'}>校验并保存</button>
+    </div></div>
+    <p class="small muted" style="margin:10px 4px 0">保存前先按插件声明的格式校验；写回配置文件前自动留一份副本（最近 10 份），文件里的注释保持不变。</p>`;
+}
+let relOnly = false, query = '', relOpen = false;
+function renderList(){
+  const rel = relatedMap(picked);
+  $('#pl-related-name').textContent = picked;
+  $('#pl-related').setAttribute('aria-pressed', relOnly);
+  $('#plugin-list').innerHTML = GROUPS.map(([k, t]) => {
+    const items = plugins.filter(p => p.k === k)
+      .filter(p => !relOnly || p.id === picked || rel[p.id])
+      .filter(p => !query || (p.id + p.desc).includes(query));
+    if (!items.length) return '';
+    return `<div class="grp-title">${t}</div>` + items.map(p => `
+      <button class="plugin${p.st==='off'?' is-off':''}${rel[p.id]?' related':''}" type="button" data-id="${p.id}" aria-pressed="${p.id===picked}" ${rel[p.id]?`data-rel="${rel[p.id]}"`:''}>
+        <span class="in"><span class="blob-ic" style="--sw:${WASH[p.k]}">${ico(p.k)}</span>
+          <span style="flex:1;min-width:0;line-height:1.45"><b>${p.id}</b><br><span class="small" style="color:var(--ink-2)">${p.desc}</span></span>
+          ${p.st === 'on' ? '' : `<span class="stamp ${STAMP[p.st][0]}">${STAMP[p.st][1]}</span>`}</span></button>`).join('');
+  }).join('');
+}
+function renderDetail(){
+  const p = plugins.find(x => x.id === picked);
+  const pending = p.perms.filter(x => x[1] === 'pending');
+  $('#pd').innerHTML = `
+    <div style="display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:16px">
+      <div style="display:flex;gap:16px;align-items:center;min-width:0">
+        <span class="blob-ic lg" style="--sw:${WASH[p.k]}">${ico(p.k)}</span>
+        <div style="min-width:0"><div class="small muted">${KIND[p.k]} · ${p.v} · ${p.src || '官方'}</div>
+          <h2 style="font-size:32px;line-height:1.2"><span class="brush" style="--w:${WASH[p.k]}">${p.id}</span></h2></div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" role="switch" id="pd-enabled" ${p.st!=='off'?'checked':''}>
+        <span class="track" aria-hidden="true"><span class="knob"></span></span>
+        <b style="font-family:var(--hand);font-size:17px">启用</b>
+      </label>
+    </div>
+    <p style="margin:12px 0 0;color:var(--ink-2);font-size:16px">${p.desc}</p>
+    ${pending.length ? `<div class="note" style="margin-top:18px;--nb:rgba(199,107,107,.2)">
+      <b>它申请了新的权限：${pending.map(x=>x[0]).join('、')}。</b>确认之前，这项权限用不了，插件的其他功能照常。确认时要再输一次管理口令。
+      <div style="margin-top:10px"><button class="btn primary" type="button" data-confirm="确认授予这项权限？">确认权限</button></div></div>` : ''}
+    <div style="margin-top:18px"><div class="small muted">权限</div>
+      <div class="perm-row">${p.perms.length ? p.perms.map(([t, s]) => `<span class="stamp ${s==='ok'?'s-leaf':'s-rose'}">${s==='ok'?'✓ ':'待确认 · '}${t}</span>`).join('') : '<span class="small muted">不需要任何权限</span>'}</div></div>
+    <div class="gives">${ico('gift','style="color:var(--ochre);margin-top:2px"')}<span>${p.gives}</span></div>
+    ${picked === 'social-feed'
+      ? `<form id="pd-form" onsubmit="return false">${feedForm()}</form><div id="pd-bar">${saveBar()}</div>`
+      : `<p class="muted" style="margin-top:24px;padding-top:18px;border-top:1.5px dashed rgba(86,64,45,.3)">样稿中只画了 social-feed 的配置。正式页面会按每个插件声明的配置格式，自动生成同样的表单。</p>`}
+    ${relMap(p)}`;
+  $('#rel-fold').addEventListener('toggle', e => { relOpen = e.target.open; if (relOpen) requestAnimationFrame(drawLines); });
+}
+function rerenderForm(){ $('#pd-form').innerHTML = feedForm(); $('#pd-bar').innerHTML = saveBar(); }
+function renderPlugins(){ renderList(); renderDetail(); requestAnimationFrame(drawLines); }
+$('#pl-search').addEventListener('input', e => { query = e.target.value.trim(); renderList(); });
+$('#pl-related').addEventListener('click', () => { relOnly = !relOnly; renderList(); });
+$('#plugin-list').addEventListener('click', e => { const b = e.target.closest('.plugin'); if (b) { picked = b.dataset.id; renderPlugins(); } });
+$('#pd').addEventListener('click', e => {
+  const s = e.target.closest('[data-step]');
+  if (s) { const [k, d] = s.dataset.step.split(':'); const [lo, hi] = LIMIT[k];
+    cur[k] = Math.min(hi, Math.max(lo, cur[k] + Number(d))); justSaved = false; rerenderForm(); return; }
+  const g = e.target.closest('[data-goto]');
+  if (g) { picked = g.dataset.goto; renderPlugins(); $('#pd').scrollIntoView({block:'start'}); return; }
+  if (e.target.id === 'pd-save') { Object.assign(saved, cur); justSaved = true; rerenderForm(); }
+  if (e.target.id === 'pd-reset') { cur = {...saved}; justSaved = false; rerenderForm(); }
+});
+$('#pd').addEventListener('input', e => {
+  if (e.target.id === 'comic-days') { cur.comic = Number(e.target.value); justSaved = false;
+    const pos = e.target.value; rerenderForm(); const r = $('#comic-days'); r.value = pos; r.focus(); }
+});
+$('#pd').addEventListener('change', e => {
+  if (e.target.id === 'pd-enabled' && !e.target.checked) {
+    const need = usedBy(picked).filter(r => r[1]==='need').map(r => r[0]);
+    const hint = usedBy(picked).filter(r => r[1]==='hint').map(r => r[0]);
+    let msg = '停用 ' + picked + '？';
+    if (need.length) msg += '\n\n' + need.join('、') + ' 必须用到它，停用后它们也会用不了。';
+    if (hint.length) msg += '\n' + hint.join('、') + ' 会少一样可以让她用的能力。';
+    if (!confirm(msg + '\n（样稿，不会真的执行）')) e.target.checked = true;
+    return;
+  }
+  if (e.target.dataset.time) { cur[e.target.dataset.time] = e.target.value; justSaved = false; rerenderForm(); }
+});
+
+document.querySelectorAll('[data-tab]').forEach(t => t.addEventListener('click', () => {
+  document.querySelectorAll('[data-tab]').forEach(x => x.setAttribute('aria-selected', x===t));
+  document.querySelectorAll('[data-panel]').forEach(p => p.hidden = p.dataset.panel !== t.dataset.tab);
+}));
+const tints = ['rgba(92,128,176,.45)','rgba(199,107,107,.45)','rgba(110,154,98,.45)','rgba(215,166,74,.6)'];
+document.addEventListener('click', e => {
+  const v = e.target.closest('[data-view]'); if (!v) return;
+  const [title, meta, n] = v.dataset.view.split('|');
+  $('#viewer-title').textContent = title; $('#viewer-meta').textContent = meta;
+  $('#viewer-pages').innerHTML = Array.from({length:Number(n)}, (_, i) => `<div class="wash" style="--a:${tints[i%4]}">${Number(n) > 1 ? '第 ' + (i+1) + ' 页' : '配图'}</div>`).join('');
+  $('#viewer').showModal();
+});
+$('#viewer-close').addEventListener('click', () => $('#viewer').close());
+$('#viewer').addEventListener('click', e => { if (e.target.id === 'viewer') $('#viewer').close(); });
+
+let silenced = false;
+$('#silence-btn').addEventListener('click', () => {
+  if (!confirm(silenced ? '解除全部静默？' : '全部静默：所有伴侣立即停止对外发言。确定？')) return;
+  silenced = !silenced;
+  $('#silence-banner').hidden = !silenced;
+  $('#silence-btn').textContent = silenced ? '解除全部静默' : '全部静默';
+  $('#silence-since').textContent = new Date().toTimeString().slice(0,5);
+});
+document.addEventListener('click', e => { const b=e.target.closest('[data-confirm]'); if(b) confirm(b.dataset.confirm + '\n（样稿，不会真的执行）'); });
+$('#login-form').addEventListener('submit', e => { e.preventDefault(); location.hash = '#overview'; });
+
+function route(){
+  const page = (location.hash || '#login').slice(1);
+  const inApp = ['overview','plugins','works'].includes(page);
+  $('#login-root').hidden = inApp;
+  $('#app').hidden = !inApp;
+  ['overview','plugins','works'].forEach(p => $('#page-'+p).hidden = p !== page);
+  document.querySelectorAll('[data-foot]').forEach(f => f.hidden = f.dataset.foot !== page);
+  document.querySelectorAll('nav.main a').forEach(a => {
+    if (a.dataset.page === page) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+  });
+  window.scrollTo(0,0);
+  if (page === 'plugins') requestAnimationFrame(drawLines);
+}
+renderPlugins();
+window.addEventListener('hashchange', route);
+route();
+</script>
+</body>
+</html>
