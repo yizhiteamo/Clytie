@@ -672,6 +672,33 @@ async def test_schedule_panel_reports_only_brief_time_and_opening_quota(tmp_path
     assert (await schedule_panel(plugin))["quotas"][0]["used"] == 0
 
 
+@pytest.mark.parametrize(
+    "outcome", ["unknown", "declined", "failed", "interrupted", "superseded", "not_found"]
+)
+async def test_schedule_panel_brief_outcome_and_decline_retry(tmp_path, outcome):
+    plugin, ctx = await setup(
+        tmp_path, start=local("2026-06-15", "07:00"), topics=[], retry_after_decline_hours=[1, 1]
+    )
+    assert await offer(plugin, "paper", "brief") == "accepted"
+    [slot] = (await schedule_panel(plugin))["items"]
+    ctx.clock.set(local("2026-06-15", slot["at"]))
+    await tick(plugin, ctx.clock)
+    assert ctx.proactive.calls[-1][2] == "news_brief"
+    finish(ctx, outcome)
+    await tick(plugin, ctx.clock)
+    expected = "done" if outcome == "unknown" else "skipped"
+    assert (await schedule_panel(plugin))["items"] == [{**slot, "state": expected}]
+
+    if outcome == "declined":
+        ctx.clock.advance(3600)
+        await tick(plugin, ctx.clock)
+        assert len(ctx.proactive.calls) == 2
+        assert (await schedule_panel(plugin))["items"] == [{**slot, "state": "planned"}]
+        finish(ctx, "sent")
+        await tick(plugin, ctx.clock)
+        assert (await schedule_panel(plugin))["items"] == [{**slot, "state": "done"}]
+
+
 @pytest.mark.parametrize("reason", ["limit", "paused"])
 async def test_schedule_panel_brief_skipped_by_rules_and_next_day_replanned(tmp_path, reason):
     plugin, ctx = await setup(

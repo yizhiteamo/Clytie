@@ -424,8 +424,9 @@ async def exercise_works(tab, backend, width):
     )
     assert await tab.script("!document.querySelector('.comic h2 b')")
     await tab.click('[data-page="overview"]')
-    await tab.until(
-        "q('.lead').innerText.includes('接下来，20:40 小剧场。') && q('.tl-band') && q('.ev.todo') && q('.ev.skipped')"
+    await tab.until("q('.tl-band') && q('.ev.todo') && q('.ev.skipped')")
+    assert await tab.script("document.querySelector('.lead').textContent") == (
+        "今天发了 1 条动态，完成了 2 个委托。接下来：20:40 小剧场。"
     )
     await tab.until("q('#quotas').innerText.includes('主动开口')")
     await tab.capture("overview-panels", width)

@@ -210,7 +210,7 @@ export function overview(context, data, schedules) {
   const quotas = schedules.flatMap(p => p.data?.quotas || []);
   const next = items.filter(e => e.state === "planned" && e.at >= formatDate(now, zone))
     .sort((a, b) => a.at.localeCompare(b.at))[0];
-  $(".lead").textContent = summary(events) + (next ? `接下来，${next.at} ${next.label}。` : "");
+  $(".lead").textContent = summary(events) + (next ? `接下来：${next.at} ${next.label}。` : "");
   $("#uptime").textContent = elapsed(status.uptime);
   $("#backup").textContent = status.last_backup_at ? stamp(status.last_backup_at, zone) : "暂无记录";
   card(context, data);

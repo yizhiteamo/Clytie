@@ -105,6 +105,20 @@ async def test_schedule_panel_remembers_outcome_until_local_midnight(tmp_path, r
     assert tomorrow["state"] == "planned"
 
 
+@pytest.mark.parametrize(
+    "outcome", ["unknown", "declined", "failed", "interrupted", "superseded", "not_found"]
+)
+async def test_schedule_panel_feed_outcome(tmp_path, outcome):
+    plugin, ctx = await setup(tmp_path, min_daily=0, chances_per_day=1, max_daily=2)
+    [slot] = (await schedule_panel(plugin))["items"]
+    await next_tick(plugin, ctx)
+    [trace] = ctx.feed.outcomes
+    ctx.feed.outcomes[trace] = ProactiveOutcome(status=outcome)
+    await plugin.on_tick(None)
+    expected = "done" if outcome == "unknown" else "skipped"
+    assert (await schedule_panel(plugin))["items"] == [{**slot, "state": expected}]
+
+
 async def test_schedule_panel_upgrade_only_keeps_future_slots_and_existing_counts(tmp_path):
     plugin, ctx = await setup(tmp_path, chances_per_day=2)
     old = await ctx.storage.get("schedule")

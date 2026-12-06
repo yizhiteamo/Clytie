@@ -492,9 +492,7 @@ class Schedule:
         if opening is None or outcome.status == "pending":
             return False
         if opening["reason"] == "news_brief" and opening["day"] == s.day and s.brief_panel:
-            s.brief_panel["state"] = (
-                "skipped" if outcome.status in {"superseded", "not_found"} else "done"
-            )
+            s.brief_panel["state"] = "done" if outcome.status in {"sent", "unknown"} else "skipped"
         if outcome.status in {"sent", "unknown"}:
             return self.sent(trace, outcome.sent_at or now, confirmed=outcome.status == "sent")
         if outcome.status == "declined":

@@ -140,7 +140,7 @@ class Plugin:
         panel = self.state["panel"]
         if panel["pending"] is not None:
             entry = panel["pending"]
-            entry["state"] = "skipped" if outcome.status in {"superseded", "not_found"} else "done"
+            entry["state"] = "done" if outcome.status in {"sent", "unknown"} else "skipped"
             panel["past"].append(entry)
             panel["pending"] = None
         if outcome.status == "declined":
