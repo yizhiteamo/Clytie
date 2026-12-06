@@ -10,9 +10,10 @@ from jsonschema import Draft202012Validator
 from clytie.api.auth import APIError
 from clytie.api.operations import companion_operation
 from clytie.config import load_home
+from clytie.supervisor.board import Board
 from clytie.supervisor.common import Audit
 
-from .host_helpers import ROOT, SOURCE, enable, host, plugin
+from .host_helpers import ROOT, enable, host, plugin
 from .test_api_management import management
 from .test_config import make_home, write_yaml
 
@@ -22,6 +23,37 @@ PLAN = GET + "/plan"
 APPLY = "/companions/<cid>/config/apply"
 CREDENTIAL_MARKER = "x-clytie-secret"
 NUMBER = {"type": "integer", "minimum": 0, "maximum": 9, "default": 1}
+STATEFUL = """
+from clytie.sdk import PluginUnavailable
+
+
+class Plugin:
+    live = 0
+    peak = 0
+    calls = []
+    fail_recovery = False
+
+    async def start(self, ctx):
+        self.ctx = ctx
+        self.limit = ctx.config["limit"]
+        cls = type(self)
+        cls.live += 1
+        cls.peak = max(cls.peak, cls.live)
+        previous = await ctx.storage.get("schedule")
+        cls.calls.append(("start", self.limit, previous))
+        self.schedule = {"limit": self.limit, "completed": (previous or {}).get("completed", 0)}
+        await ctx.storage.set("schedule", self.schedule)
+        if self.limit == 9 or cls.fail_recovery:
+            self.schedule["completed"] = -1
+            await ctx.state.set({"status": "failed_trial"})
+            raise PluginUnavailable("trial_failed" if self.limit == 9 else "recovery_failed")
+
+    async def stop(self):
+        cls = type(self)
+        cls.calls.append(("stop", self.limit))
+        await self.ctx.storage.set("schedule", self.schedule)
+        cls.live -= 1
+"""
 
 
 @pytest.fixture
@@ -45,7 +77,7 @@ def api(tmp_path):
     plugin(
         home,
         PID,
-        source=SOURCE.replace("self.seen = []", "if ctx.config['limit'] == 9: raise ValueError()"),
+        source=STATEFUL,
         hot_reload=True,
         config={
             "type": "object",
@@ -218,31 +250,87 @@ async def test_stale_expired_and_validation_rollback(api):
     assert not (await call(api))["history"]
 
 
-async def test_reload_keeps_previous_runtime_on_failure_then_resets(api):
+@pytest.fixture
+async def running_plugin(api):
     h = host(api.home, clock=api.clock)
     h.configure_report(load_home(api.home))
     await enable(h, PID)
     runtime = SimpleNamespace(home=api.home, clock=api.clock, cid=CID, host=h, agent=None)
-    notices = []
 
     async def request(cid, op, args, **kwargs):
         return await companion_operation(runtime, op, args)
 
     api.svc.rows[CID]["state"] = "running"
     api.svc.request = request
-    api.svc.board = SimpleNamespace(config_result=lambda *args: notices.append(args))
+    api.svc.board = Board(api.home, api.clock, h.log)
+    old = h.runtimes[CID, PID]
+    old.plugin.schedule["completed"] = 7
+    await old.ctx.state.set({"status": "ready"})
     try:
-        old = h.runtimes[CID, PID]
-        preview = await plan(api, {"/limit": 9})
-        assert preview["effect"] == "hot"
-        assert await apply(api, preview) == {"result": "saved_not_applied"}
-        assert h.runtimes[CID, PID] is old and old.status == "active"
-        assert old.ctx.config["limit"] == 3
-        assert notices == [(CID, PID, "saved_not_applied")]
-        assert await apply(api, await plan(api, reset=["/limit"])) == {"result": "applied"}
-        assert h.runtimes[CID, PID].ctx.config["limit"] == 2
-        assert old.status == "disabled" and notices[-1] == (CID, PID, "applied")
-        assert "limit" not in h.settings[CID]["plugins"][PID]["config"]
+        yield h, old, api.svc.board.active
+    finally:
+        await h.close()
+
+
+async def test_reload_stops_before_start_and_keeps_new_schedule(api, running_plugin):
+    h, old, notices = running_plugin
+    preview = await plan(api, {"/limit": 5})
+    assert preview["effect"] == "hot"
+    assert await apply(api, preview) == {"result": "applied"}
+    current = h.runtimes[CID, PID]
+    assert old.status == "disabled" and current.status == "active"
+    assert old.plugin.peak == old.plugin.live == 1
+    assert old.plugin.calls == [
+        ("start", 3, None),
+        ("stop", 3),
+        ("start", 5, {"limit": 3, "completed": 7}),
+    ]
+    assert await current.storage.get("schedule") == {"limit": 5, "completed": 7}
+    assert not notices
+
+
+async def test_reload_recovers_previous_config_on_failure_then_resets(api, running_plugin):
+    h, old, notices = running_plugin
+    assert await apply(api, await plan(api, {"/limit": 9})) == {"result": "saved_not_applied"}
+    restored = h.runtimes[CID, PID]
+    assert old.status == "disabled" and restored is not old and h.is_active(CID, PID)
+    assert old.plugin.peak == old.plugin.live == 1
+    assert restored.ctx.config["limit"] == 3
+    assert old.plugin.calls[-2:] == [("stop", 9), ("start", 3, {"limit": 3, "completed": 7})]
+    assert await restored.storage.get("schedule") == {"limit": 3, "completed": 7}
+    assert h.states[CID][PID] == {"status": "ready"}
+    assert list(notices) == [f"saved_not_applied:{CID}:{PID}"]
+    assert await apply(api, await plan(api, reset=["/limit"])) == {"result": "applied"}
+    assert h.runtimes[CID, PID].ctx.config["limit"] == 2
+    assert restored.status == "disabled" and not notices
+    assert "limit" not in h.settings[CID]["plugins"][PID]["config"]
+
+
+async def test_reload_recovery_failure_uses_normal_start_failure(api, running_plugin):
+    h, old, notices = running_plugin
+    type(old.plugin).fail_recovery = True
+    assert await apply(api, await plan(api, {"/limit": 9})) == {"result": "saved_not_applied"}
+    failed = h.runtimes[CID, PID]
+    assert not h.is_active(CID, PID) and failed.status == "start_failed"
+    assert failed.failure_code == h.states[CID][PID]["code"] == "recovery_failed"
+    assert old.plugin.peak == 1 and old.plugin.live == 0
+    assert await old.storage.get("schedule") == {"limit": 3, "completed": 7}
+    assert list(notices) == [f"saved_not_applied:{CID}:{PID}"]
+
+
+async def test_reload_missing_dependency_leaves_running_state_untouched(tmp_path):
+    plugin(tmp_path, "test-base")
+    plugin(tmp_path, PID, hot_reload=True, dependencies={"test-base": {"version": ">=1"}})
+    h = host(tmp_path)
+    try:
+        current = await enable(h, PID)
+        await current.ctx.state.set({"status": "ready"})
+        h.runtimes[CID, "test-base"].status = "start_failed"
+        assert await h.apply_config(CID, PID, SimpleNamespace(valid=True)) == {
+            "outcome": "rejected"
+        }
+        assert h.runtimes[CID, PID] is current and current.status == "active"
+        assert h.states[CID][PID] == {"status": "ready"}
     finally:
         await h.close()
 
@@ -270,9 +358,63 @@ async def test_backup_validates_config_history_before_copy(api, tmp_path):
     assert b"fake-secret" not in (work / relative).read_bytes()
     log = api.home / relative
     log.write_bytes(log.read_bytes().replace(b'"/text"', b'"/private_value"'))
+    capture_deployment(api.home, tmp_path / "private", [CID], ROOT, lambda: None)
+    assert (tmp_path / "private" / relative).read_bytes() == b""
+    log.write_bytes(log.read_bytes() + b'{"invalid":true}\n')
     with pytest.raises(SourceError, match="opaque_configuration_history"):
         capture_deployment(api.home, tmp_path / "bad", [CID], ROOT, lambda: None)
     assert not (tmp_path / "bad" / relative).exists()
+
+
+@pytest.mark.parametrize("change", ["readonly", "removed", "renamed", "complex"])
+async def test_backup_skips_only_stale_change_rows(api, tmp_path, change):
+    from clytie.backup.deployment_capture import capture_deployment
+
+    plugin(api.home, "test-kept", config={"type": "object", "properties": {"limit": NUMBER}})
+    companion = api.home / "companions" / CID / "companion.yaml"
+    config = yaml.safe_load(companion.read_bytes())
+    config["plugins"]["test-kept"] = {"enabled": True, "config": {"limit": 1}}
+    write_yaml(companion, config)
+    await apply(api, await plan(api, {"/text": "fictional-old", "/limit": 5}))
+    await apply(api, await plan(api, {"/limit": 6}, pid="test-kept"))
+    await apply(api, await plan(api, {"/flag": True}))
+    relative = f"companions/{CID}/config-history/changes.jsonl"
+    before = (api.home / relative).read_bytes()
+    if change in {"removed", "renamed"}:
+        # Exercise the log independently of historical YAML credential checks.
+        history = (api.home / relative).parent
+        saved = history.rename(tmp_path / "yaml-history")
+        history.mkdir()
+        (saved / "changes.jsonl").rename(api.home / relative)
+    directory = api.home / "plugins" / PID
+    if change == "removed":
+        directory.rename(tmp_path / "uninstalled")
+    else:
+        path = directory / "plugin.json"
+        manifest = json.loads(path.read_bytes())
+        props = manifest["config"]["properties"]
+        if change == "readonly":
+            props["text"]["x-ui"] = {"readonly": True}
+        elif change == "renamed":
+            props["new_text"] = props.pop("text")
+        else:
+            props["text"] = {"oneOf": [{"type": "string"}, {"type": "integer"}]}
+        path.write_text(json.dumps(manifest), encoding="utf8")
+    stage = tmp_path / "stage"
+    capture_deployment(api.home, stage, [CID], ROOT, lambda: None)
+    copied = (stage / relative).read_bytes()
+    lines = before.splitlines(keepends=True)
+    assert copied == (lines[1] if change == "removed" else lines[1] + lines[2])
+    assert (api.home / relative).read_bytes() == before
+
+
+async def test_backup_still_rejects_old_yaml_without_plugin_manifest(api, tmp_path):
+    from clytie.backup.deployment_capture import capture_deployment
+
+    await apply(api, await plan(api, {"/text": "fictional-old"}))
+    (api.home / "plugins" / PID).rename(tmp_path / "uninstalled")
+    with pytest.raises(ValueError, match="opaque_credential_config"):
+        capture_deployment(api.home, tmp_path / "stage", [CID], ROOT, lambda: None)
 
 
 async def test_history_and_plan_bind_actor_and_are_single_use(api):

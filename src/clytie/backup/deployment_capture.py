@@ -60,12 +60,17 @@ def _checked_changes(home, root, raw):
     """Only back up known, editable fields. Never treat an opaque log as a document."""
     from .source import SourceError
 
-    fields = {}
     try:
         rows = read_history(raw)
-        for row in rows:
-            pid = row["plugin_id"]
-            if pid not in fields:
+    except (ValueError, TypeError):
+        raise SourceError("opaque_configuration_history") from None
+
+    fields = {}
+    kept = []
+    for row in rows:
+        pid = row["plugin_id"]
+        if pid not in fields:
+            try:
                 paths = [
                     base / "plugins" / pid / "plugin.json"
                     for base in (home, root)
@@ -78,11 +83,12 @@ def _checked_changes(home, root, raw):
                     for parts, reason, group in fields_for_schema(thaw(manifest.data["config"]))
                     if not group and not reason
                 }
-            if any(change["path"] not in fields[pid] for change in row["changes"]):
-                raise ValueError("unknown_history_field")
-        return b"".join(canonical(row) + b"\n" for row in rows)
-    except (ValueError, TypeError, OSError):
-        raise SourceError("opaque_configuration_history") from None
+            except (ValueError, TypeError, OSError, KeyError):
+                # Without a unique, readable manifest no change for this plugin is safe.
+                fields[pid] = set()
+        if all(change["path"] in fields[pid] for change in row["changes"]):
+            kept.append(canonical(row) + b"\n")
+    return b"".join(kept)
 
 
 def capture_deployment(home, work, companions, repo_root, check):

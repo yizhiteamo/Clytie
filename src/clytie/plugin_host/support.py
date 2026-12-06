@@ -71,11 +71,13 @@ async def timed(operation, clock, seconds):
 
 
 class FileStorage:
-    def __init__(self, path, clock):
+    def __init__(self, path, clock, *, staged=False):
         self.path, self.clock = Path(path), clock
         self.path.mkdir(parents=True, exist_ok=True)
         self._file = contained(self.path, self.path / ".values.json")
         self._lock = asyncio.Lock()
+        self._staged = staged
+        self._pending = None
 
     @staticmethod
     def _key(key):
@@ -83,12 +85,27 @@ class FileStorage:
             raise ValueError("storage key must be a string of at most 200 characters")
 
     def _load(self):
+        if self._pending is not None:
+            return self._pending
         if not self._file.exists():
             return {}
         value = json.loads(contained(self.path, self._file).read_text(encoding="utf-8"))
         if not isinstance(value, dict):
             raise ValueError("invalid plugin key-value file")
         return value
+
+    def _save(self, values):
+        if self._staged:
+            self._pending = values
+        else:
+            atomic_write(self._file, json.dumps(values, ensure_ascii=False).encode())
+
+    def _commit_start(self):
+        """Failed starts (including their stop hooks) never publish private writes."""
+        if self._pending is not None:
+            atomic_write(self._file, json.dumps(self._pending, ensure_ascii=False).encode())
+            self._pending = None
+        self._staged = False
 
     async def get(self, key):
         self._key(key)
@@ -105,7 +122,7 @@ class FileStorage:
         async with self._lock:
             values = self._load()
             values[key] = value
-            atomic_write(self._file, json.dumps(values, ensure_ascii=False).encode())
+            self._save(values)
 
     async def delete(self, key):
         self._key(key)
@@ -113,7 +130,7 @@ class FileStorage:
         async with self._lock:
             values = self._load()
             values.pop(key, None)
-            atomic_write(self._file, json.dumps(values, ensure_ascii=False).encode())
+            self._save(values)
 
     async def keys(self, prefix=""):
         self._key(prefix)
