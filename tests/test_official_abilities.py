@@ -27,12 +27,15 @@ def test_official_tool_and_behavior_abilities():
         data = manifests[plugin_id].data
         tools = data["contributes"]["tools"]
         assert {tool["name"]: tool["ability"]["name"] for tool in tools} == names
-        floor = {"image-gen": "0.29", "web-tools": "0.31"}.get(plugin_id, "0.28")
+        floor = {"image-gen": "0.29", "web-tools": "0.31", "comic-maker": "0.34"}.get(
+            plugin_id, "0.28"
+        )
         assert data["requires"]["sdk"] == f">={floor},<1.0"
     proactive = manifests["proactive-chat"].data
     assert proactive["ability"]["name"] == "主动聊天"
     assert proactive["ability"]["audience"] == ("owner",)
-    assert proactive["requires"]["sdk"] == ">=0.28,<1.0"
+    assert proactive["requires"]["sdk"] == ">=0.34,<1.0"
+    assert manifests["social-feed"].data["requires"]["sdk"] == ">=0.34,<1.0"
 
     for plugin_id in ("chat-timing", "reply-form", "example-behavior", "echo-tool"):
         data = manifests[plugin_id].data
