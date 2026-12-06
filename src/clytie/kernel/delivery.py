@@ -149,7 +149,7 @@ class Delivery:
         self._conversations = WeakValueDictionary()
         self.active_tokens = {}
         self.log = log
-        self.silenced = False
+        self.silence_event = asyncio.Event()
         self.session_ending = False
         self.channel_errors = {}
         self.workers = set()
@@ -158,6 +158,17 @@ class Delivery:
         self.share_guard = None
         self.feed_platform_plugin = None
         self.safety_belt = None
+
+    @property
+    def silenced(self):
+        return self.silence_event.is_set()
+
+    @silenced.setter
+    def silenced(self, on):
+        if on:
+            self.silence_event.set()
+        else:
+            self.silence_event.clear()
 
     async def _record_receipt(self, finalization, intent_id, n, receipt, *, retry=False):
         if self.safety_belt is None:

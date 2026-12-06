@@ -50,6 +50,26 @@ def message(role, text):
     return ChatMessage(role=role, parts=[TextPart(text=text)])
 
 
+def share_marker(record, intent):
+    if record.get("feed_share_of") and not (intent.get("split") or {}).get("index"):
+        return "（你把刚发的动态分享到了群里）"
+    return ""
+
+
+def share_explanation(config, conversation, owner_private):
+    targets = config.get("share_to")
+    if not targets:
+        return ""
+    if owner_private:
+        destination = "主人指定的群"
+    elif conversation.kind == "group" and conversation.conversation_id in targets:
+        destination = "这个群"
+    else:
+        return ""
+    qualifier = "" if config.get("share") == "all" else "带漫画的"
+    return f"你发的{qualifier}动态会同时分享到{destination}"
+
+
 def history_time(value):
     instant = datetime.fromisoformat(value.replace("Z", "+00:00"))
     return instant.astimezone(timezone.utc).isoformat(timespec="microseconds")
@@ -65,6 +85,11 @@ class HistoryMessage(NamedTuple):
     ref: dict | None
     display_time: datetime
     historical: bool
+    marker: str = ""
+
+    @property
+    def display_prefix(self):
+        return self.prefix + self.marker
 
 
 def reply_history(history, events, catch_up, visible_sources, limits, labels):
@@ -387,6 +412,7 @@ class Context:
                 and self.visible(record, conversation)
             ):
                 parts = [PART.validate_python(p) for p in row.get("parts") or []]
+                marker = share_marker(record, row)
                 if image_info:
                     offsets, media, prefix = image_info
                     body, extra = self.render_with_images(
@@ -395,13 +421,13 @@ class Context:
                         row["intent_id"],
                         row.get("created_at", record["created_at"]),
                         image_rank,
-                        prefix,
+                        prefix + marker,
                         outgoing=True,
                         render=render_parts,
                     )
                     offsets.add_quote(extra)
-                    return body
-                return render_parts(parts)
+                    return marker + body
+                return marker + render_parts(parts)
         return "引用了一条看不到的消息"
 
     def history_rows(self, ledger, conversation, current_ids, *, keys=None):
@@ -459,6 +485,7 @@ class Context:
                 None,
                 datetime.fromisoformat(history_time(delivered) if delivered else created),
                 False,
+                share_marker(record, row),
             )
 
     def _read_history_tables(self, conversation, messages, quotes=()):
@@ -683,15 +710,19 @@ class Context:
                 result.append(message("system", active))
         if agent.config.get("feed") and (writing_feed or conversation.scene != "stranger_private"):
             owner_private = (
-                not writing_feed
-                and not proactive
+                owner
                 and conversation.kind == "private"
-                and actor is not None
-                and actor.role == "owner"
-                and actor.actor_id == agent.admission.owner
+                and partner.actor_id == agent.admission.owner
             )
+            explanation = share_explanation(agent.config["feed"], conversation, owner_private)
             summary, numbers = await run_sync(
-                agent.ledger, lambda: recent_feed(agent.ledger, owner_private=owner_private)
+                agent.ledger,
+                partial(
+                    recent_feed,
+                    agent.ledger,
+                    owner_private=owner_private and not proactive,
+                    explanation=explanation,
+                ),
             )
             result.append(message("system", summary))
             if images is not None:
@@ -939,11 +970,11 @@ class Context:
             item.key,
             item.at,
             2,
-            item.prefix,
+            item.display_prefix,
             item.role == "assistant",
             render=render,
         )
-        return item, item.prefix + text, item.prefix + text_parts(query_parts), offsets
+        return item, item.display_prefix + text, item.prefix + text_parts(query_parts), offsets
 
     async def history_line(
         self,

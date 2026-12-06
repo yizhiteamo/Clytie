@@ -1526,12 +1526,18 @@ class Agent:
         finalization,
         *,
         rewrite=False,
+        share_lead=False,
         hide_private=False,
         prepared=False,
         deadline=None,
     ):
         token.raise_if_cancelled()
-        record = None if prepared else await finalization.persist(self.ledger.get, "record", trace)
+        purpose = "rewrite" if rewrite else "reply"
+        if share_lead:
+            purpose = "feed_share_lead"
+        record = None
+        if not prepared and not share_lead:
+            record = await finalization.persist(self.ledger.get, "record", trace)
         limit = deadline or self.clock.now() + timedelta(
             seconds=self.config.get("agent", {}).get("model_call_seconds", 120)
         )
@@ -1545,13 +1551,13 @@ class Agent:
                 record["model_calls"] = record.get("model_calls", 0) + 1
                 self.ledger.put("record", trace, record)
 
-        if not prepared:
+        if not prepared and not share_lead:
             await finalization.persist(record_model_call)
         token.raise_if_cancelled()
         child = token.child()
         manifest = self.host.manifests.get(self.config["model"]["plugin"])
         stable_tools = (
-            not rewrite and manifest is not None and requires_sdk_at_least(manifest, "0.27")
+            purpose == "reply" and manifest is not None and requires_sdk_at_least(manifest, "0.27")
         )
         model_tools = specs
         if stable_tools and not isinstance(conversation, FeedScene):
@@ -1563,7 +1569,9 @@ class Agent:
             trace_id=trace,
             budget=Budget(
                 deadline=limit,
-                max_tool_rounds=self.config.get("agent", {}).get("max_tool_rounds", 4),
+                max_tool_rounds=0
+                if share_lead
+                else self.config.get("agent", {}).get("max_tool_rounds", 4),
             ),
         )
         duration_ms = None
@@ -1586,6 +1594,12 @@ class Agent:
         finalization.track(task)
         timer = asyncio.create_task(self.clock.sleep_until(limit))
         cancelled = asyncio.create_task(token.wait())
+        interrupts = []
+        if share_lead:
+            interrupts = [
+                asyncio.create_task(self.feed_shares.stopping.wait()),
+                asyncio.create_task(self.kernel.delivery.silence_event.wait()),
+            ]
         watched = False
         result_observed = False
         usage_recorded = False
@@ -1597,14 +1611,14 @@ class Agent:
             self.ledger.audit(
                 "model.usage",
                 trace_id=trace,
-                purpose="rewrite" if rewrite else "reply",
+                purpose=purpose,
                 plugin=self.config["model"]["plugin"],
                 input_tokens=result.usage.input_tokens,
                 output_tokens=result.usage.output_tokens,
                 duration_ms=duration_ms,
                 cached_input_tokens=result.usage.cached_input_tokens,
                 cache_write_input_tokens=result.usage.cache_write_input_tokens,
-                **({} if rewrite else {"prepared": prepared}),
+                **({"prepared": prepared} if purpose == "reply" else {}),
                 image_count=sum(p.type == "image" for m in messages for p in m.parts),
                 image_bytes=sum(
                     p.asset.size for m in messages for p in m.parts if p.type == "image" and p.asset
@@ -1623,7 +1637,7 @@ class Agent:
             def audit_late_model_result():
                 with self.ledger.transaction():
                     audit_usage(result, "late")
-                    if not prepared:
+                    if not prepared and not share_lead:
                         self.ledger.audit(
                             "model.late_result",
                             trace_id=trace,
@@ -1633,9 +1647,18 @@ class Agent:
             await finalization.persist(audit_late_model_result)
 
         try:
+            if share_lead:
+                await finalization.persist(record_model_call)
             done, _ = await asyncio.wait(
-                {task, timer, cancelled}, return_when=asyncio.FIRST_COMPLETED
+                {task, timer, cancelled, *interrupts}, return_when=asyncio.FIRST_COMPLETED
             )
+            # 分享不等待取消宽限期。finally 立即取消调用，迟到结果只补记用量。
+            if share_lead:
+                if any(waiter in done for waiter in interrupts) or task.cancelled():
+                    raise RuntimeError("share lead interrupted")
+                if task not in done or self.clock.now() >= limit:
+                    child.cancel("deadline")
+                    raise TimeoutError("model deadline")
             if task not in done:
                 child.cancel("cancelled" if token.cancelled else "deadline")
                 grace = asyncio.create_task(self.clock.sleep(self.kernel.grace))
@@ -1679,7 +1702,9 @@ class Agent:
                 watched = True
             timer.cancel()
             cancelled.cancel()
-            await asyncio.gather(timer, cancelled, return_exceptions=True)
+            for waiter in interrupts:
+                waiter.cancel()
+            await asyncio.gather(timer, cancelled, *interrupts, return_exceptions=True)
 
     @asynccontextmanager
     async def _presence(self, trace, conversation, actor, events):

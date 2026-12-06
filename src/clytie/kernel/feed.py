@@ -25,7 +25,7 @@ class FeedIntent(DeliveryIntent):
     post_id: str | None = None
 
 
-def recent_feed(ledger, *, owner_private):
+def recent_feed(ledger, *, owner_private, explanation=""):
     rows = ledger.db.execute(
         """SELECT data FROM intent WHERE json_extract(data,'$.kind')='feed'
            AND json_extract(data,'$.status')='sent'
@@ -46,9 +46,10 @@ def recent_feed(ledger, *, owner_private):
         prefix = f"#{number} {instant:%Y-%m-%d %H:%M} {count}张图 {state} "
         entries.append((prefix, text))
         refs[number] = row["intent_id"]
-    title = "最近的动态"
-    room = 400 - len(title) - sum(len(prefix) + 1 for prefix, _ in entries)
-    lines = [title]
+    lines = ["最近的动态"]
+    if explanation:
+        lines.append(explanation)
+    room = 400 - len("\n".join(lines)) - sum(len(prefix) + 1 for prefix, _ in entries)
     for index, (prefix, text) in enumerate(entries):
         excerpt = text[: room // (len(entries) - index)]
         room -= len(excerpt)
