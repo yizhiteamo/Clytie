@@ -5,7 +5,7 @@
   "summary": "按作息、节日和聊天间隔，在主人的私聊里提出开口的话题。",
   "category": "behavior",
   "ability": {"name": "主动聊天", "text": "会主动找主人聊天，有值得分享的订阅新闻时也可以发简报", "audience": ["owner"]},
-  "version": "0.3.0",
+  "version": "0.4.0",
   "requires": {"sdk": ">=0.34,<1.0"},
   "entry": "plugin:Plugin",
   "permissions": ["message.proactive"],
@@ -29,7 +29,7 @@
   },
   "config": {
     "x-ui": {"groups": [
-      {"title": "主动开口", "keys": ["conversation", "topics", "max_openings_per_day", "max_attempts_per_day", "min_gap_minutes", "chatting_minutes"]},
+      {"title": "主动开口", "keys": ["conversation", "topics", "whim_per_day", "max_openings_per_day", "max_attempts_per_day", "min_gap_minutes", "chatting_minutes"]},
       {"title": "休息和早安", "keys": ["owner_rest", "companion_rest", "morning_jitter_minutes", "breaking_at_night"]},
       {"title": "等待和重试", "keys": ["silence_hours", "backoff_minutes", "retry_after_decline_hours"]}
     ]},
@@ -137,10 +137,14 @@
         "x-ui": {"label": "早安时间浮动", "help": "让每天的早安时间稍有变化。", "unit": "分钟"},
         "type": "integer", "minimum": 0, "maximum": 60, "default": 20
       },
+      "whim_per_day": {
+        "x-ui": {"label": "每天想起来就说", "help": "在双方醒着时随机安排几次聊天机会。设为 0 可关闭。", "unit": "次"},
+        "type": "integer", "minimum": 0, "maximum": 20, "default": 5
+      },
       "topics": {
-        "x-ui": {"label": "主动聊天话题", "help": "选择早安、久未聊天和节日等开口时机。"},
-        "type": "array", "uniqueItems": true, "default": ["good_morning", "long_silence", "festival"],
-        "items": {"enum": ["good_morning", "long_silence", "festival"]}
+        "x-ui": {"label": "主动聊天话题", "help": "选择早安、久未聊天、节日和想起来就说等开口时机。"},
+        "type": "array", "uniqueItems": true, "default": ["good_morning", "long_silence", "festival", "whim"],
+        "items": {"enum": ["good_morning", "long_silence", "festival", "whim"]}
       }
     }
   },

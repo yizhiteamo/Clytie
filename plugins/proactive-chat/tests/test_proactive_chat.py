@@ -639,6 +639,316 @@ async def schedule_panel(plugin):
     return (await getattr(plugin, route["handler"])({}))["json"]
 
 
+async def whim_setup(tmp_path, **changes):
+    # 这段时间恰好能放下三个点，分别是 09:30、10:00、10:30。
+    config = {
+        "topics": ["whim"],
+        "owner_rest": {"from": "10:31", "to": "08:00"},
+        "whim_per_day": 3,
+    }
+    return await setup(tmp_path, start=local("2026-06-15", "07:00"), **(config | changes))
+
+
+async def test_whim_daily_plan_survives_restart_and_replans_tomorrow(tmp_path):
+    p, ctx = await setup(
+        tmp_path,
+        start=local("2026-06-15", "07:00"),
+        owner_rest={"from": "22:00", "to": "11:00"},
+        min_gap_minutes=75,
+    )
+    slots = (await schedule_panel(p))["items"]
+    assert len(slots) == (await status(p))["whim_today"] == 5
+    times = [local("2026-06-15", slot["at"]) for slot in slots]
+    assert all("11:00" <= row["at"] < "22:00" and row["state"] == "planned" for row in slots)
+    assert all(b - a >= timedelta(minutes=75) for a, b in zip(times, times[1:]))
+    assert not (await status(p))["whim_reduced"]
+    ctx.clock.set(times[0] + timedelta(minutes=1))
+    ctx.config = {**ctx.config, "whim_per_day": 20, "topics": ["whim"]}
+    p = load_plugin()
+    await p.start(ctx)
+    await tick(p, ctx.clock)
+    assert not ctx.proactive.calls
+    assert (await schedule_panel(p))["items"] == [{**slots[0], "state": "skipped"}, *slots[1:]]
+    row = await status(p)
+    assert row["next_whim_at"] == times[1].isoformat() and row["whim_used_today"] == 0
+    assert not row["whim_reduced"]
+    ctx.clock.set(local("2026-06-16", "00:00"))
+    row = await status(p)
+    assert row["whim_today"] == 9 and row["whim_reduced"]
+    assert len((await schedule_panel(p))["items"]) == 9
+
+
+async def test_whim_no_shared_awake_time(tmp_path):
+    p, ctx = await whim_setup(
+        tmp_path, companion_rest={"workday": {"from": "08:00", "to": "10:31"}}
+    )
+    row = await status(p)
+    assert row["whim_today"] == 0 and row["whim_reduced"] and row["next_whim_at"] is None
+    ctx.clock.set(local("2026-06-15", "10:31"))
+    await tick(p, ctx.clock)
+    assert not ctx.proactive.calls
+
+
+async def test_whim_waits_for_news_and_festival(tmp_path):
+    p, ctx = await whim_setup(tmp_path, topics=["festival", "whim"])
+    p.calendar.year(2026)["festivals"]["2026-06-15"] = ["测试节"]
+    p.schedule.state.festival_at = local("2026-06-15", "10:00").timestamp()
+    await offer(p, "story", "brief")
+    p.schedule.state.brief_delay_minutes = 30
+    ctx.clock.set(local("2026-06-15", "10:00"))
+    await offer(p, "headline", "breaking")
+    for reason in ("news_breaking", "news_brief", "festival", "whim"):
+        before = len(ctx.proactive.calls)
+        await tick(p, ctx.clock)
+        assert len(ctx.proactive.calls) == before + 1 and ctx.proactive.calls[-1][2] == reason
+        finish(ctx, "declined")
+        ctx.clock.advance(60)
+
+
+async def test_whim_instruction_chat_gap_unanswered_and_deferral(tmp_path):
+    p, ctx = await whim_setup(tmp_path, backoff_minutes=[35])
+    clock = ctx.clock
+    clock.set(local("2026-06-15", "09:30"))
+    await p.incoming(incoming(clock))
+    await tick(p, clock)
+    clock.advance(599)
+    await tick(p, clock)
+    assert not ctx.proactive.calls
+    clock.advance(1)
+    await tick(p, clock)
+    topic = (
+        "想起什么就可以找主人聊聊。比如你最近画的画、发的动态，你们之前聊过的事，"
+        "或者你自己正在想的事。想说就说，没什么想说的就不说，不用硬找话题。"
+    )
+    assert ctx.proactive.calls == [(TARGET, topic, "whim", True)]
+    finish(ctx, "sent")
+    for hm in ("10:00", "10:10", "10:14"):
+        clock.set(local("2026-06-15", hm))
+        await tick(p, clock)
+        assert len(ctx.proactive.calls) == 1
+    clock.advance(60)
+    await tick(p, clock)
+    assert ctx.proactive.calls[1] == (
+        TARGET,
+        topic + "主人之前没回，可能只是没看到。不要追问，也不要抱怨。",
+        "whim",
+        True,
+    )
+    finish(ctx, "sent")
+    await p.incoming(incoming(clock, index=2))
+    clock.set(local("2026-06-15", "10:30"))
+    await tick(p, clock)
+    assert len(ctx.proactive.calls) == 2
+    assert (await status(p))["unanswered"] == 0
+
+
+@pytest.mark.parametrize("admission", ["paused", "busy"])
+async def test_whim_expires_at_next_slot_and_rest(tmp_path, admission):
+    p, ctx = await whim_setup(tmp_path)
+    ctx.proactive.admission = admission
+    ctx.clock.set(local("2026-06-15", "09:30"))
+    await tick(p, ctx.clock)
+    ctx.proactive.admission = "accepted"
+    ctx.clock.set(local("2026-06-15", "10:00"))
+    await tick(p, ctx.clock)
+    finish(ctx, "declined")
+    ctx.clock.advance(60)
+    await tick(p, ctx.clock)
+    assert len(ctx.proactive.calls) == 2
+    assert (await status(p))["whim_used_today"] == 1
+    ctx.proactive.admission = admission
+    ctx.clock.set(local("2026-06-15", "10:30"))
+    await tick(p, ctx.clock)
+    assert len(ctx.proactive.calls) == 3
+    ctx.proactive.admission = "accepted"
+    ctx.clock.advance(60)
+    await tick(p, ctx.clock)
+    assert len(ctx.proactive.calls) == 3 and (await status(p))["next_whim_at"] is None
+    assert [slot["state"] for slot in (await schedule_panel(p))["items"]] == ["skipped"] * 3
+
+
+@pytest.mark.parametrize(
+    "outcome", ["sent", "unknown", "declined", "failed", "interrupted", "not_found", "superseded"]
+)
+async def test_whim_result_consumes_only_one_slot(tmp_path, outcome):
+    p, ctx = await whim_setup(tmp_path, max_openings_per_day=1)
+    ctx.clock.set(local("2026-06-15", "09:30"))
+    await tick(p, ctx.clock)
+    assert len(ctx.proactive.calls) == 1
+    finish(ctx, outcome)
+    ctx.clock.advance(60)
+    await tick(p, ctx.clock)
+    delivered = outcome in {"sent", "unknown"}
+    row = await status(p)
+    assert row["whim_used_today"] == row["attempts_today"] == 1
+    assert row["openings_today"] == int(delivered)
+    assert row["declines_today"] == int(outcome == "declined")
+    if outcome == "superseded":
+        assert p.schedule.state.last_chat == ctx.clock.now().timestamp()
+    items = (await schedule_panel(p))["items"]
+    assert len(items) == 3
+    assert items[0] == {
+        "at": "09:30",
+        "label": "想起来就说",
+        "state": "done" if delivered else "skipped",
+    }
+    ctx.clock.advance(28 * 60)
+    await tick(p, ctx.clock)
+    assert len(ctx.proactive.calls) == 1
+    ctx.clock.advance(60)
+    await tick(p, ctx.clock)
+    assert len(ctx.proactive.calls) == (1 if delivered else 2)
+
+
+@pytest.mark.parametrize("config", [{"topics": ["festival"]}, {"whim_per_day": 0}])
+async def test_whim_disabled(tmp_path, config):
+    p, ctx = await whim_setup(tmp_path, **config)
+    ctx.clock.set(local("2026-06-15", "10:30"))
+    await tick(p, ctx.clock)
+    assert not ctx.proactive.calls and (await status(p))["whim_today"] == 0
+    assert not (await schedule_panel(p))["items"]
+
+
+async def test_whim_upgrade_and_disable_keep_the_day_plan(tmp_path):
+    p, ctx = await whim_setup(tmp_path)
+    saved = await ctx.storage.get("schedule")
+    for key in ("whim_slots", "whim_reduced", "busy_step", "busy_until"):
+        saved.pop(key)
+    await ctx.storage.set("schedule", saved)
+    ctx.clock.set(local("2026-06-15", "09:45"))
+    p = load_plugin()
+    await p.start(ctx)
+    assert [r["at"] for r in (await schedule_panel(p))["items"]] == ["10:00", "10:30"]
+    ctx.config = {**ctx.config, "topics": []}
+    p = load_plugin()
+    await p.start(ctx)
+    ctx.clock.advance(15 * 60)
+    await tick(p, ctx.clock)
+    assert not ctx.proactive.calls and (await status(p))["next_whim_at"] is None
+    assert all(r["state"] == "skipped" for r in (await schedule_panel(p))["items"])
+
+
+@pytest.mark.parametrize("admission", ["busy", "paused"])
+async def test_whim_defers_within_slot_after_priority_and_admission(tmp_path, admission):
+    p, ctx = await whim_setup(tmp_path, topics=["good_morning", "whim"], morning_jitter_minutes=0)
+    clock = ctx.clock
+    clock.set(local("2026-06-15", "09:30"))
+    await tick(p, clock)
+    assert [r[2] for r in ctx.proactive.calls] == ["good_morning"]
+    finish(ctx, "declined")
+    clock.advance(60)
+    ctx.proactive.admission = admission
+    await tick(p, clock)
+    assert (await status(p))["whim_used_today"] == 0
+    clock.advance(60)
+    ctx.proactive.admission = "accepted"
+    await tick(p, clock)
+    assert [r[2] for r in ctx.proactive.calls] == ["good_morning", "whim", "whim"]
+    finish(ctx, "sent")
+    await p.incoming(incoming(clock))
+    clock.set(local("2026-06-15", "10:00"))
+    await tick(p, clock)
+    assert len(ctx.proactive.calls) == 3
+    clock.advance(120)
+    await tick(p, clock)
+    assert len(ctx.proactive.calls) == 4 and ctx.proactive.calls[-1][2] == "whim"
+
+
+async def test_whim_crash_and_next_day_receipt_do_not_replay_or_consume_new_slot(tmp_path):
+    p, ctx = await whim_setup(tmp_path)
+    ctx.clock.set(local("2026-06-15", "09:30"))
+    now = ctx.clock.now()
+    p.schedule.reserve(p.schedule.next_topic(now), now)
+    await p.save()
+    p = load_plugin()
+    await p.start(ctx)
+    await tick(p, ctx.clock)
+    assert not ctx.proactive.calls
+    ctx.clock.advance(30 * 60)
+    await tick(p, ctx.clock)
+    assert len(ctx.proactive.calls) == 1
+    finish(ctx, "sent")
+    ctx.clock.set(local("2026-06-16", "07:00"))
+    p = load_plugin()
+    await p.start(ctx)
+    row = await status(p)
+    assert row["whim_used_today"] == row["openings_today"] == 0
+    assert all(r["state"] == "planned" for r in (await schedule_panel(p))["items"])
+    assert ctx.proactive.queries == [f"{1:032x}"]
+
+
+async def test_busy_spacing_over_three_hours_and_reset(tmp_path):
+    p, ctx = await setup(tmp_path, topics=["long_silence"], silence_hours=[1, 1])
+    ctx.clock.advance(3600)
+    ctx.proactive.admission = "busy"
+    minutes = []
+    for minute in range(180):
+        if minute == 2:
+            await offer(p, "breaking", "breaking")
+            p = load_plugin()
+            await p.start(ctx)
+        await tick(p, ctx.clock)
+        if len(ctx.proactive.calls) > len(minutes):
+            minutes.append(minute)
+        ctx.clock.advance(60)
+    assert minutes[:6] == [0, 1, 3, 8, 18, 28]
+    assert minutes[4:] == list(range(18, 180, 10))
+    assert len(minutes) <= 25 and (await status(p))["attempts_today"] == 0
+    ctx.proactive.admission = "accepted"
+    ctx.clock.advance(8 * 60)
+    await tick(p, ctx.clock)
+    assert ctx.proactive.calls[-1][2] == "news_breaking"
+    finish(ctx, "declined")
+    ctx.proactive.admission = "busy"
+    for _ in range(2):
+        ctx.clock.advance(60)
+        await tick(p, ctx.clock)
+    assert [r[2] for r in ctx.proactive.calls[len(minutes) :]] == [
+        "news_breaking",
+        "long_silence",
+        "long_silence",
+    ]
+
+
+async def test_busy_preserves_morning_and_brief_deadlines(tmp_path):
+    p, ctx = await setup(
+        tmp_path,
+        start=local("2026-06-15", "07:00"),
+        topics=["good_morning"],
+        morning_jitter_minutes=0,
+    )
+    await offer(p, "paper", "brief")
+    ctx.proactive.admission = "busy"
+    for hm in ("09:30", "09:31", "13:59", "14:00", "14:01", "14:30"):
+        ctx.clock.set(local("2026-06-15", hm))
+        await tick(p, ctx.clock)
+    assert [r[2] for r in ctx.proactive.calls] == ["good_morning", "news_brief"]
+
+
+async def test_whim_three_days_of_frequent_chat(tmp_path):
+    p, ctx = await setup(
+        tmp_path, start=local("2026-06-15", "00:00"), whim_per_day=10, silence_hours=[1, 2]
+    )
+    timeline = []
+    for minute in range(3 * 24 * 60):
+        now = ctx.clock.now().astimezone(TZ)
+        if now.hour >= 8 and (minute % 1440 - 8 * 60) % 45 == 0:
+            await p.incoming(incoming(ctx.clock, index=minute))
+            last_chat = now
+        await tick(p, ctx.clock)
+        if len(ctx.proactive.calls) > len(timeline):
+            assert ctx.proactive.calls[-1][2] == "whim"
+            assert now.hour >= 9 and now - last_chat >= timedelta(minutes=10)
+            assert not timeline or now - timeline[-1] >= timedelta(minutes=30)
+            timeline.append(now)
+            finish(ctx, "sent")
+        ctx.clock.advance(60)
+    for day in (15, 16, 17):
+        times = [t.strftime("%H:%M") for t in timeline if t.day == day]
+        assert 8 <= len(times) <= 10
+        print(day, " ".join(times))
+
+
 async def test_schedule_panel_reports_only_brief_time_and_opening_quota(tmp_path):
     plugin, ctx = await setup(
         tmp_path, start=local("2026-06-15", "07:00"), topics=[], max_openings_per_day=3
