@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "总览使用的状态字段。管理接口的其他既有字段继续保留。",
+  "type": "object",
+  "required": ["timezone", "now", "uptime", "last_backup_at", "companions", "silence"],
+  "properties": {
+    "timezone": {"type": "string"},
+    "now": {"type": "string", "format": "date-time"},
+    "uptime": {"type": "integer", "minimum": 0},
+    "last_backup_at": {"type": ["string", "null"], "format": "date-time"},
+    "silence": {
+      "type": "object",
+      "required": ["on"],
+      "properties": {"on": {"type": "boolean"}, "since": {"type": ["string", "null"], "format": "date-time"}}
+    },
+    "companions": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["name", "state", "proactive", "channel_online_since"],
+        "properties": {
+          "name": {"type": "string"},
+          "state": {"type": "string"},
+          "uptime": {"type": "number", "minimum": 0},
+          "proactive": {"type": "object", "required": ["paused"], "properties": {"paused": {"type": "boolean"}}},
+          "channel_online_since": {"type": "object", "additionalProperties": {"type": "string", "format": "date-time"}},
+          "channels": {"type": "object", "additionalProperties": {"enum": ["online", "connecting", "offline", "auth_invalid", "unknown"]}},
+          "chats": {"$ref": "#/$defs/counts"},
+          "tasks": {"$ref": "#/$defs/counts"}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "counts": {
+      "type": "object",
+      "required": ["running", "queued"],
+      "properties": {"running": {"type": "integer", "minimum": 0}, "queued": {"type": "integer", "minimum": 0}}
+    }
+  }
+}

@@ -20,6 +20,47 @@
     "abilityText": {
       "$ref": "#/$defs/abilityLine",
       "not": {"pattern": "core_"}
+    },
+    "uiHints": {
+      "type": "object",
+      "properties": {
+        "label": {"type": "string"},
+        "help": {"type": "string"},
+        "unit": {"type": "string"},
+        "widget": {"enum": ["slider", "time", "time-range", "week-dots", "textarea"]},
+        "readonly": {"type": "boolean"},
+        "hidden": {"type": "boolean"},
+        "groups": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "title": {"type": "string"},
+              "keys": {"type": "array", "items": {"type": "string"}}
+            },
+            "required": ["title", "keys"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "patternProperties": {"^x-": {}},
+      "additionalProperties": false
+    },
+    "configNode": {
+      "properties": {
+        "x-ui": {"$ref": "#/$defs/uiHints"}
+      },
+      "patternProperties": {
+        "^(properties|patternProperties|dependentSchemas|definitions|\\$defs)$": {
+          "additionalProperties": {"$ref": "#/$defs/configNode"}
+        },
+        "^(allOf|anyOf|oneOf|prefixItems)$": {
+          "items": {"$ref": "#/$defs/configNode"}
+        },
+        "^(items|additionalProperties|contains|if|then|else|not|propertyNames|unevaluatedItems|unevaluatedProperties|contentSchema)$": {
+          "$ref": "#/$defs/configNode"
+        }
+      }
     }
   },
   "properties": {
@@ -100,6 +141,10 @@
           },
           "optional": {
             "type": "boolean"
+          },
+          "reason": {
+            "$ref": "#/$defs/abilityLine",
+            "maxLength": 60
           }
         },
         "patternProperties": {
@@ -943,7 +988,8 @@
       }
     },
     "config": {
-      "type": "object"
+      "type": "object",
+      "$ref": "#/$defs/configNode"
     },
     "data": {
       "type": "object",

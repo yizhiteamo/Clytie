@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Clytie · 本机管理</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/ui/paper.css">
+  <link rel="stylesheet" href="/ui/layout.css">
+  <script type="module" src="/ui/app.js"></script>
+</head>
+<body>
+<!-- 水彩和毛边用到的滤镜 -->
+<svg width="0" height="0" class="definitions" aria-hidden="true" focusable="false">
+  <filter id="rough"><feTurbulence type="fractalNoise" baseFrequency=".035" numOctaves="3" seed="4"/><feDisplacementMap in="SourceGraphic" scale="5"/></filter>
+  <filter id="deckle"><feTurbulence type="fractalNoise" baseFrequency=".06" numOctaves="4" seed="9"/><feDisplacementMap in="SourceGraphic" scale="7"/></filter>
+  <filter id="bleed"><feTurbulence type="fractalNoise" baseFrequency=".012" numOctaves="3" seed="2"/><feDisplacementMap in="SourceGraphic" scale="70"/></filter>
+  <symbol id="logo" viewBox="0 0 48 48">
+    <circle cx="24" cy="24" r="17" fill="rgba(215,166,74,.45)" filter="url(#rough)"/>
+    <g fill="none" stroke="#3A281B" stroke-width="2" stroke-linecap="round">
+      <circle cx="24" cy="24" r="6.5"/>
+      <path d="M24 8.5v7M24 32.5v7M8.5 24h7M32.5 24h7M13 13l5 5M30 30l5 5M35 13l-5 5M18 30l-5 5"/>
+    </g>
+  </symbol>
+  <symbol id="icon-platform" viewBox="0 0 24 24"><path d="M2 9a14 14 0 0 1 20 0M5 12.5a10 10 0 0 1 14 0M8 16a6 6 0 0 1 8 0"/><circle cx="12" cy="19.5" r="1.2"/></symbol>
+  <symbol id="icon-model" viewBox="0 0 24 24"><path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5 18 18M18 6l-2.5 2.5M8.5 15.5 6 18"/></symbol>
+  <symbol id="icon-ability" viewBox="0 0 24 24"><path d="M18 3l3 3-9 9-3-3z"/><path d="M9 12c-3 0-5 2-5 5 0 1.5-1 2.5-2 3 3 1 7 0 8-3"/></symbol>
+  <symbol id="icon-behavior" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+  <symbol id="icon-transcriber" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></symbol>
+  <symbol id="icon-gift" viewBox="0 0 24 24"><path d="M4 10h16v10H4zM3 7h18v3H3zM12 7v13M12 7c-2-4-6-4-6-1s4 1 6 1c2 0 6 2 6-1s-4-3-6 1"/></symbol>
+  <defs>
+        <marker id="ah-need" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#3A281B"/></marker>
+        <marker id="ah-hint" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#8A5E12"/></marker>
+        <marker id="ah-core" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#8B7A66"/></marker>
+              <marker id="ah-optional" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#A78C63"/></marker></defs>
+</svg>
+<div class="bloom b1"></div><div class="bloom b2"></div><div class="bloom b3"></div><div class="bloom b4"></div>
+
+
+<section id="login-root" hidden>
+  <div class="login-notice small muted">关闭浏览器不会停止伴侣</div>
+  <div class="login-wrap">
+    <div class="sheet tilt-l login-card">
+      <span class="tape l blue"></span><span class="tape r"></span>
+      <h1 class="brand"><svg width="52" height="52" aria-hidden="true"><use href="#logo"/></svg>Clytie</h1>
+      <p class="muted">本机管理页面，只能在这台电脑上打开。</p>
+      <form id="login-form">
+        <label>管理口令<input class="field" id="password" type="password" autocomplete="current-password" required></label>
+        <button class="btn primary" type="submit">推门进去</button>
+      </form>
+      <p id="login-error" class="err" role="alert"></p>
+      <p class="small muted">还没设置？运行 <code>clytie admin set-password</code> 设置口令。连续输错会暂时锁定。</p>
+    </div>
+  </div>
+</section>
+
+<div id="app" hidden>
+  <header class="top">
+    <div class="bookmarks">
+      <div class="brand"><svg width="44" height="44" aria-hidden="true"><use href="#logo"/></svg>Clytie</div>
+      <nav class="main" aria-label="主导航">
+        <a href="#overview" data-page="overview">总览<span class="nav-badge" hidden></span></a>
+        <a href="#plugins" data-page="plugins">插件与配置</a>
+        <a href="#works" data-page="works">她的作品</a>
+      </nav>
+    </div>
+    <div class="tools">
+      <span class="small muted">关闭浏览器不会停止伴侣</span>
+      <button class="btn danger" id="silence-btn">全部静默</button>
+      <button class="btn quiet" id="logout">退出</button>
+    </div>
+  </header>
+  <div class="banner" id="silence-banner" role="status" hidden>
+    <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4V5zM16 9l5 6M21 9l-5 6" fill="none" stroke="#FFF6EA" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    全部静默中（自 <span id="silence-since"></span> 起）：所有伴侣暂停对外发言，进程和账本照常。
+  </div>
+  <div id="notice" role="alert" hidden></div>
+  <main id="page-overview" hidden>
+    <div class="hero"><div>
+      <div id="date" class="muted hand"></div>
+      <h1><span class="brush" id="greeting"></span></h1>
+      <p class="lead"></p>
+    </div></div>
+    <div class="ov-grid">
+      <div class="ov-main">
+        <div id="companions" class="actions" hidden></div>
+        <section class="sheet tilt-l companion">
+          <span class="tape l"></span>
+          <div class="identity">
+            <div class="portrait" aria-hidden="true">
+            <div class="oval"><svg viewBox="0 0 100 100" stroke="#5A422E" stroke-width="1" stroke-linejoin="round">
+              <path d="M50 58c-1 14 0 28 2 46" fill="none" stroke="#3F6B3A" stroke-width="3" stroke-linecap="round"/>
+              <path d="M51 80c8-9 19-11 27-7-6 8-17 11-27 7z" fill="rgba(110,154,98,.75)" stroke="#3F6B3A"/>
+              <path d="M50 88c-7-7-17-8-24-4 6 7 16 8 24 4z" fill="rgba(110,154,98,.6)" stroke="#3F6B3A"/>
+              <g stroke="rgba(120,72,20,.55)"><ellipse cx="50" cy="25" rx="6.5" ry="13" transform="rotate(0.0 50 42)" fill="rgba(226,178,80,.78)"/><ellipse cx="50" cy="25" rx="6.5" ry="13" transform="rotate(25.7 50 42)" fill="rgba(215,160,60,.78)"/><ellipse cx="50" cy="25" rx="6.5" ry="13" transform="rotate(51.4 50 42)" fill="rgba(226,178,80,.78)"/><ellipse cx="50" cy="25" rx="6.5" ry="13" transform="rotate(77.1 50 42)" fill="rgba(215,160,60,.78)"/><ellipse cx="50" cy="25" rx="6.5" ry="13" transform="rotate(102.9 50 42)" fill="rgba(226,178,80,.78)"/><ellipse cx="50" cy="25" rx="6.5" ry="13" transform="rotate(128.6 50 42)" fill="rgba(215,160,60,.78)"/><ellipse cx="50" cy="25" rx="6.5" ry="13" transform="rotate(154.3 50 42)" fill="rgba(226,178,80,.78)"/><ellipse cx="50" cy="25" rx="6.5" ry="13" transform="rotate(180.0 50 42)" fill="rgba(215,160,60,.78)"/><ellipse cx="50" cy="25" rx="6.5" ry="13" transform="rotate(205.7 50 42)" fill="rgba(226,178,80,.78)"/><ellipse cx="50" cy="25" rx="6.5" ry="13" transform="rotate(231.4 50 42)" fill="rgba(215,160,60,.78)"/><ellipse cx="50" cy="25" rx="6.5" ry="13" transform="rotate(257.1 50 42)" fill="rgba(226,178,80,.78)"/><ellipse cx="50" cy="25" rx="6.5" ry="13" transform="rotate(282.9 50 42)" fill="rgba(215,160,60,.78)"/><ellipse cx="50" cy="25" rx="6.5" ry="13" transform="rotate(308.6 50 42)" fill="rgba(226,178,80,.78)"/><ellipse cx="50" cy="25" rx="6.5" ry="13" transform="rotate(334.3 50 42)" fill="rgba(215,160,60,.78)"/></g>
+              <circle cx="50" cy="42" r="11" fill="#7A4A1E"/><circle cx="46" cy="39" r="1.1" fill="rgba(255,230,190,.8)" stroke="none"/><circle cx="53" cy="37" r="1.1" fill="rgba(255,230,190,.8)" stroke="none"/><circle cx="55" cy="44" r="1.1" fill="rgba(255,230,190,.8)" stroke="none"/><circle cx="48" cy="46" r="1.1" fill="rgba(255,230,190,.8)" stroke="none"/><circle cx="50" cy="42" r="1.1" fill="rgba(255,230,190,.8)" stroke="none"/><circle cx="44" cy="44" r="1.1" fill="rgba(255,230,190,.8)" stroke="none"/><circle cx="53" cy="48" r="1.1" fill="rgba(255,230,190,.8)" stroke="none"/>
+            </svg></div>
+            <svg class="ring" viewBox="0 0 118 144">
+              <ellipse cx="59" cy="72" rx="54" ry="67" fill="none" stroke="rgba(138,94,18,.55)" stroke-width="1.2"/>
+              <ellipse cx="59" cy="72" rx="57.5" ry="70.5" fill="none" stroke="#5A422E" stroke-width="2" filter="url(#rough)"/>
+              <path d="M44 3c5 4 10 5 15 5s10-1 15-5" fill="none" stroke="#5A422E" stroke-width="1.4" stroke-linecap="round"/>
+              <circle cx="59" cy="8" r="3" fill="#A4484A"/>
+            </svg>
+          </div>
+            <div>
+              <div id="cid" class="mono muted"></div>
+              <h2 id="name"></h2>
+              <div class="small muted" id="profile"></div>
+              <div id="state"></div>
+            </div>
+          </div>
+          <div id="health"></div>
+          <div id="controls" class="actions"></div>
+        </section>
+        <section class="sheet schedule">
+          <div class="spread"><h2><span class="brush">今天的安排</span></h2><span class="small muted">选中圆点查看详情</span></div>
+          <div class="tl-wrap"><div class="tl"></div></div>
+        </section>
+        <div class="row">
+          <section class="sheet tilt-r usage">
+            <span class="tape r"></span>
+            <h2><span class="brush">今天用了多少</span></h2>
+            <div id="quotas"></div>
+            <a class="hand" href="#works">去看她的作品 →</a>
+          </section>
+          <section class="sheet tilt-l recent">
+            <h2><span class="brush">最近的委托</span></h2>
+            <div id="tasks"></div>
+          </section>
+        </div>
+      </div>
+      <aside class="ov-side">
+        <section class="board" aria-labelledby="board-title">
+          <span class="pin" aria-hidden="true"></span>
+          <h2 id="board-title">告示牌</h2>
+          <div id="board"></div>
+        </section>
+        <section class="sheet daemon" aria-label="守护进程">
+          <span class="tape r"></span>
+          <div><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>守护进程已运行 <b><span id="uptime"></span></b></span></div>
+          <div><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v4H3zM5 9v10h14V9M10 13h4"/></svg><span>最近备份 <span id="backup"></span></span></div>
+          <div><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11l9-7 9 7M5 10v10h14V10"/></svg><span>只在本机：<span class="mono">127.0.0.1</span></span></div>
+        </section>
+      </aside>
+    </div>
+  </main>
+  <main id="page-plugins" hidden>
+    <section class="sheet tilt-l inventory" aria-label="插件列表">
+      <span class="tape l blue"></span>
+      <h1><span class="brush">插件</span></h1>
+      <p class="small" id="count"></p>
+      <p class="small muted">本体模块不能停用，不列在这里。</p>
+      <div class="list-tools">
+        <label><span class="sr">找插件</span><input class="field" id="pl-search" type="search" placeholder="找插件，输入编号、名字或用途"></label>
+        <button class="chip-btn" id="pl-related" aria-pressed="false">只看相关插件</button>
+      </div>
+      <div id="plugin-list"></div>
+    </section>
+    <section class="sheet" id="plugin-detail" tabindex="-1" aria-label="插件详情"></section>
+  </main>
+  <main id="page-works" hidden>
+    <h1><span class="brush">她的作品</span></h1>
+    <section class="sheet tilt-l empty">
+      <span class="tape l"></span>
+      <svg width="76" height="76" aria-hidden="true"><use href="#logo"/></svg>
+      <p>还没有作品。启用会画图或发动态的插件后，作品会出现在这里。</p>
+    </section>
+  </main>
+  <footer class="foot">Clytie · 只在本机运行</footer>
+</div>
+<dialog aria-labelledby="dialog-title">
+  <h2 id="dialog-title"></h2>
+  <div id="message"></div>
+  <form id="answer">
+    <label hidden>管理口令<input class="field" type="password" autocomplete="current-password"></label>
+    <div class="actions"><button id="cancel" class="btn" type="button">取消</button>
+      <button class="btn primary" type="submit">确认</button></div>
+  </form>
+</dialog>
+</body>
+</html>

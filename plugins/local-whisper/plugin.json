@@ -16,14 +16,24 @@
     "type": "object",
     "properties": {
       "model": {
+        "x-ui": {"label": "转写模型", "help": "填写本机安装的语音识别模型名。"},
         "type": "string",
         "minLength": 1,
         "pattern": "^(?!\\.{1,2}(?![\\s\\S]))[^/\\\\:\\u0000-\\u001f]+(?![\\s\\S])",
         "default": "large-v3-turbo"
       },
-      "device": {"enum": ["auto", "cuda", "cpu"], "default": "auto"},
-      "compute_type": {"type": "string", "minLength": 1},
-      "preload": {"type": "boolean", "default": true}
+      "device": {
+        "x-ui": {"label": "运行设备", "help": "可以自动选择，也可以指定显卡或处理器。"},
+        "type": "string", "enum": ["auto", "cuda", "cpu"], "default": "auto"
+      },
+      "compute_type": {
+        "x-ui": {"label": "计算精度", "help": "按运行设备支持的精度选择计算方式。"},
+        "type": "string", "minLength": 1
+      },
+      "preload": {
+        "x-ui": {"label": "启动时加载", "help": "提前加载模型，缩短第一次转写时的等待。"},
+        "type": "boolean", "default": true
+      }
     },
     "additionalProperties": false
   },

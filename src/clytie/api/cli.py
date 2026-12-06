@@ -19,6 +19,9 @@ from .client import Client, NotRunning
 
 
 def add_parser(commands):
+    webui = commands.add_parser("webui", help="本机管理页面")
+    webui.add_argument("action", choices=["open"])
+    webui.add_argument("--home")
     companion = commands.add_parser("companion")
     actions = companion.add_subparsers(dest="action", required=True)
     companion_leaves = []
@@ -622,6 +625,23 @@ def run(args):
 
         if not status(client.home)["running"]:
             raise NotRunning()
+        if args.command == "webui":
+            import webbrowser
+
+            from clytie.supervisor.common import read
+
+            try:
+                endpoint = read(client.home / "run/api.json")
+                port = endpoint.get("port") if isinstance(endpoint, dict) else None
+            except (ValueError, OSError):
+                raise NotRunning() from None
+            if type(port) is not int or not 1 <= port < 2**16:
+                raise NotRunning()
+            url = f"http://127.0.0.1:{port}/"
+            if not webbrowser.open(url):
+                print("无法打开默认浏览器，请访问 " + url)
+                return 1
+            return 0
         response = asyncio.run(execute(args, client))
         output = thaw(response.json)
         if args.command == "task" and output.get("ok"):

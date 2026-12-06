@@ -29,32 +29,38 @@
     "additionalProperties": false,
     "properties": {
       "tuning": {
+        "x-ui": {"label": "回复分段", "help": "设置何时拆分长回复、最多分几条以及发送间隔。"},
         "type": "object",
         "default": {},
         "additionalProperties": false,
         "properties": {
           "min_chars": {
+            "x-ui": {"label": "开始分段的长度", "help": "少于这个字数的回复整条发出。", "unit": "字"},
             "type": "integer",
             "minimum": 0,
             "default": 60
           },
           "max_parts_private": {
+            "x-ui": {"label": "私聊分段上限", "help": "私聊中的长回复最多拆成几条。", "unit": "条"},
             "type": "integer",
             "minimum": 1,
             "default": 3
           },
           "max_parts_group": {
+            "x-ui": {"label": "群聊分段上限", "help": "群里的长回复最多拆成几条。", "unit": "条"},
             "type": "integer",
             "minimum": 1,
             "default": 2
           },
           "max_parts_proactive": {
+            "x-ui": {"label": "主动消息分段上限", "help": "主动开口时，一次最多发几条。", "unit": "条"},
             "type": "integer",
             "minimum": 1,
             "maximum": 6,
             "default": 6
           },
           "interval_seconds": {
+            "x-ui": {"label": "分段间隔", "help": "从这个范围内选取相邻两条消息的发送间隔。", "unit": "秒"},
             "type": "array",
             "items": {
               "type": "number",
@@ -68,6 +74,7 @@
             ]
           },
           "interval_seconds_proactive": {
+            "x-ui": {"label": "主动消息分段间隔", "help": "主动开口时，从这个范围内选取发送间隔。", "unit": "秒"},
             "type": "array",
             "items": {
               "type": "number",

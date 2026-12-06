@@ -143,6 +143,7 @@ def test_manifest_declares_limits_and_read_first():
     assert read["timeout_s"] == 35
     assert all(word in read["description"] for word in ("图片", "先读", "没读过", "原因"))
     config = manifest["config"]["properties"]["read_url"]["properties"]["max_images"]
+    assert config.pop("x-ui")["unit"] == "张"
     assert config == {"type": "integer", "minimum": 0, "maximum": 20, "default": 4}
 
 

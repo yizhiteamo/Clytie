@@ -5,7 +5,11 @@ import stat
 
 import yaml
 
-from clytie.plugin_host.snapshots import contained
+from clytie.config import _pointer, repository_root, thaw
+from clytie.config.plugin_fields import fields_for_schema
+from clytie.config.plugin_history import read_history
+from clytie.plugin_host.manifests import read_manifest
+from clytie.plugin_host.snapshots import canonical, contained
 
 from .container import _name
 from .credentials import document_exclusions, redact_document
@@ -52,6 +56,41 @@ def _tree(home, directory, check):
     return result
 
 
+def _checked_changes(home, root, raw):
+    """Only back up known, editable fields. Never treat an opaque log as a document."""
+    from .source import SourceError
+
+    try:
+        rows = read_history(raw)
+    except (ValueError, TypeError):
+        raise SourceError("opaque_configuration_history") from None
+
+    fields = {}
+    kept = []
+    for row in rows:
+        pid = row["plugin_id"]
+        if pid not in fields:
+            try:
+                paths = [
+                    base / "plugins" / pid / "plugin.json"
+                    for base in (home, root)
+                    if base is not None
+                ]
+                (path,) = [p for p in paths if p.is_file()]
+                manifest = read_manifest(contained(path.parent, path), repo_root=root)
+                fields[pid] = {
+                    _pointer(parts)
+                    for parts, reason, group in fields_for_schema(thaw(manifest.data["config"]))
+                    if not group and not reason
+                }
+            except (ValueError, TypeError, OSError, KeyError):
+                # Without a unique, readable manifest no change for this plugin is safe.
+                fields[pid] = set()
+        if all(change["path"] in fields[pid] for change in row["changes"]):
+            kept.append(canonical(row) + b"\n")
+    return b"".join(kept)
+
+
 def capture_deployment(home, work, companions, repo_root, check):
     """只读固定命名空间；失败材料留在包根之外，不能以空捕获宣称完整。"""
     from .source import SourceError, _copy, _put, _small
@@ -80,6 +119,10 @@ def capture_deployment(home, work, companions, repo_root, check):
             path = contained(home, home / name)
             if kind is None:
                 entries.append(_copy(home, path, work, name, check))
+                continue
+            if kind == "companion" and path == directory / "changes.jsonl":
+                content = _checked_changes(home, repo_root or repository_root(), _small(path))
+                entries.append(_put(work, name, content))
                 continue
             filename = "clytie.local.yaml" if kind == "instance" else "companion.yaml"
             if path.suffix not in {".yaml", ".yml"} and not re.fullmatch(

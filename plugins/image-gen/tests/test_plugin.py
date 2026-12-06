@@ -629,7 +629,9 @@ async def test_cancel_during_self_reference_read(tmp_path):
 @pytest.mark.parametrize("value", [0, 5, True, "2", 2.5])
 async def test_self_reference_config_rejects_invalid_limit(tmp_path, value):
     manifest = json.loads((Path(__file__).parents[1] / "plugin.json").read_bytes())
-    assert manifest["config"]["properties"]["self_references"] == {
+    references = manifest["config"]["properties"]["self_references"].copy()
+    assert references.pop("x-ui")["unit"] == "张"
+    assert references == {
         "type": "integer",
         "minimum": 1,
         "maximum": 4,

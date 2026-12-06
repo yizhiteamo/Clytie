@@ -1,0 +1,10 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["csrf", "reauth_until"],
+  "properties": {
+    "csrf": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "reauth_until": {"type": "number"}
+  }
+}

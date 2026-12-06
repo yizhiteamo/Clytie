@@ -53,10 +53,12 @@
     "type": "object",
     "properties": {
       "quiet": {
+        "x-ui": {"label": "安静模式", "help": "开启后，示例插件会让她忽略收到的消息。"},
         "type": "boolean",
         "default": false
       },
       "text": {
+        "x-ui": {"label": "示例状态", "help": "把这段文字放进示例插件的状态说明。"},
         "type": "string",
         "default": "示例状态"
       }

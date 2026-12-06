@@ -46,12 +46,28 @@
     }
   ]},
   "config": {"type": "object", "properties": {
-    "backend": {"type": "string", "enum": ["openai"], "default": "openai"},
-    "model": {"type": "string", "minLength": 1},
-    "credential": {"type": "string", "minLength": 1},
-    "read_url": {"type": "object", "properties": {
-      "max_images": {"type": "integer", "minimum": 0, "maximum": 20, "default": 4}
-    }, "additionalProperties": false}
+    "backend": {
+      "x-ui": {"label": "搜索服务", "help": "选择联网搜索使用的服务。"},
+      "type": "string", "enum": ["openai"], "default": "openai"
+    },
+    "model": {
+      "x-ui": {"label": "搜索模型", "help": "填写搜索服务使用的模型名称。"},
+      "type": "string", "minLength": 1
+    },
+    "credential": {
+      "x-ui": {"label": "搜索凭据", "help": "联网搜索时使用的凭据引用。", "readonly": true},
+      "type": "string", "minLength": 1
+    },
+    "read_url": {
+      "x-ui": {"label": "阅读网页", "help": "设置她读网页时能看到的内容。"},
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "max_images": {
+          "x-ui": {"label": "最多查看图片", "help": "读一个网页时最多取几张图，设为零就只看文字。", "unit": "张"},
+          "type": "integer", "minimum": 0, "maximum": 20, "default": 4
+        }
+      }
+    }
   }, "required": ["model", "credential"], "additionalProperties": false},
   "data": {"version": 1, "on_uninstall": "keep"},
   "failure_default": {}

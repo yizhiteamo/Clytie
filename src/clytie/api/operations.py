@@ -118,6 +118,10 @@ async def companion_operation(runtime, op, args):
 
         ledger = runtime.agent.ledger
         return await run_sync(ledger, lambda: records(ledger, args["conversation"], args["since"]))
+    if op == "overview":
+        from .overview import live_overview
+
+        return await live_overview(runtime.agent)
     if op == "tasks":
         return await run_sync(
             runtime.agent.ledger,
@@ -139,18 +143,44 @@ async def companion_operation(runtime, op, args):
         identifier(args["actor_id"])
         await runtime.agent.boundary.release(cid, args["actor_id"])
         return {"released": args["actor_id"]}
+    if op == "config/reload":
+        import asyncio
+        import hashlib
+
+        from clytie.config import load_home, thaw
+
+        def validated():
+            path = contained(home, home / "companions" / cid / "companion.yaml")
+            source = path.read_bytes()
+            if hashlib.sha256(source).hexdigest() != args["sha256"]:
+                raise APIError("plan_stale", 409)
+            return load_home(home, _companion_source=(cid, source))
+
+        pid = identifier(args["pid"])
+        report = await asyncio.to_thread(validated)
+        result = await host.apply_config(cid, pid, report)
+        if result["outcome"] == "applied" and runtime.agent:
+            runtime.agent.config["plugins"][pid]["config"] = thaw(
+                report.plugin_configs[cid]["config"]["plugins"][pid].get("config", {})
+            )
+        return result
     if op == "plugins":
         host.refresh()
-        return [
-            {
+        rows = []
+        for pid, m in host.manifests.items():
+            row = {
                 "id": pid,
                 "version": m.data["version"],
                 "enabled": host.is_active(cid, pid),
                 "reason": host.states.get(cid, {}).get(pid, {}).get("status"),
                 "backup": host.backup_support(cid, pid),
             }
-            for pid, m in host.manifests.items()
-        ]
+            if args.get("detail") and (unit := host.runtimes.get((cid, pid))):
+                row["granted_permissions"] = sorted(unit.granted_permissions)
+                if not row["enabled"] and unit.status == "start_failed":
+                    row["reason"] = "start_failed"
+            rows.append(row)
+        return rows
     if op == "plugins/plan":
         operation = args["op"]
         if operation == "enable":

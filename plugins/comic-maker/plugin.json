@@ -15,7 +15,8 @@
   ],
   "dependencies": {
     "image-gen": {
-      "version": ">=0.1,<1"
+      "version": ">=0.1,<1",
+      "reason": "用它把分镜和角色参考图画成漫画。"
     }
   },
   "uploads": {
@@ -449,50 +450,64 @@
     ]
   },
   "config": {
+    "x-ui": {"groups": [
+      {"title": "小剧场", "keys": ["stage", "style", "max_active_series"]},
+      {"title": "画面和对白", "keys": ["max_pages", "max_parallel_pages", "max_panels", "max_dialogue_chars"]},
+      {"title": "排版", "keys": ["header_footer", "footer_text"]}
+    ]},
     "type": "object",
     "additionalProperties": false,
     "properties": {
       "stage": {
+        "x-ui": {"label": "小剧场舞台", "help": "舞台设定会用于群聊和写动态，请勿填写私密内容。", "widget": "textarea"},
         "type": "string",
         "maxLength": 400,
         "default": "",
         "description": "小剧场的舞台设定，会出现在群聊和写动态的上下文中。请勿填写私密内容。"
       },
       "style": {
+        "x-ui": {"label": "画风", "help": "说明希望漫画呈现什么画风和配色。", "widget": "textarea"},
         "type": "string",
         "minLength": 1,
         "default": "Q 版二次元，浅色、干净线稿、平涂，搭配表情符号和效果线。"
       },
       "max_pages": {
+        "x-ui": {"label": "每部最多页数", "help": "一部漫画最多可以画几页。", "unit": "页"},
         "type": "integer",
         "minimum": 1,
         "default": 10
       },
       "max_parallel_pages": {
+        "x-ui": {"label": "同时绘制的页数", "help": "一次最多让绘图服务同时画几页。", "unit": "页"},
         "type": "integer",
         "minimum": 1,
         "maximum": 4,
         "default": 2
       },
       "max_panels": {
+        "x-ui": {"label": "每页最多格数", "help": "一页漫画最多可以排几格。", "unit": "格"},
         "type": "integer",
         "minimum": 1,
         "default": 10
       },
       "max_dialogue_chars": {
+        "x-ui": {"label": "对白字数上限", "help": "限制每句对白的长度，避免画面太挤。", "unit": "字"},
         "type": "integer",
         "minimum": 1,
         "default": 30
       },
       "header_footer": {
+        "x-ui": {"label": "排印页眉和页脚", "help": "导入标题和说明字体后，为每页加上标题、页码和日期。"},
         "type": "boolean",
         "default": true
       },
       "footer_text": {
+        "x-ui": {"label": "页脚文字", "help": "在页脚的日期旁加上这段说明。"},
         "type": "string",
         "default": ""
       },
       "max_active_series": {
+        "x-ui": {"label": "同时连载的部数", "help": "最多保留几部正在连载的作品。", "unit": "部"},
         "type": "integer",
         "minimum": 1,
         "maximum": 10,
