@@ -38,7 +38,7 @@ plugins/<id>/
 | `notifier` | 提供一种通知渠道（守护进程和边界保护用来通知主人） |
 | `cli_command` | 新增一个 CLI 子命令 |
 | `api_route` | 新增 API 路由（只读状态或插件自己的操作） |
-| `webui_panel` | 在 WebUI 中提供状态卡片或页面 |
+| `webui_panel` | 在 WebUI 中提供状态卡片或页面；SDK 0.34 起可以放进"她的作品"或总览（webui-spec §9.2） |
 | `config` | 配置 Schema（WebUI 据此自动生成设置页） |
 
 新增扩展点需要修改 SDK，按 `sdk.md` 的版本策略进行。
@@ -71,7 +71,7 @@ plugins/<id>/
 | `version` | 语义化版本 |
 | `requires.sdk` | 兼容的 SDK 版本范围，写到下一个主版本，例如 `>=0.28,<1.0`（ability-spec §11） |
 | `ability` | 可选，写给人看的能力说明；工具上也可以写（ability-spec §3，SDK 0.28） |
-| `dependencies` | `{id: 版本范围}`，可标记 `optional` |
+| `dependencies` | `{id: 版本范围}`，可标记 `optional`；SDK 0.34 起可写一句 `reason` 说明用途，只用于显示（webui-spec §9.1） |
 | `conflicts` | 不能同时启用的插件 |
 | `contributes` | 实现的扩展点及其参数（工具描述、环节优先级、服务名、定时规则……） |
 | `permissions` | 需要的权限（第 5 节） |

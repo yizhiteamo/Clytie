@@ -216,7 +216,7 @@
 
 - 版本范围使用 PEP 440 写法。`requires.sdk` 的上限写到下一个主版本（ability-spec §11）。
 - `entry` 为 `模块:类`，模块相对插件目录。
-- `config` 是插件配置的 JSON Schema，`default` 值即插件默认配置；`x-ui` 提供标签、单位、分组等界面提示。
+- `config` 是插件配置的 JSON Schema，`default` 值即插件默认配置；`x-ui` 提供标签、单位、分组等界面提示，可用的键见 webui-spec §9.3（SDK 0.34）。
 
 ## 5. 配置分层与合并
 
