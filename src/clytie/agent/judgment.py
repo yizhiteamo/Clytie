@@ -264,7 +264,7 @@ class AttentionJudgments:
             parts = [PART.validate_python(p) for p in item.parts]
             if item.role == "user":
                 parts = voice.parts(item.key, parts)
-            prefix = ("本批之后 " if later else "") + item.prefix
+            prefix = ("本批之后 " if later else "") + item.display_prefix
             before = len(forwarded)
             body = prefix + render(parts)
             if len(forwarded) > before and len(prefix) + forwarded[before] >= room:

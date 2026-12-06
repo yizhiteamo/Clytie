@@ -8,8 +8,10 @@ from clytie.backup.coordination import run_sync
 from clytie.kernel.delivery import OwnedFinalization
 from clytie.kernel.events import background
 from clytie.plugin_host.support import timed
-from clytie.sdk.types import Conversation
+from clytie.sdk import CancelToken
+from clytie.sdk.types import Conversation, TextPart
 
+from .context import message
 from .delivery_parts import asset_part_groups
 from .feed import audit
 
@@ -167,6 +169,48 @@ class FeedShares:
             return "outbound_blocked"
         return None
 
+    async def _lead(self, post, target, trace, finalization):
+        agent = self.agent
+        if agent.model_health == "auth_invalid":
+            return "error", ""
+        messages = [
+            message("system", agent.persona.scene_text(target.scene)),
+            message(
+                "system",
+                f"你刚发了一条动态，带 {len(post.parts) - 1} 张图，现在要分享到群里（{target.scene}）。"
+                "只写一句不超过 30 字的开场白，像到群里自然地说一声。"
+                "不要重复动态正文，不要编造正文里没有的内容。只返回这句话。",
+            ),
+            message("user", post.parts[0].text),
+        ]
+        try:
+            turn = await agent._generate(
+                trace,
+                messages,
+                [],
+                target,
+                CancelToken(),
+                finalization,
+                share_lead=True,
+                deadline=agent.clock.now() + timedelta(seconds=20),
+            )
+        except (TimeoutError, asyncio.TimeoutError):
+            return "timeout", ""
+        except Exception:
+            return "error", ""
+        if turn.finish == "deadline":
+            return "timeout", ""
+        if turn.finish != "stop" or turn.tool_calls or turn.error:
+            return "error", ""
+        text = (await agent.clean_outbound_text(trace, turn.text or "")).strip()
+        if not text:
+            return "empty", ""
+        if len(text) > 30:
+            return "too_long", text
+        if await agent.outbound.check(text, target.scene):
+            return "blocked", text
+        return "used", text
+
     async def _share(self, post, batches, cid, deadline):
         agent = self.agent
 
@@ -201,6 +245,7 @@ class FeedShares:
                 pass
 
         async with self.group_locks.setdefault(cid, asyncio.Lock()):
+            # 同群的上一条分享可能还在生成开场白，排到后再查一次。
             reason = await self._content_or_limit_reason(post, target)
             if reason:
                 await note("skipped", reason=reason)
@@ -215,9 +260,25 @@ class FeedShares:
                 )
                 trace = record["trace_id"]
                 agent._bind_finalization(trace, finalization)
+                reason = await self._reason(target)
+                if reason:
+                    await agent.kernel.seal(trace, "cancelled")
+                    await note("skipped", trace, reason=reason)
+                    return
+                result, lead = await self._lead(post, target, trace, finalization)
+                await finalization.persist(
+                    partial(audit, agent.ledger),
+                    trace,
+                    "feed.share.lead",
+                    result=result,
+                    chars=len(lead),
+                )
+                body = post.parts[0]
+                if result == "used":
+                    body = TextPart(text=f"{lead}\n\n{body.text}")
                 features = agent.kernel.delivery.channels[target.channel_id].features()
                 parts = [
-                    [post.parts[0]],
+                    [body],
                     *(group for batch in batches for group in asset_part_groups(batch, features)),
                 ]
                 intents = [
