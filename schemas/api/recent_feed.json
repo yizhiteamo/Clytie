@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["configured", "items"],
+  "properties": {
+    "configured": {"type": "boolean"},
+    "items": {
+      "type": "array",
+      "maxItems": 20,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["at", "status", "visibility", "source", "text", "asset_ids", "shares"],
+        "properties": {
+          "at": {"type": "string", "format": "date-time"},
+          "status": {"enum": ["sent", "unknown", "failed", "deleted"]},
+          "visibility": {"enum": ["public", "friends", "self"]},
+          "source": {"enum": ["self", "owner"]},
+          "text": {"type": "string"},
+          "asset_ids": {
+            "type": "array",
+            "items": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+          },
+          "shares": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["total", "sent", "failed", "unknown", "partial", "pending"],
+            "properties": {
+              "total": {"$ref": "#/$defs/count"},
+              "sent": {"$ref": "#/$defs/count"},
+              "failed": {"$ref": "#/$defs/count"},
+              "unknown": {"$ref": "#/$defs/count"},
+              "partial": {"$ref": "#/$defs/count"},
+              "pending": {"$ref": "#/$defs/count"}
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "count": {"type": "integer", "minimum": 0}
+  }
+}

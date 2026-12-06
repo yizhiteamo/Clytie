@@ -344,6 +344,19 @@ class _Reader:
                     emit(exc.parts, exc.code, "invalid declaration", code=exc.code)
             for error in errors:
                 parts = tuple(error.absolute_path)
+                if (
+                    len(parts) == 4
+                    and parts[:2] == ("contributes", "webui_panels")
+                    and parts[-1] in {"kind", "placement"}
+                    and isinstance(parts[2], int)
+                ):
+                    panel = data["contributes"]["webui_panels"][parts[2]]
+                    emit(
+                        parts,
+                        f"panel {panel.get('id')}: incompatible placement={panel.get('placement', 'plugin')}, kind={panel.get('kind')}",
+                        error.instance,
+                    )
+                    continue
                 if error.validator == "required" and isinstance(error.instance, dict):
                     for name in error.validator_value:
                         if name not in error.instance:
@@ -396,6 +409,20 @@ class _Reader:
         start = len(self.errors)
         self.validate(value, self.schemas[kind], file)
         if kind == "plugin" and len(self.errors) == start:
+            contributes = value["contributes"]
+            routes = {
+                route["path"]
+                for route in contributes.get("api_routes", ())
+                if route["method"] == "GET" and route["path"].startswith(f"/plugins/{value['id']}/")
+            }
+            for index, panel in enumerate(contributes.get("webui_panels", ())):
+                if panel["data_route"] not in routes:
+                    self.issue(
+                        file,
+                        ("contributes", "webui_panels", index, "data_route"),
+                        "GET route of this plugin",
+                        panel["data_route"],
+                    )
             expression = value["requires"]["sdk"]
             try:
                 versions = SpecifierSet(expression)

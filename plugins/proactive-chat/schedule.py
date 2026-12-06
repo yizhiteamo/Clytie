@@ -81,6 +81,8 @@ class State:
     breaking_today: int = 0
     brief_sent_today: bool = False
     brief_unconfirmed_today: bool = False
+    brief_panel: dict | None = None
+    opening_panel: list = field(default_factory=list)
 
 
 class Schedule:
@@ -153,6 +155,8 @@ class Schedule:
         s.breaking_today = 0
         s.brief_sent_today = False
         s.brief_unconfirmed_today = False
+        s.brief_panel = None
+        s.opening_panel = []
         s.festivals_done = []
         jitter = self.config.get("morning_jitter_minutes", 20)
         wake = self.at(day, self.period(day)["to"])
@@ -186,6 +190,36 @@ class Schedule:
             s.brief_delay_minutes = self.random.randint(30, 90)
         anchor = s.greeting_sent_at or self.at(day, self.period(day)["to"])
         return anchor + s.brief_delay_minutes * 60
+
+    def record_brief(self, stamp, state):
+        at = datetime.fromtimestamp(stamp, self.tz).strftime("%H:%M")
+        self.state.brief_panel = {"at": at, "kind": "news_brief", "state": state}
+
+    def update_brief_panel(self, now):
+        s = self.state
+        slot = s.brief_panel
+        if (
+            s.brief_sent_today
+            or s.brief_unconfirmed_today
+            or s.brief_delay_minutes is None
+            or (slot and slot["state"] != "planned")
+            or any(row["reason"] == "news_brief" for row in s.pending.values())
+        ):
+            return False
+        stamp = now.timestamp()
+        end = self.at(self.date(stamp), "14:00")
+        due = self.brief_time(now)
+        # 升级前已经过去的机会没有逐项结果，不能用累计次数倒推。
+        if slot is None and due < stamp:
+            return False
+        if stamp >= end or (stamp >= due and not s.pending and not self.quota()):
+            if slot:
+                self.record_brief(due, "skipped")
+        elif due < end and self.news_keys("brief", max(due, stamp)):
+            self.record_brief(due, "planned")
+        elif slot:
+            self.record_brief(due, "skipped")
+        return s.brief_panel != slot
 
     def chat(self, now):
         self.refresh(now)
@@ -370,6 +404,8 @@ class Schedule:
                 s.morning_done = True
             if opening["reason"] == "news_brief":
                 s.brief_unconfirmed_today = True
+                if s.brief_panel:
+                    s.brief_panel["state"] = "skipped"
         self.finish_news(opening, True)
         if opening["reason"] == "long_silence":
             s.silence_at = now.timestamp() + self.hours(self.silence)
@@ -388,7 +424,7 @@ class Schedule:
         if opening.fresh_key:
             s.used_fresh[opening.fresh_key] = True
 
-    def sent(self, trace, now):
+    def sent(self, trace, now, *, confirmed=True):
         self.refresh(now)
         s = self.state
         opening = s.pending.pop(trace, None)
@@ -399,6 +435,15 @@ class Schedule:
             s.openings += 1
             if opening["reason"] == "news_brief":
                 s.brief_sent_today = True
+            elif confirmed:
+                s.opening_panel.append(
+                    {
+                        "at": now.astimezone(self.tz).strftime("%H:%M"),
+                        "kind": opening["reason"],
+                        "state": "done",
+                    }
+                )
+                s.opening_panel = s.opening_panel[-30:]
             if opening["reason"] == "news_breaking":
                 s.breaking_today += 1
         self.finish_news(opening, True)
@@ -442,13 +487,17 @@ class Schedule:
         return True
 
     def resolve(self, trace, outcome, now):
-        if outcome.status == "pending":
+        s = self.state
+        opening = s.pending.get(trace)
+        if opening is None or outcome.status == "pending":
             return False
+        if opening["reason"] == "news_brief" and opening["day"] == s.day and s.brief_panel:
+            s.brief_panel["state"] = "done" if outcome.status in {"sent", "unknown"} else "skipped"
         if outcome.status in {"sent", "unknown"}:
-            return self.sent(trace, outcome.sent_at or now)
+            return self.sent(trace, outcome.sent_at or now, confirmed=outcome.status == "sent")
         if outcome.status == "declined":
             return self.declined(trace, now)
-        opening = self.state.pending.pop(trace)
+        s.pending.pop(trace)
         if outcome.status == "superseded":
             if self.state.last_chat is None or self.state.last_chat < opening["submitted_at"]:
                 self.chat(now)

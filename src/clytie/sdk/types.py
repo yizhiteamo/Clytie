@@ -709,8 +709,20 @@ class ApiRouteDeclaration(SDKModel):
 class WebuiPanelDeclaration(SDKModel):
     id: str
     title: str
-    kind: Literal["kv", "table", "text"]
+    kind: Literal["kv", "table", "text", "gallery", "cards", "schedule"]
     data_route: str
+    placement: Literal["plugin", "works", "overview"] = "plugin"
+
+    @model_validator(mode="after")
+    def check_placement(self):
+        allowed = {
+            "overview": {"schedule"},
+            "works": {"gallery", "cards", "table", "text"},
+            "plugin": {"kv", "table", "text"},
+        }
+        if self.kind not in allowed[self.placement]:
+            raise ValueError(f"panel {self.id}: placement={self.placement}, kind={self.kind}")
+        return self
 
 
 class ServiceDeclaration(SDKModel):

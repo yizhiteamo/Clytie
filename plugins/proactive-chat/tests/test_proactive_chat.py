@@ -623,6 +623,212 @@ def finish(ctx, outcome):
     )
 
 
+async def schedule_panel(plugin):
+    manifest = json.loads((ROOT / "plugin.json").read_text("utf-8"))["contributes"]
+    path = "/plugins/proactive-chat/panels/schedule"
+    assert manifest.get("webui_panels") == [
+        dict(
+            id="schedule",
+            title="今天的安排",
+            kind="schedule",
+            placement="overview",
+            data_route=path,
+        )
+    ]
+    route = next(r for r in manifest["api_routes"] if r["method"] == "GET" and r["path"] == path)
+    return (await getattr(plugin, route["handler"])({}))["json"]
+
+
+async def test_schedule_panel_reports_only_brief_time_and_opening_quota(tmp_path):
+    plugin, ctx = await setup(
+        tmp_path, start=local("2026-06-15", "07:00"), topics=[], max_openings_per_day=3
+    )
+    assert await schedule_panel(plugin) == {
+        "items": [],
+        "bands": [],
+        "quotas": [{"label": "主动开口", "used": 0, "limit": 3}],
+    }
+    assert await offer(plugin, "paper", "brief") == "accepted"
+    due = datetime.fromtimestamp(plugin.schedule.brief_time(ctx.clock.now()), TZ)
+    before = plugin.schedule.dump()
+    assert (await schedule_panel(plugin))["items"] == [
+        {"at": due.strftime("%H:%M"), "label": "每日一报", "state": "planned"}
+    ]
+    assert plugin.schedule.dump() == before and not ctx.proactive.calls
+    ctx.clock.set(due + timedelta(minutes=3))
+    await tick(plugin, ctx.clock)
+    ctx.clock.advance(120)
+    finish(ctx, "sent")
+    await tick(plugin, ctx.clock)
+    plugin = load_plugin()
+    await plugin.start(ctx)
+    assert await schedule_panel(plugin) == {
+        "items": [{"at": due.strftime("%H:%M"), "label": "每日一报", "state": "done"}],
+        "bands": [],
+        "quotas": [{"label": "主动开口", "used": 1, "limit": 3}],
+    }
+    ctx.clock.advance(24 * 3600)
+    assert (await schedule_panel(plugin))["items"] == []
+    assert (await schedule_panel(plugin))["quotas"][0]["used"] == 0
+
+
+@pytest.mark.parametrize(
+    "outcome", ["unknown", "declined", "failed", "interrupted", "superseded", "not_found"]
+)
+async def test_schedule_panel_brief_outcome_and_decline_retry(tmp_path, outcome):
+    plugin, ctx = await setup(
+        tmp_path, start=local("2026-06-15", "07:00"), topics=[], retry_after_decline_hours=[1, 1]
+    )
+    assert await offer(plugin, "paper", "brief") == "accepted"
+    [slot] = (await schedule_panel(plugin))["items"]
+    ctx.clock.set(local("2026-06-15", slot["at"]))
+    await tick(plugin, ctx.clock)
+    assert ctx.proactive.calls[-1][2] == "news_brief"
+    finish(ctx, outcome)
+    await tick(plugin, ctx.clock)
+    expected = "done" if outcome == "unknown" else "skipped"
+    assert (await schedule_panel(plugin))["items"] == [{**slot, "state": expected}]
+
+    if outcome == "declined":
+        ctx.clock.advance(3600)
+        await tick(plugin, ctx.clock)
+        assert len(ctx.proactive.calls) == 2
+        assert (await schedule_panel(plugin))["items"] == [{**slot, "state": "planned"}]
+        finish(ctx, "sent")
+        await tick(plugin, ctx.clock)
+        assert (await schedule_panel(plugin))["items"] == [{**slot, "state": "done"}]
+
+
+@pytest.mark.parametrize("reason", ["limit", "paused"])
+async def test_schedule_panel_brief_skipped_by_rules_and_next_day_replanned(tmp_path, reason):
+    plugin, ctx = await setup(
+        tmp_path, start=local("2026-06-15", "07:00"), topics=[], max_openings_per_day=1
+    )
+    assert await offer(plugin, "paper", "brief") == "accepted"
+    [slot] = (await schedule_panel(plugin))["items"]
+    if reason == "limit":
+        plugin.schedule.state.openings = 1
+    else:
+        ctx.proactive.admission = "paused"
+    ctx.clock.set(local("2026-06-15", slot["at"]))
+    await tick(plugin, ctx.clock)
+    assert (await schedule_panel(plugin))["items"] == [{**slot, "state": "skipped"}]
+    assert (await ctx.storage.get("schedule"))["brief_panel"] == {
+        "kind": "news_brief",
+        "at": slot["at"],
+        "state": "skipped",
+    }
+    ctx.clock.set(local("2026-06-16", "07:01"))
+    await offer(plugin, "morning", "brief")
+    panel = await schedule_panel(plugin)
+    assert len(panel["items"]) == 1 and panel["items"][0]["state"] == "planned"
+    assert panel["quotas"][0]["used"] == 0
+    assert TARGET not in str(panel) and "morning" not in str(panel)
+
+
+async def test_schedule_panel_upgrade_never_guesses_previous_brief_time(tmp_path):
+    plugin, ctx = await setup(tmp_path, topics=[])
+    await offer(plugin, "paper", "brief")
+    saved = await ctx.storage.get("schedule")
+    saved.pop("brief_panel", None)
+    saved.update(brief_sent_today=True, openings=2)
+    await ctx.storage.set("schedule", saved)
+    ctx.clock.set(local("2026-06-15", "15:00"))
+    restarted = load_plugin()
+    await restarted.start(ctx)
+    panel = await schedule_panel(restarted)
+    assert panel["items"] == [] and panel["quotas"][0]["used"] == 2
+    assert (await status(restarted))["brief_sent_today"]
+
+
+async def test_schedule_panel_restores_legacy_news_before_planning_next_day(tmp_path):
+    plugin, ctx = await setup(tmp_path, start=local("2026-06-15", "20:00"), topics=[])
+    await offer(plugin, "paper", "brief")
+    saved = await ctx.storage.get("schedule")
+    saved.pop("brief_panel", None)
+    [candidate] = saved["news"].values()
+    del candidate["event_at"]
+    del candidate["source_count"]
+    await ctx.storage.set("schedule", saved)
+    ctx.clock.set(local("2026-06-16", "07:00"))
+    restarted = load_plugin()
+    await restarted.start(ctx)
+    [slot] = (await schedule_panel(restarted))["items"]
+    assert slot["state"] == "planned" and slot["label"] == "每日一报"
+    assert len(restarted.schedule.state.news) == 1
+
+
+async def test_schedule_panel_only_shows_confirmed_morning_at_receipt_time(tmp_path):
+    plugin, ctx = await setup(
+        tmp_path,
+        start=local("2026-06-15", "07:00"),
+        morning_jitter_minutes=0,
+        max_openings_per_day=1,
+        topics=["good_morning", "long_silence"],
+    )
+    ctx.clock.set(local("2026-06-15", "09:30"))
+    await tick(plugin, ctx.clock)
+    assert not (await schedule_panel(plugin))["items"]
+    ctx.clock.advance(130)
+    finish(ctx, "sent")
+    ctx.clock.advance(65)
+    await tick(plugin, ctx.clock)
+    [trace] = ctx.proactive.outcomes
+    assert not plugin.schedule.resolve(trace, ctx.proactive.outcomes[trace], ctx.clock.now())
+    ctx.clock.advance(4 * 3600)
+    await tick(plugin, ctx.clock)
+    assert len(ctx.proactive.calls) == 1
+    restarted = load_plugin()
+    await restarted.start(ctx)
+    panel = await schedule_panel(restarted)
+    assert panel["items"] == [{"label": "早安", "at": "09:32", "state": "done"}]
+    assert panel["quotas"] == [{"label": "主动开口", "used": 1, "limit": 1}]
+    assert (await ctx.storage.get("schedule"))["opening_panel"] == [
+        {"kind": "good_morning", "at": "09:32", "state": "done"}
+    ]
+    ctx.clock.advance(24 * 3600)
+    assert (await schedule_panel(restarted))["items"] == []
+
+
+@pytest.mark.parametrize("outcome", ["declined", "failed", "paused", "unknown"])
+async def test_schedule_panel_omits_unconfirmed_news_attempts(tmp_path, outcome):
+    plugin, ctx = await setup(tmp_path, topics=[])
+    await offer(plugin, "paper", "breaking")
+    if outcome == "paused":
+        ctx.proactive.admission = "paused"
+    await tick(plugin, ctx.clock)
+    if outcome != "paused":
+        finish(ctx, outcome)
+        await tick(plugin, ctx.clock)
+    panel = await schedule_panel(plugin)
+    assert panel["items"] == []
+    assert panel["quotas"][0]["used"] == int(outcome == "unknown")
+
+
+async def test_schedule_panel_preserves_brief_and_latest_openings_without_capping_usage(tmp_path):
+    plugin, ctx = await setup(tmp_path, start=local("2026-06-15", "07:00"), topics=[])
+    await offer(plugin, "paper", "brief")
+    [slot] = (await schedule_panel(plugin))["items"]
+    ctx.clock.set(local("2026-06-15", slot["at"]))
+    await tick(plugin, ctx.clock)
+    finish(ctx, "sent")
+    await tick(plugin, ctx.clock)
+    ctx.clock.set(local("2026-06-15", "15:00"))
+    for i in range(32):
+        assert await offer(plugin, f"event-{i}", "breaking") == "accepted"
+        await tick(plugin, ctx.clock)
+        finish(ctx, "sent")
+        await tick(plugin, ctx.clock)
+        ctx.clock.advance(60)
+    panel = await schedule_panel(plugin)
+    assert panel["items"] == [
+        {**slot, "state": "done"},
+        *[{"at": f"15:{i:02}", "label": "新闻", "state": "done"} for i in range(3, 32)],
+    ]
+    assert panel["quotas"][0]["used"] == 33
+    assert "event-" not in str(panel) and TARGET not in str(panel)
+
+
 @pytest.mark.parametrize("outcome", ["sent", "unknown"])
 async def test_queued_upgrade_and_breaking_receipt_are_deduplicated_after_restart(
     tmp_path, outcome

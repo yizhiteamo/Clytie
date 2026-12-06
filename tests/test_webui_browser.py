@@ -13,9 +13,12 @@ from pathlib import Path
 import pytest
 from aiohttp import ClientSession
 
+from clytie.api.auth import APIError
 from clytie.api.server import Server
 from clytie.sdk.testing import MockClock
 from clytie.supervisor.common import Audit
+
+from . import webui_fixtures as art
 
 CID = "companion_a"
 NOW = datetime(2026, 12, 5, 10, 30, tzinfo=timezone.utc)
@@ -51,6 +54,11 @@ class FictionalAPI:
         self.silent = self.dismissed = False
         self.limit = 3
         self.event_kinds = {"feed", "task"}
+        self.running = True
+        self.works = {}
+        self.posts = []
+        self.configured = self.schedules = False
+        self.broken = {}
         self.calls = []
         self.plugins = [
             plugin("example-writer", "日常随笔", "behavior", "在合适的时候写下一天里的小事。"),
@@ -96,7 +104,7 @@ class FictionalAPI:
         if route == "/status":
             row = dict(
                 name="示例伴侣",
-                state="running",
+                state="running" if self.running else "stopped",
                 uptime=18_720,
                 channels={"fake-channel": "online"},
                 channel_online_since={"fake-channel": earlier(300)},
@@ -190,7 +198,17 @@ class FictionalAPI:
             assert query == {"detail": "1"}
             return self.plugins
         if route.endswith("/panels"):
-            return []
+            return art.declarations(self.works, self.schedules)
+        if route.endswith("/feed/recent"):
+            return dict(configured=self.configured, items=self.posts)
+        if route.endswith("/assets/<asset_id>"):
+            assert query["size"] in {"full", "thumb"}
+            return art.picture(params["asset_id"])
+        if route.endswith("/<subpath>"):
+            key = params["subpath"].split("/")[-1]
+            if key in self.broken:
+                raise APIError(*self.broken[key])
+            return dict(status=200, json=art.schedule() if key == "schedule" else self.works[key])
         if route.endswith("/plugins/<pid>"):
             if params["pid"] in {"fake-channel", "fake-model"}:
                 model = params["pid"] == "fake-model"
@@ -287,7 +305,14 @@ class FictionalAPI:
                 history=[],
                 editable=True,
                 reason=None,
-                fields={"/" + k: dict(source="default", editable=True, reason=None) for k in props},
+                fields={
+                    "/" + k: dict(
+                        source="companion" if k == "limit" and self.limit != 3 else "default",
+                        editable=True,
+                        reason=None,
+                    )
+                    for k in props
+                },
             )
         if route.endswith("/config/plugins/<pid>/plan"):
             assert data == {"changes": {"/limit": 4}, "reset": []} and params["actor"] == "webui"
@@ -317,6 +342,99 @@ class FictionalAPI:
                 self.plugins[3]["enabled"] = data["plan_id"] == "enable"
             return {}
         raise AssertionError(route)
+
+
+async def exercise_works(tab, backend, width):
+    async def reopen():
+        await tab.click('[data-page="overview"]')
+        await tab.until("!q('#page-overview').hidden")
+        await tab.click('[data-page="works"]')
+        await tab.until("!q('#page-works').hidden")
+
+    backend.running = False
+    await reopen()
+    await tab.until(
+        "q('#page-works .empty').innerText.includes('她现在没有运行，启动后可以查看作品') && q('[role=tablist]').hidden"
+    )
+    backend.running = True
+    backend.configured = True
+    await tab.script("window.dispatchEvent(new HashChangeEvent('hashchange'))")
+    await tab.until(
+        "q('[role=tab]')?.textContent==='动态0' && q('#works-content').innerText.includes('还没有动态')"
+    )
+    backend.configured = False
+    backend.works = art.fictional_works(earlier)
+    await reopen()
+    await tab.until("q('[role=tab]')?.textContent==='漫画3' && q('.comic')")
+    backend.posts = art.posts(earlier)
+    backend.schedules = True
+    await reopen()
+    await tab.until("q('[role=tab]')?.textContent==='动态4'")
+    assert await tab.script(
+        "[...document.querySelectorAll('[role=tab]')].map(t=>t.textContent)"
+    ) == ["动态4", "漫画3", "连载3", "角色表3"]
+    await tab.click("#works-tab-0")
+    await tab.until(
+        "q('.thumb img')?.naturalWidth && document.querySelectorAll('.daygroup').length===3"
+    )
+    assert await tab.script(
+        "document.querySelector('#works-content').innerText.includes('已分享到 1 个群')"
+    )
+    await tab.capture("feed", width)
+    await tab.click(".thumb")
+    await tab.until("q('#viewer[open] img')?.naturalWidth")
+    await tab.click("#viewer-close")
+    await tab.script("""document.querySelector('#works-tab-0').dispatchEvent(
+        new KeyboardEvent('keydown',{key:'ArrowRight'}))""")
+    await tab.until("q('.cover img')?.naturalWidth")
+    assert await tab.script("document.activeElement.id") == "works-tab-1"
+    await tab.capture("comics", width)
+    await tab.click(".cover")
+    await tab.until(
+        "q('#viewer[open] img')?.naturalWidth && document.querySelectorAll('#viewer img').length===3"
+    )
+    assert await tab.script(
+        "[...document.querySelectorAll('#viewer img')].every(i=>i.src.endsWith('?size=full'))"
+    )
+    await tab.capture("viewer", width)
+    # A queued close event from the first view must not clear a newly opened view.
+    await tab.script("""document.querySelector('#viewer-close').click();
+        document.querySelector('.cover').click();
+        new Promise(resolve => document.querySelector('#viewer').addEventListener(
+            'close', () => resolve(true), {once:true}))""")
+    assert await tab.script("document.querySelectorAll('#viewer[open] img').length") == 3
+    await tab.click("#viewer-close")
+    await tab.until("!q('#viewer[open]')")
+    await tab.click("#works-tab-2")
+    await tab.until("q('.series .eps')")
+    await tab.capture("series", width)
+    await tab.click("#works-tab-3")
+    await tab.until("q('.face img')?.naturalWidth")
+    await tab.capture("cast", width)
+    backend.broken = {"series": ("plugin_unavailable", 404), "cast": ("panel_invalid", 502)}
+    backend.works["comics"]["items"][0]["images"][0] = art.MISSING
+    backend.works["comics"]["items"][0]["title"] = "<b>纸页</b>"
+    await reopen()
+    await tab.until("q('#works-content').innerText.includes('这个面板暂时打不开')")
+    await tab.click("#works-tab-2")
+    await tab.until("q('#works-content').innerText.includes('暂时没有数据')")
+    await tab.click("#works-tab-1")
+    await tab.until(
+        "q('.comic h2')?.textContent==='<b>纸页</b>' && q('.cover')?.innerText.includes('图片暂缺')"
+    )
+    assert await tab.script("!document.querySelector('.comic h2 b')")
+    await tab.click('[data-page="overview"]')
+    await tab.until("q('.tl-band') && q('.ev.todo') && q('.ev.skipped')")
+    assert await tab.script("document.querySelector('.lead').textContent") == (
+        "今天发了 1 条动态，完成了 2 个委托。接下来：20:40 小剧场。"
+    )
+    await tab.until("q('#quotas').innerText.includes('主动开口')")
+    await tab.capture("overview-panels", width)
+    await tab.click(".ev.todo .point")
+    await tab.until("q('#message').innerText.includes('计划中')")
+    await tab.click("#answer .primary")
+    await tab.until("!q('dialog[open]')")
+    backend.schedules = False
 
 
 class Tab:
@@ -365,11 +483,23 @@ class Tab:
         )].filter(el => el.getClientRects().length && (el.offsetWidth < 44 || el.offsetHeight < 44))
           .map(el => [el.className, el.offsetWidth, el.offsetHeight])""")
         assert not small, (page, width, small)
-        if not os.getenv("CLYTIE_WEBUI_SCREENSHOTS"):
+        mode = os.getenv("CLYTIE_WEBUI_SCREENSHOTS")
+        if not mode:
             return
-        directory = Path(".cache/u1a/screenshots")
+        if mode == "u1b" and page not in {
+            "feed",
+            "comics",
+            "series",
+            "cast",
+            "viewer",
+            "overview-panels",
+        }:
+            return
+        directory = Path(".cache/u1b/screenshots" if mode == "u1b" else ".cache/u1a/screenshots")
         directory.mkdir(parents=True, exist_ok=True)
-        height = await self.script("document.documentElement.scrollHeight")
+        height = (
+            940 if page == "viewer" else await self.script("document.documentElement.scrollHeight")
+        )
         await self.call(
             "Emulation.setDeviceMetricsOverride",
             width=width,
@@ -378,6 +508,8 @@ class Tab:
             mobile=False,
         )
         await self.script("scrollTo(0,0); document.fonts.ready.then(() => true)")
+        await self.script("""Promise.all([...document.images].filter(i=>i.getClientRects().length)
+            .map(i=>{i.loading="eager"; return i.decode()})).then(()=>true)""")
         result = await self.call(
             "Page.captureScreenshot",
             format="png",
@@ -501,16 +633,16 @@ async def test_browser_smoke(tmp_path):
                 await tab.until("!q('#silence-banner').hidden")
                 await tab.click('[data-page="works"]')
                 await tab.until("!q('#page-works').hidden && !q('#silence-banner').hidden")
-                assert (
-                    "还没有作品。启用会画图或发动态的插件后，作品会出现在这里"
-                    in await tab.script("document.body.innerText")
+
+                await tab.until(
+                    "!q('#page-works .empty').hidden && q('#page-works .empty').innerText.includes('还没有作品')"
                 )
-                assert all("/assets/" not in r and "/feed/recent" not in r for r in backend.calls)
                 await tab.click("#silence-btn")
                 await tab.until("q('dialog[open]')")
                 await tab.click("#answer .primary")
                 await tab.until("q('#silence-banner').hidden")
                 await tab.capture("works", width)
+                await exercise_works(tab, backend, width)
                 await tab.click('[data-page="plugins"]')
                 await tab.until("q('.stepper') && q('.week i')")
                 await tab.capture("plugins", width)
@@ -534,6 +666,18 @@ async def test_browser_smoke(tmp_path):
                 await tab.click("#answer .primary")
                 await tab.until("q('.savebar')?.innerText.includes('已保存并生效')")
                 assert backend.limit == 4
+                assert (
+                    await tab.script("""[...document.querySelectorAll('#plugin-detail button')]
+                    .filter(b=>b.innerText==="恢复默认").map(b=>b.ariaLabel).join()""")
+                    == "恢复默认 每天最多"
+                )
+                await tab.click('button[aria-label="恢复默认 每天最多"]')
+                await tab.until(
+                    """q('.stepper input').value === '3' &&
+                    !q('button[aria-label="恢复默认 每天最多"]')?.offsetWidth"""
+                )
+                await tab.click(".savebar .actions button")
+                await tab.until("q('.savebar.clean') && q('.stepper input').value === '4'")
                 await tab.click(".rel-fold summary")
                 await tab.until("q('.rmap-lines path')")
                 await tab.capture("relations", width)

@@ -678,6 +678,24 @@ class Management:
             if not self.svc.board.dismiss(data["id"]):
                 raise APIError("not_found", 404)
             return {"dismissed": True}
+        if route in {
+            "/companions/<cid>/feed/recent",
+            "/companions/<cid>/assets/<asset_id>",
+            "/companions/<cid>/panels",
+        }:
+            self.check_cid(cid)
+            if not self.running(cid):
+                raise APIError("companion_not_running", 409)
+            if route.endswith("/panels"):
+                return await self.transfer(cid, "panels", {})
+            if route.endswith("/feed/recent"):
+                raw = query.get("limit", "20")
+                if query.keys() - {"limit"} or not re.fullmatch(r"[1-9]|1[0-9]|20", raw):
+                    raise APIError("invalid_request")
+                return await self.transfer(cid, "feed/recent", {"limit": int(raw)})
+            from .webui_assets import read_image
+
+            return await read_image(self.home, self.clock, cid, params["asset_id"], query)
         if route == "/companions/<cid>/overview":
             self.check_cid(cid)
             result = await asyncio.to_thread(
@@ -1014,10 +1032,6 @@ class Management:
             return await self.transfer(
                 cid, "plugin_route", {**params, "method": method, "query": query, "json": data}
             )
-        if route.endswith("/panels"):
-            if not self.running(cid):
-                raise APIError("plugin_unavailable", 404)
-            return await self.transfer(cid, "panels", {})
         if route == "/companions/<cid>/plugins" and query.get("detail") == "1":
             from .plugin_details import plugin_details
 

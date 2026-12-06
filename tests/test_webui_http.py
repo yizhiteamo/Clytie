@@ -186,8 +186,6 @@ def test_offline_page_structure():
             r"https?://(?!127\.0\.0\.1[:/]|localhost[:/])|(?:src|href)=['\"]//", source
         )
         assert not re.search(r"\s(?:on[a-z]+|style)\s*=", source, re.I)
-        assert not re.search(
-            r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|/feed/recent|/assets/", source
-        )
+        assert not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write", source)
     for asset in re.findall(r'(?:src|href)="/ui/([^"]+)"', html):
         assert (UI / asset).is_file()

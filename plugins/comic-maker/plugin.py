@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+from collections import Counter
 
 from clytie.sdk.immutable import thaw
 from clytie.sdk.types import ContextSection
@@ -55,18 +56,34 @@ class Plugin:
     def create_draw(self):
         return ComicTool(self)
 
-    async def record_comic(self, conversation, story):
+    async def record_comic(self, conversation, story, series, registered, started, cancel):
         pages = story["pages"]
+        now = self.ctx.clock.now().astimezone(self.ctx.clock.local_tz)
         row = {
-            "date": self.ctx.clock.now().astimezone(self.ctx.clock.local_tz).date().isoformat(),
+            "date": now.date().isoformat(),
             "title": story["title"],
             "scene": pages[0]["panels"][0]["scene"][:20],
             "panels": [len(page["panels"]) for page in pages],
+        }
+        scene = origin(conversation)["kind"]
+        if scene == "私聊" and conversation.scene == "owner_private":
+            scene = "主人私聊"
+        work = {
+            "title": story["title"][:200],
+            "at": now.isoformat(),
+            "pages": len(pages),
+            "seconds": round(self.ctx.clock.monotonic() - started),
+            "scene": scene,
+            "series": {"id": series["id"], "title": series["title"]} if series else None,
+            "images": [ref.asset_id for ref in registered if ref is not None],
         }
         key = recent_key(conversation)
         async with self.recent_lock:
             previous = await self.ctx.storage.get(key) or []
             await self.ctx.storage.set(key, [*previous[-4:], row])
+            works = await self.ctx.storage.get("works") or []
+            cancel.raise_if_cancelled()
+            await self.ctx.storage.set("works", [work, *works[:19]])
 
     async def contribute(self, request):
         if request.budget_chars <= 0:
@@ -153,6 +170,72 @@ class Plugin:
             if len(text) <= budget:
                 break
         return ContextSection(title="漫画角色表", text=text[:budget], priority=100)
+
+    async def comics_panel(self, request):
+        items = []
+        occurrences = Counter()
+        for work in await self.ctx.storage.get("works") or []:
+            series = work["series"]
+            badge = f"连载 {series['id']}《{series['title']}》" if series else "短篇"
+            minutes, seconds = divmod(work["seconds"], 60)
+            elapsed = (f"{minutes} 分钟" if minutes else "") + (
+                f"{seconds} 秒" if seconds or not minutes else ""
+            )
+            digest = hashlib.sha256(json.dumps(work, sort_keys=True).encode()).hexdigest()
+            occurrences[digest] += 1
+            items.append(
+                {
+                    "id": f"{digest}-{occurrences[digest]}",
+                    "title": work["title"],
+                    "at": work["at"],
+                    "images": work["images"],
+                    "meta": [f"{work['pages']} 页", f"用时 {elapsed}"],
+                    "badges": [work["scene"], badge],
+                }
+            )
+        return {"status": 200, "json": {"items": items}}
+
+    async def series_panel(self, request):
+        statuses = {"active": "连载中", "paused": "暂停", "finished": "完结"}
+        items = []
+        for row in (await self.series.rows())[:100]:
+            last = row["episodes"][-1]
+            items.append(
+                {
+                    "id": row["id"],
+                    "title": row["title"],
+                    "subtitle": f"{row['id']} · {last['date']} · {row['origin']['kind']}",
+                    "text": "上一话：" + last["synopsis"],
+                    "chips": [statuses[row["status"]]],
+                    "progress": {"done": len(row["episodes"])},
+                }
+            )
+        return {"status": 200, "json": {"items": items}}
+
+    async def cast_panel(self, request):
+        items = []
+        for key in (await self.ctx.storage.keys("character."))[:100]:
+            role = await self.ctx.storage.get(key)
+            refs = role.get("references", [])
+            scopes = role.get("conversations")
+            scope = "所有会话" if scopes is None else f"限定 {len(scopes)} 个会话"
+            text = "\n".join(
+                label + "　" + role[field][:80]
+                for field, label in (("personality", "性格"), ("relation", "关系"))
+                if role.get(field)
+            )
+            item = {
+                "id": key.removeprefix("character."),
+                "title": role["name"][:200],
+                "subtitle": f"{scope} · {len(refs)} 张参考图",
+                "chips": [word[:200] for word in role["keywords"][:8]],
+            }
+            if text:
+                item["text"] = text
+            if refs:
+                item["image"] = refs[0]["asset_id"]
+            items.append(item)
+        return {"status": 200, "json": {"items": items}}
 
     async def list_series(self, request):
         rows = [

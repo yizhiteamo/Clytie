@@ -895,9 +895,28 @@
         },
         "webui_panels": {
           "type": "array",
+          "maxItems": 4,
           "items": {
             "type": "object",
+            "allOf": [
+              {
+                "if": {"properties": {"placement": {"const": "plugin"}}},
+                "then": {"properties": {"kind": {"enum": ["kv", "table", "text"]}}}
+              },
+              {
+                "if": {"required": ["placement"], "properties": {"placement": {"const": "overview"}}},
+                "then": {"properties": {"kind": {"const": "schedule"}}}
+              },
+              {
+                "if": {"required": ["placement"], "properties": {"placement": {"const": "works"}}},
+                "then": {"properties": {"kind": {"enum": ["gallery", "cards", "table", "text"]}}}
+              }
+            ],
             "properties": {
+              "placement": {
+                "enum": ["plugin", "works", "overview"],
+                "default": "plugin"
+              },
               "id": {
                 "type": "string",
                 "minLength": 1
@@ -910,7 +929,10 @@
                 "enum": [
                   "kv",
                   "table",
-                  "text"
+                  "text",
+                  "gallery",
+                  "cards",
+                  "schedule"
                 ]
               },
               "data_route": {

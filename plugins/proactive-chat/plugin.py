@@ -7,6 +7,14 @@ from .news import News
 from .schedule import Calendar, Schedule
 
 DATA = Path(__file__).with_name("data")
+PANEL_LABELS = {
+    "news_brief": "每日一报",
+    "good_morning": "早安",
+    "festival": "节日",
+    "long_silence": "久未聊天",
+    "news_breaking": "新闻",
+    "fresh": "新鲜事",
+}
 
 
 def remember(mapping, key, value):
@@ -42,6 +50,7 @@ class Plugin:
         self.schedule.start(ctx.clock.now(), saved)
         await self.news.restore()
         await self.reconcile(ctx.clock.now())
+        self.schedule.update_brief_panel(ctx.clock.now())
         await self.save()
 
     async def service(self, method, args):
@@ -53,7 +62,10 @@ class Plugin:
             now = self.ctx.clock.now()
             if self.schedule.refresh(now):
                 await self.save()
-            return {"status": await self.news.offer(args, now)}
+            status = await self.news.offer(args, now)
+            if status == "accepted" and self.schedule.update_brief_panel(now):
+                await self.save()
+            return {"status": status}
 
     async def stop(self):
         async with self.lock:
@@ -171,14 +183,17 @@ class Plugin:
             stale_submission = s.submitting is not None
             self.schedule.abandon_submission(now)
             changed = await self.reconcile(now)
+            panel_changed = self.schedule.update_brief_panel(now)
             opening = self.schedule.next_topic(now)
             if opening is None:
-                if new_day or changed or stale_submission or retired:
+                if new_day or changed or stale_submission or retired or panel_changed:
                     await self.save()
                 return
             # 在提交前记下这次机会。即使进程在提交与得到 trace 之间退出，也不会重放。
             material = await self.news.material(opening) if opening.news_keys else None
             self.schedule.reserve(opening, now)
+            if opening.reason == "news_brief":
+                self.schedule.record_brief(self.schedule.brief_time(now), "skipped")
             await self.save()
             try:
                 submission = await self.ctx.proactive.submit(
@@ -193,8 +208,35 @@ class Plugin:
             else:
                 if submission.status == "accepted":
                     self.schedule.attempt(opening, submission.trace_id, now)
+                    if opening.reason == "news_brief":
+                        s.brief_panel["state"] = "planned"
             s.submitting = None
             await self.save()
+
+    async def schedule_panel(self, request):
+        async with self.lock:
+            plan = self.schedule
+            data = {"items": [], "bands": [], "quotas": []}
+            if plan is not None:
+                now = self.ctx.clock.now()
+                new_day = plan.refresh(now)
+                if plan.update_brief_panel(now) or new_day:
+                    await self.save()
+                slots = plan.state.opening_panel
+                if plan.state.brief_panel:
+                    slots = [plan.state.brief_panel, *slots[-29:]]
+                data["items"] = [
+                    {
+                        "at": slot["at"],
+                        "label": PANEL_LABELS.get(slot["kind"], "主动开口"),
+                        "state": slot["state"],
+                    }
+                    for slot in sorted(slots, key=lambda entry: entry["at"])
+                ]
+                data["quotas"].append(
+                    {"label": "主动开口", "used": plan.state.openings, "limit": plan.max_openings}
+                )
+            return {"status": 200, "json": data}
 
     async def status(self, request):
         async with self.lock:

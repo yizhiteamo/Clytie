@@ -1,3 +1,4 @@
+import {loadPanels, simplePanel} from "./panels.js";
 import {$, api, ask, button, companionPath, el, icon, run, span, svg, toggle} from "./common.js";
 import {configEditor} from "./config.js";
 
@@ -173,25 +174,10 @@ function heading(p) {
   return header;
 }
 async function panels(p, root, cid) {
-  if (!p.enabled || !["running","degraded"].includes(context.row.state)) return;
-  const path = companionPath(cid);
-  try {
-    for (const panel of await api(path + "/panels")) {
-      if (!panel.data_route.startsWith("/plugins/" + p.id + "/") || !root.isConnected) continue;
-      if (!/^\/plugins\/[\w-]+\/[\w/-]+$/.test(panel.data_route)) continue;
-      const data = await api(path + panel.data_route);
-      root.append(el("h3","",panel.title));
-      if (panel.kind === "text") root.append(el("p","",data.text));
-      if (panel.kind === "kv") for (const row of data.items) root.append(el("div","spread",row.label,span(row.value)));
-      if (panel.kind === "table") {
-        const table = el("table");
-        for (const row of [data.columns, ...data.rows]) {
-          table.append(el("tr","",...row.map(value => el(row === data.columns ? "th" : "td","",value))));
-        }
-        root.append(table);
-      }
-    }
-  } catch { root.append(el("p","muted","这个面板暂时打不开。")); }
+  if (!p.enabled) return;
+  for (const panel of await loadPanels({cid, row:context.row}, "plugin", p.id)) {
+    if (root.isConnected) root.append(el("h3", "", panel.title), simplePanel(panel));
+  }
 }
 async function select(p, outcome, focus = true) {
   if (hasEdits() && !outcome) await ask("还有未保存的配置", "继续会放弃这一页的修改。");

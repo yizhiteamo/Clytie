@@ -23,12 +23,17 @@ HEADERS = {
     ),
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
-    "Cache-Control": "no-store",
+}
+IMAGE_HEADERS = {
+    "Content-Disposition": "inline",
+    "Cache-Control": f"private, max-age={24 * 60 * 60}",
+    "Vary": "Cookie, Authorization",
 }
 
 
 async def secure_response(request, response):
     response.headers.update(HEADERS)
+    response.headers.setdefault("Cache-Control", "no-store")
 
 
 def asset(path):

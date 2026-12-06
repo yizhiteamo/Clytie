@@ -7,6 +7,7 @@
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/ui/paper.css">
   <link rel="stylesheet" href="/ui/layout.css">
+  <link rel="stylesheet" href="/ui/works.css">
   <script type="module" src="/ui/app.js"></script>
 </head>
 <body>
@@ -115,6 +116,7 @@
         <section class="sheet schedule">
           <div class="spread"><h2><span class="brush">今天的安排</span></h2><span class="small muted">选中圆点查看详情</span></div>
           <div class="tl-wrap"><div class="tl"></div></div>
+          <div id="schedule-notes" class="small muted"></div>
         </section>
         <div class="row">
           <section class="sheet tilt-r usage">
@@ -159,7 +161,14 @@
     <section class="sheet" id="plugin-detail" tabindex="-1" aria-label="插件详情"></section>
   </main>
   <main id="page-works" hidden>
-    <h1><span class="brush">她的作品</span></h1>
+    <div class="works-head">
+      <div>
+        <h1><span class="brush">她的作品</span></h1>
+        <p class="muted">她发过的动态、画过的漫画，和画漫画时用的角色。这里只能看，不能改。</p>
+      </div>
+      <div role="tablist" aria-label="作品类型" hidden></div>
+    </div>
+    <div id="works-content" role="tabpanel" tabindex="0" hidden></div>
     <section class="sheet tilt-l empty">
       <span class="tape l"></span>
       <svg width="76" height="76" aria-hidden="true"><use href="#logo"/></svg>
@@ -176,6 +185,15 @@
     <div class="actions"><button id="cancel" class="btn" type="button">取消</button>
       <button class="btn primary" type="submit">确认</button></div>
   </form>
+</dialog>
+<dialog id="viewer" aria-labelledby="viewer-title">
+  <div class="sheet viewer-in">
+    <div class="spread">
+      <div><h2 id="viewer-title"></h2><div class="small muted" id="viewer-meta"></div></div>
+      <button class="btn" type="button" id="viewer-close">关闭</button>
+    </div>
+    <div class="viewer-pages"></div>
+  </div>
 </dialog>
 </body>
 </html>

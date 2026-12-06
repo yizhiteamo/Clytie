@@ -1042,7 +1042,10 @@ class PluginHost(MigrationMixin):
                     for r in runtime.registrations
                     if point is None or r.point == point
                 ),
-                key=lambda r: (r.priority, r.plugin_id, r.key),
+                # Stable sorting preserves each plugin's manifest order for works tabs.
+                key=(lambda r: r.plugin_id)
+                if point == "webui_panel"
+                else (lambda r: (r.priority, r.plugin_id, r.key)),
             )
         )
 

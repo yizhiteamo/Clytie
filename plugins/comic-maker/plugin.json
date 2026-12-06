@@ -4,9 +4,9 @@
   "name": "漫画工具",
   "summary": "用角色参考图和逐页分镜画漫画，可在页眉页脚排字。",
   "category": "tool",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "requires": {
-    "sdk": ">=0.28,<1.0"
+    "sdk": ">=0.34,<1.0"
   },
   "entry": "plugin:Plugin",
   "permissions": [
@@ -446,7 +446,15 @@
         "path": "/plugins/comic-maker/series/status",
         "handler": "set_series",
         "audit": true
-      }
+      },
+      {"method": "GET", "path": "/plugins/comic-maker/panels/comics", "handler": "comics_panel", "audit": false},
+      {"method": "GET", "path": "/plugins/comic-maker/panels/series", "handler": "series_panel", "audit": false},
+      {"method": "GET", "path": "/plugins/comic-maker/panels/cast", "handler": "cast_panel", "audit": false}
+    ],
+    "webui_panels": [
+      {"id": "comics", "title": "漫画", "kind": "gallery", "placement": "works", "data_route": "/plugins/comic-maker/panels/comics"},
+      {"id": "series", "title": "连载", "kind": "cards", "placement": "works", "data_route": "/plugins/comic-maker/panels/series"},
+      {"id": "cast", "title": "角色表", "kind": "cards", "placement": "works", "data_route": "/plugins/comic-maker/panels/cast"}
     ]
   },
   "config": {
