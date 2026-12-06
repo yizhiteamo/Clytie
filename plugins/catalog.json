@@ -38,7 +38,7 @@
         "url": null
       },
       "summary": "用角色参考图和逐页分镜画漫画，可在页眉页脚排字。",
-      "version": "0.3.0"
+      "version": "0.4.0"
     },
     {
       "category": "memory",
@@ -255,7 +255,7 @@
         "url": null
       },
       "summary": "按作息、节日和聊天间隔，在主人的私聊里提出开口的话题。",
-      "version": "0.2.0"
+      "version": "0.3.0"
     },
     {
       "category": "channel",
@@ -307,7 +307,7 @@
         "url": null
       },
       "summary": "在活跃时间内提醒伴侣写动态。",
-      "version": "0.2.0"
+      "version": "0.3.0"
     },
     {
       "category": "tool",

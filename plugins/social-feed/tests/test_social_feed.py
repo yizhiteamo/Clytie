@@ -33,6 +33,95 @@ async def status(plugin):
     return (await plugin.status({}))["json"]
 
 
+async def schedule_panel(plugin):
+    manifest = json.loads((ROOT / "plugin.json").read_text("utf-8"))["contributes"]
+    path = "/plugins/social-feed/panels/schedule"
+    assert manifest.get("webui_panels") == [
+        dict(
+            id="schedule",
+            title="今天的安排",
+            kind="schedule",
+            placement="overview",
+            data_route=path,
+        )
+    ]
+    route = next(r for r in manifest["api_routes"] if r["method"] == "GET" and r["path"] == path)
+    return (await getattr(plugin, route["handler"])({}))["json"]
+
+
+async def test_schedule_panel_local_time_comic_day_overnight_band_and_quota(tmp_path):
+    plugin, ctx = await setup(
+        tmp_path,
+        chances_per_day=1,
+        comic_days_per_week=7,
+        active_hours={"from": "21:00", "to": "02:00"},
+        max_daily=4,
+    )
+    ctx.feed.sent_today = 2
+    before = await status(plugin)
+    labels = {"minimum": "保底动态", "chance": "想发就发", "comic": "小剧场"}
+    assert await schedule_panel(plugin) == {
+        "items": [
+            {
+                "at": datetime.fromisoformat(slot["at"]).astimezone(TZ).strftime("%H:%M"),
+                "label": labels[slot["kind"]],
+                "state": "planned",
+            }
+            for slot in before["schedule"]
+        ],
+        "bands": [{"start": "21:00", "end": "02:00", "label": "小剧场日 · 活跃时间"}],
+        "quotas": [{"label": "动态", "used": 2, "limit": 4}],
+    }
+    assert before == await status(plugin) and not ctx.feed.calls
+
+
+@pytest.mark.parametrize("reason", ["sent", "limit", "paused", "inactive"])
+async def test_schedule_panel_remembers_outcome_until_local_midnight(tmp_path, reason):
+    plugin, ctx = await setup(tmp_path, min_daily=0, chances_per_day=1, max_daily=2)
+    if reason == "limit":
+        ctx.feed.sent_today = 2
+    if reason == "paused":
+        ctx.feed.admission = "paused"
+    [slot] = (await schedule_panel(plugin))["items"]
+    if reason == "inactive":
+        ctx.clock.set(datetime(2000, 1, 2, 23, 30, tzinfo=TZ))
+        await plugin.on_tick(None)
+    else:
+        await next_tick(plugin, ctx)
+    if reason == "sent":
+        [trace] = ctx.feed.outcomes
+        ctx.feed.outcomes[trace] = ProactiveOutcome(status="sent", sent_at=ctx.clock.now())
+        ctx.feed.sent_today = 1
+        await plugin.on_tick(None)
+    restarted = type(plugin)()
+    await restarted.start(ctx)
+    expected = "done" if reason == "sent" else "skipped"
+    panel = await schedule_panel(restarted)
+    assert panel["items"] == [{**slot, "state": expected}]
+    assert panel["quotas"][0]["used"] == ctx.feed.sent_today
+    assert "trace" not in str(panel) and "topic" not in str(panel)
+    ctx.clock.set(datetime(2000, 1, 3, tzinfo=TZ))
+    [tomorrow] = (await schedule_panel(restarted))["items"]
+    assert tomorrow["state"] == "planned"
+
+
+async def test_schedule_panel_upgrade_only_keeps_future_slots_and_existing_counts(tmp_path):
+    plugin, ctx = await setup(tmp_path, chances_per_day=2)
+    old = await ctx.storage.get("schedule")
+    old.pop("panel", None)
+    old["submitted"] = 1
+    ctx.feed.sent_today = 1
+    await ctx.storage.set("schedule", old)
+    ctx.clock.set(plugin.at(old["schedule"][0]) + timedelta(seconds=1))
+    restarted = type(plugin)()
+    await restarted.start(ctx)
+    panel = await schedule_panel(restarted)
+    assert len(panel["items"]) == 2 and all(i["state"] == "planned" for i in panel["items"])
+    assert panel["quotas"][0]["used"] == 1
+    assert (await status(restarted))["schedule"] == old["schedule"]
+    assert (await status(restarted))["submitted_today"] == 1
+
+
 async def next_tick(plugin, ctx):
     at = datetime.fromisoformat((await status(plugin))["next_at"])
     ctx.clock.set(at)

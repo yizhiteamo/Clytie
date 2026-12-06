@@ -49,6 +49,11 @@ dialog::backdrop { background:rgba(48,30,14,.43) }
 .point { position:absolute;top:60px;left:-22px;width:44px;height:44px;background:none;border:0 }
 .point .ev-dot { left:13px;top:13px;--c:var(--rose) }
 .feed .point .ev-dot { --c:var(--leaf) }
+.ev.todo .point .ev-dot:first-child,.ev .point .ev-dot.planned { background:#fff9ec;border:2px dashed var(--indigo) }
+.ev.skipped .point .ev-dot:first-child,.ev .point .ev-dot.skipped { background:#786f65;border:1px solid #504a44 }
+.ev .point .ev-dot.done { background:var(--leaf);border:1px solid rgb(49,68,36) }
+.point .ev-dot:not(:first-child) { left:25px;top:19px;width:13px;height:13px }
+.point .ev-dot:nth-child(3) { left:5px }
 .ev-label { max-width:104px;text-overflow:ellipsis;overflow:hidden;pointer-events:none }
 .ev.start .ev-label { transform:translateX(-24%) }
 .ev.end .ev-label { transform:translateX(-76%) }

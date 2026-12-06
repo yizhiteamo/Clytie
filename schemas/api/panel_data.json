@@ -1,0 +1,156 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {"$ref":"#/$defs/kv"},
+    {"$ref":"#/$defs/table"},
+    {"$ref":"#/$defs/text"},
+    {"$ref":"#/$defs/gallery"},
+    {"$ref":"#/$defs/cards"},
+    {"$ref":"#/$defs/schedule"}
+  ],
+  "$defs": {
+    "string": {"type":"string","maxLength":200},
+    "count": {"type":"integer","minimum":0},
+    "time": {"type":"string","pattern":"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"},
+    "asset": {"type":"string","pattern":"^[0-9a-f]{64}$","maxLength":64},
+    "kv": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items"],
+      "properties": {
+        "items": {
+          "type": "array",
+          "maxItems": 30,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["label","value"],
+            "properties": {"label":{"$ref":"#/$defs/string"},"value":{"$ref":"#/$defs/string"}}
+          }
+        }
+      }
+    },
+    "table": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["columns","rows"],
+      "properties": {
+        "columns": {"type":"array","maxItems":10,"items":{"$ref":"#/$defs/string"}},
+        "rows": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {"type":"array","maxItems":10,"items":{"$ref":"#/$defs/string"}}
+        }
+      }
+    },
+    "text": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["text"],
+      "properties": {"text":{"type":"string","maxLength":2000}}
+    },
+    "gallery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items"],
+      "properties": {
+        "items": {
+          "type": "array",
+          "maxItems": 50,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id","title","at","images","meta","badges"],
+            "properties": {
+              "id": {"$ref":"#/$defs/string"},
+              "title": {"$ref":"#/$defs/string"},
+              "at": {"type":"string","format":"date-time","maxLength":200},
+              "images": {"type":"array","maxItems":12,"items":{"$ref":"#/$defs/asset"}},
+              "meta": {"type":"array","maxItems":4,"items":{"$ref":"#/$defs/string"}},
+              "badges": {"type":"array","maxItems":3,"items":{"$ref":"#/$defs/string"}}
+            }
+          }
+        }
+      }
+    },
+    "cards": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items"],
+      "properties": {
+        "items": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id","title"],
+            "properties": {
+              "id": {"$ref":"#/$defs/string"},
+              "title": {"$ref":"#/$defs/string"},
+              "subtitle": {"$ref":"#/$defs/string"},
+              "image": {"$ref":"#/$defs/asset"},
+              "text": {"type":"string","maxLength":300},
+              "chips": {"type":"array","maxItems":8,"items":{"$ref":"#/$defs/string"}},
+              "progress": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["done"],
+                "properties": {"done":{"$ref":"#/$defs/count"},"total":{"$ref":"#/$defs/count"}}
+              }
+            }
+          }
+        }
+      }
+    },
+    "schedule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items","bands","quotas"],
+      "properties": {
+        "items": {
+          "type": "array",
+          "maxItems": 30,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["at","label","state"],
+            "properties": {
+              "at": {"$ref":"#/$defs/time"},
+              "label": {"$ref":"#/$defs/string"},
+              "state": {"enum":["done","planned","skipped"]}
+            }
+          }
+        },
+        "bands": {
+          "type": "array",
+          "maxItems": 3,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["start","end","label"],
+            "properties": {
+              "start": {"$ref":"#/$defs/time"},
+              "end": {"type":"string","pattern":"^(?:(?:[01][0-9]|2[0-3]):[0-5][0-9]|24:00)$"},
+              "label": {"$ref":"#/$defs/string"}
+            }
+          }
+        },
+        "quotas": {
+          "type": "array",
+          "maxItems": 6,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["label","used"],
+            "properties": {
+              "label": {"$ref":"#/$defs/string"},
+              "used": {"$ref":"#/$defs/count"},
+              "limit": {"$ref":"#/$defs/count"}
+            }
+          }
+        }
+      }
+    }
+  }
+}

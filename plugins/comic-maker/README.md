@@ -73,7 +73,13 @@ clytie plugin comic-maker series-list '{"companion_id":"companion_a"}'
 clytie plugin comic-maker series-set '{"companion_id":"companion_a","id":"s1","status":"paused"}'
 ```
 
-状态可选 `active`、`paused`、`finished`。列表显示最后更新日期，梗概仅在归属会话的漫画段落中出现。
+状态可选 `active`、`paused`、`finished`。命令行列表显示最后更新日期，不列梗概。聊天时只有归属会话的漫画段落包含梗概。
+
+## 她的作品
+
+本机 WebUI 的“漫画”按完成时间展示升级后画完的最近 20 部作品。插件另存标题、完成时间、页数、用时、场景类别、所属连载编号和名字，以及已登记的成品页图编号。早期的会话摘要和连载末页不能还原整部作品，升级后继续用于创作。清理页图后仍保留作品记录。
+
+“连载”显示编号、名字、状态、话数和上一话梗概。“角色表”只引用每个角色的第一张参考图，性格和关系各显示前 80 字。限定会话的角色只显示会话数量。
 
 | 插件配置 | 默认值 | 用途 |
 | --- | --- | --- |

@@ -5,6 +5,7 @@ from datetime import datetime, time, timedelta, timezone
 
 from clytie.sdk.context import ServiceUnavailable
 
+LABELS = {"minimum": "保底动态", "chance": "想发就发", "comic": "小剧场"}
 TOPICS = {
     "comic": "你有点想画个小剧场发到动态。可以是独立的短篇，也可以接着画你的连载；没什么想画的就不画。",
     "minimum": "今天可以发一条动态，写写在做的事、想到的事或看到的东西，也可以配张自己画的图。",
@@ -32,7 +33,12 @@ class Plugin:
             return
         now = ctx.clock.now()
         self.started_at = now
+        previous_panel = self.state.get("panel")
         self.refresh(now)
+        if self.state["panel"] is previous_panel:
+            for slot in self.state["queue"]:
+                if self.at(slot) < now:
+                    previous_panel["past"].append(self.panel_slot(slot, "skipped"))
         self.state["queue"] = [s for s in self.state["queue"] if self.at(s) >= now]
         await self.save()
 
@@ -42,7 +48,12 @@ class Plugin:
                 await self.save()
 
     async def save(self):
+        self.state["panel"]["queue"] = [self.panel_slot(s, "planned") for s in self.state["queue"]]
         await self.ctx.storage.set("schedule", self.state)
+
+    def panel_slot(self, slot, state):
+        at = self.at(slot).astimezone(self.ctx.clock.local_tz).strftime("%H:%M")
+        return {"at": at, "kind": slot["kind"], "state": state}
 
     @staticmethod
     def at(slot):
@@ -66,6 +77,8 @@ class Plugin:
                 self.ctx.random.sample(remaining, min(len(remaining), self.comic_days))
             )
         same_day = self.state.get("day") == day.isoformat()
+        if not same_day or "panel" not in self.state:
+            self.state["panel"] = {"past": [], "pending": None, "queue": []}
         if not self.comic_days:
             self.state["comic_days"] = []
             if same_day:
@@ -124,6 +137,12 @@ class Plugin:
             return
         stats = await self.ctx.feed.stats()
         self.state["pending"] = None
+        panel = self.state["panel"]
+        if panel["pending"] is not None:
+            entry = panel["pending"]
+            entry["state"] = "skipped" if outcome.status in {"superseded", "not_found"} else "done"
+            panel["past"].append(entry)
+            panel["pending"] = None
         if outcome.status == "declined":
             self.state["declined"] += 1
         if pending["kind"] == "minimum" and stats.sent_today < self.minimum:
@@ -152,6 +171,8 @@ class Plugin:
             queue = self.state["queue"]
             while queue and self.at(queue[0]) <= now:
                 slot = queue.pop(0)
+                panel = self.state["panel"]
+                panel["past"].append(self.panel_slot(slot, "skipped"))
                 await self.save()  # 提交前消费该机会，崩溃后不重放。
                 if not self.active(now) or stats.sent_today >= self.maximum:
                     continue
@@ -188,6 +209,8 @@ class Plugin:
                 self.state["submitted"] += 1
                 if submission.status == "accepted":
                     self.state["pending"] = {"kind": slot["kind"], "trace": submission.trace_id}
+                    panel["past"].pop()
+                    panel["pending"] = self.panel_slot(slot, "planned")
                 elif minimum:
                     self.reschedule(now + self.retry)
                 elif (
@@ -198,6 +221,37 @@ class Plugin:
                     self.reschedule(now + self.retry, "comic", retried=True)
                 await self.save()
                 return
+
+    async def schedule_panel(self, request):
+        async with self.lock:
+            result = {"items": [], "bands": [], "quotas": []}
+            if not self.error:
+                day = self.state["day"]
+                self.refresh(self.ctx.clock.now())
+                if day != self.state["day"]:
+                    await self.save()
+                panel = self.state["panel"]
+                slots = [*panel["past"]]
+                if panel["pending"]:
+                    slots.append(panel["pending"])
+                slots.extend(panel["queue"])
+                result["items"] = [
+                    {"at": slot["at"], "label": LABELS[slot["kind"]], "state": slot["state"]}
+                    for slot in sorted(slots[-30:], key=lambda s: s["at"])
+                ]
+                comic_day = self.state["day"] in self.state["comic_days"]
+                result["bands"].append(
+                    {
+                        "start": self.start_hour.strftime("%H:%M"),
+                        "end": self.end_hour.strftime("%H:%M"),
+                        "label": "小剧场日 · 活跃时间" if comic_day else "活跃时间",
+                    }
+                )
+            stats = await self.ctx.feed.stats()
+            result["quotas"].append(
+                {"label": "动态", "used": stats.sent_today, "limit": self.maximum}
+            )
+            return {"status": 200, "json": result}
 
     async def status(self, request):
         async with self.lock:

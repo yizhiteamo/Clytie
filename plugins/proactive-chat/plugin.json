@@ -5,8 +5,8 @@
   "summary": "按作息、节日和聊天间隔，在主人的私聊里提出开口的话题。",
   "category": "behavior",
   "ability": {"name": "主动聊天", "text": "会主动找主人聊天，有值得分享的订阅新闻时也可以发简报", "audience": ["owner"]},
-  "version": "0.2.0",
-  "requires": {"sdk": ">=0.28,<1.0"},
+  "version": "0.3.0",
+  "requires": {"sdk": ">=0.34,<1.0"},
   "entry": "plugin:Plugin",
   "permissions": ["message.proactive"],
   "contributes": {
@@ -18,8 +18,13 @@
     "events": {"subscribe": ["message.received", "reply.sent"], "handler": "on_event"},
     "services": [{"name": "proactive.news", "version": "1.0", "methods": ["offer"], "handler": "service"}],
     "schedule": [{"id": "tick", "every": "PT1M", "handler": "on_tick"}],
-    "api_routes": [{
-      "method": "GET", "path": "/plugins/proactive-chat/status", "handler": "status", "audit": false
+    "api_routes": [
+      {"method": "GET", "path": "/plugins/proactive-chat/status", "handler": "status", "audit": false},
+      {"method": "GET", "path": "/plugins/proactive-chat/panels/schedule", "handler": "schedule_panel", "audit": false}
+    ],
+    "webui_panels": [{
+      "id": "schedule", "title": "今天的安排", "kind": "schedule", "placement": "overview",
+      "data_route": "/plugins/proactive-chat/panels/schedule"
     }]
   },
   "config": {

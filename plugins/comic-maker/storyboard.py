@@ -146,6 +146,15 @@ class PageError(Exception):
         self.code = code
 
 
+async def registered_page(ctx, asset):
+    # image.render 返回的临时授权不能保存。通过内容摘要向本伴侣的资产登记核实。
+    try:
+        data = await ctx.assets.read(asset.asset_id)
+        return await ctx.assets.info(hashlib.sha256(data).hexdigest())
+    except (ValueError, OSError, KeyError):
+        return None
+
+
 async def render_pages(pages, parallel, render, cancel):
     # Page numbers are one-based. Preserve their order when selecting ready pages.
     waiting = {n: n - 1 if page.get("continues") else 1 for n, page in enumerate(pages, 1)}
@@ -242,6 +251,7 @@ class ComicTool:
 
     async def draw_pages(self, plan, story, inv, cancel, row):
         ctx = self.plugin.ctx
+        started = ctx.clock.monotonic()
         cancel.raise_if_cancelled()
         call_id = plan.data["call_id"]
         try:
@@ -316,20 +326,20 @@ class ComicTool:
         except PageError as exc:
             return failure(call_id, exc.code, str(exc))
         cancel.raise_if_cancelled()
+        registered = []
+        for page in pages:
+            registered.append(await registered_page(ctx, page.decorated))
+            cancel.raise_if_cancelled()
         serial_note = ""
         if row is not None:
-            # image.render returns a grant that expires when this invocation ends.
-            # Resolve the existing product by its content digest before saving a reference.
-            try:
-                data = await ctx.assets.read(pages[-1].original.asset_id)
-                persistent = await ctx.assets.info(hashlib.sha256(data).hexdigest())
-            except (ValueError, OSError, KeyError):
-                persistent = None
+            persistent = registered[-1]
+            if pages[-1].original != pages[-1].decorated:
+                persistent = await registered_page(ctx, pages[-1].original)
             async with self.plugin.series_lock:
                 cancel.raise_if_cancelled()
                 number = await self.plugin.series.finish(row["id"], story, descriptions, persistent)
             serial_note = f" {row['id']}《{row['title']}》第 {number} 话。"
-        await self.plugin.record_comic(inv.conversation, story)
+        await self.plugin.record_comic(inv.conversation, story, row, registered, started, cancel)
         return ToolResult(
             call_id=call_id,
             status="ok",

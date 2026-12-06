@@ -204,6 +204,7 @@ export function configEditor(context, plugin, data, reload, outcome) {
       if (display(next) === display(value)) edits.delete(pointer);
       else edits.set(pointer, {value:next});
       source.textContent = edits.has(pointer) ? "伴侣配置" : origin(meta.source);
+      if (info.reset) info.reset.hidden = false;
       info.local = problem(schema, required, next);
       errors.set(pointer, info.local);
       update();
@@ -215,8 +216,8 @@ export function configEditor(context, plugin, data, reload, outcome) {
         clearServerErrors();
         const inherited = Object.hasOwn(instance || {}, key);
         const next = inherited ? instance[key] : defaults?.[key];
-        if (meta.source === "companion") edits.set(pointer, {reset:true});
-        else edits.delete(pointer);
+        edits.set(pointer, {reset:true});
+        reset.hidden = true;
         source.textContent = inherited ? "实例配置" : next === undefined ? "未设置" : "清单默认";
         controls.replaceChildren(widget(schema, label, next, change));
         info.local = required && next === undefined ? "这一项必填，没有可恢复的默认值。" : "";
@@ -224,7 +225,10 @@ export function configEditor(context, plugin, data, reload, outcome) {
         update();
       }, "link");
       reset.setAttribute("aria-label", "恢复默认 " + label);
-      footer.append(reset);
+      if (meta.source === "companion") {
+        info.reset = reset;
+        footer.append(reset);
+      }
     } else {
       controls.append(el("pre", "readonly", value === undefined ? "—" : JSON.stringify(value, null, 2)));
       if (!binding) hint.append(el("div", "", reasons[meta?.reason || data.reason] || reasons.complex_field));

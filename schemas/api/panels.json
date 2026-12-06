@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "array",
+  "items": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["plugin_id", "id", "title", "kind", "placement", "data_route"],
+    "properties": {
+      "plugin_id": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$"},
+      "id": {"type": "string", "minLength": 1},
+      "title": {"type": "string", "minLength": 1, "maxLength": 200},
+      "kind": {"type": "string"},
+      "placement": {"type": "string"},
+      "data_route": {"type": "string", "pattern": "^/plugins/[a-z][a-z0-9-]*/"}
+    },
+    "oneOf": [
+      {"properties": {"placement": {"const": "overview"}, "kind": {"const": "schedule"}}},
+      {"properties": {"placement": {"const": "works"}, "kind": {"enum": ["gallery", "cards", "table", "text"]}}},
+      {"properties": {"placement": {"const": "plugin"}, "kind": {"enum": ["kv", "table", "text"]}}}
+    ]
+  }
+}

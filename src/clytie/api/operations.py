@@ -118,6 +118,10 @@ async def companion_operation(runtime, op, args):
 
         ledger = runtime.agent.ledger
         return await run_sync(ledger, lambda: records(ledger, args["conversation"], args["since"]))
+    if op == "feed/recent":
+        from .recent_feed import recent_feed
+
+        return await recent_feed(runtime.agent, args["limit"])
     if op == "overview":
         from .overview import live_overview
 
@@ -221,7 +225,17 @@ async def companion_operation(runtime, op, args):
         except PlanStale:
             raise APIError("plan_stale", 409) from None
     if op == "panels":
-        return [dict(r.declaration) for r in host.registrations(cid, "webui_panel")]
+        return [
+            dict(
+                plugin_id=r.plugin_id,
+                id=r.key,
+                title=r.declaration["title"][:200],
+                data_route=r.declaration["data_route"],
+                kind=r.declaration["kind"],
+                placement=r.declaration.get("placement", "plugin"),
+            )
+            for r in host.registrations(cid, "webui_panel")
+        ]
     if op == "config_proposal":
         pid = args["pid"]
         if not host.is_active(cid, pid):
@@ -300,6 +314,17 @@ async def plugin_route(host, cid, clock, args):
         raise APIError("confirmation_required", 428)
     if reg.declaration.get("admin_password") and not args.get("password_checked"):
         raise APIError("reauth_required", 401)
+    # Capture the matching declaration before a reload can replace the handler.
+    panel = next(
+        (
+            r.declaration
+            for r in host.registrations(cid, "webui_panel")
+            if args["method"] == "GET"
+            and r.plugin_id == reg.plugin_id
+            and r.declaration.get("data_route") == reg.declaration["path"]
+        ),
+        None,
+    )
     try:
         value = await timed(
             reg.implementation({k: args[k] for k in ("method", "subpath", "query", "json")}),
@@ -317,11 +342,15 @@ async def plugin_route(host, cid, clock, args):
             or (400 <= value["status"] < 500 and value["status"] not in {401, 403, 407, 428})
         )
     ):
-        raise APIError("plugin_invalid_response", 502)
+        raise APIError("panel_invalid" if panel else "plugin_invalid_response", 502)
+    if panel and value["status"] < 400:
+        from .panels import validate_panel
+
+        value = {**value, "json": validate_panel(panel["kind"], value["json"])}
     try:
         size = len(json.dumps(value, ensure_ascii=False, allow_nan=False).encode())
     except (TypeError, ValueError):
-        raise APIError("plugin_invalid_response", 502) from None
+        raise APIError("panel_invalid" if panel else "plugin_invalid_response", 502) from None
     if size > 1024 * 1024:
         raise APIError("plugin_response_too_large", 502)
     return value

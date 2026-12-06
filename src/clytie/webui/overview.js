@@ -85,22 +85,34 @@ function card({cid, row, status, command}, data) {
 // Only computed numbers go into the timeline's stylesheet, never plugin text.
 const positions = new CSSStyleSheet();
 document.adoptedStyleSheets.push(positions);
-function timeline(events, now, zone) {
+function timeline(events, bands, now, zone) {
   const rules = [];
-  function place(node, x) {
+  function place(node, x, width) {
     const name = "tl-position-" + rules.length;
     node.classList.add(name);
-    rules.push("." + name + " { left: " + x + "% }");
+    const size = width === undefined ? "" : "; width: " + width + "%";
+    rules.push("." + name + " { left: " + x + "%" + size + " }");
   }
   const line = $(".tl");
-  const time = at => formatDate(at, zone);
+  const time = at => at.length === 5 ? at : formatDate(at, zone);
   const hours = at => {
     const [h, m] = time(at).split(":").map(Number);
     return h + m / 60;
   };
-  const start = Math.floor(Math.min(8, hours(now), ...events.map(e => hours(e.at))));
+  const ranges = bands.flatMap(b => b.start > b.end ?
+    [{...b,end:"24:00"}, {...b,start:"00:00"}] : [b]);
+  const start = Math.floor(Math.min(8, hours(now), ...events.map(e => hours(e.at)),
+    ...ranges.map(b => hours(b.start))));
   const position = hour => (hour - start) / (24 - start) * 100;
-  line.replaceChildren(el("div", "tl-line"));
+  line.replaceChildren();
+  for (const band of ranges) {
+    const strip = el("div", "tl-band");
+    strip.title = band.label;
+    const x = position(hours(band.start));
+    place(strip, x, position(hours(band.end)) - x);
+    line.append(strip);
+  }
+  line.append(el("div", "tl-line"));
   for (let i = start; i <= 24; i++) {
     if (i !== start && (i % 4 || i - start < 2)) continue;
     const label = span(String(i).padStart(2, "0") + ":00", "tl-hour");
@@ -113,19 +125,26 @@ function timeline(events, now, zone) {
   line.append(marker);
   // Cluster close events under a single keyboard target without losing individual times.
   const clusters = [];
-  for (const event of [...events].sort((a, b) => Date.parse(a.at) - Date.parse(b.at))) {
+  for (const event of [...events].sort((a, b) => hours(a.at) - hours(b.at))) {
     const x = position(hours(event.at)), last = clusters.at(-1);
     if (last && x - last.x < 8) last.items.push(event);
     else clusters.push({x, items: [event]});
   }
   clusters.forEach(({x, items}, i) => {
     const first = items[0];
-    const details = items.map(e => time(e.at) + "　" + e.label).join("\n");
+    const labels = {planned:"计划中", skipped:"已跳过", done:"已完成"};
+    const details = items.map(e => time(e.at) + "　" + e.label +
+      (e.state ? " · " + labels[e.state] : "")).join("\n");
     const dot = button(span("", "ev-dot"), () => ask("今天的安排", details, "info"), "point");
     dot.setAttribute("aria-label", details);
     const caption = el("span", "ev-label", el("b", "", time(first.at)),
       items.length > 1 ? items.length + " 件事" : first.label);
     const event = el("div", "ev " + (i % 2 ? "down" : "up") + (first.kind === "feed" ? " feed" : ""), dot, caption);
+    if (first.state === "planned") event.classList.add("todo");
+    if (first.state === "skipped") event.classList.add("skipped");
+    for (const state of new Set(items.slice(1).map(e => e.state || "done"))) {
+      if (state !== (first.state || "done")) dot.append(span("", "ev-dot " + state));
+    }
     place(event, x);
     if (x < 8 || x > 92) event.classList.add(x < 8 ? "start" : "end");
     line.append(event);
@@ -137,6 +156,10 @@ function usage(quotas) {
   root.replaceChildren();
   if (!quotas?.length) root.append(span(quotas ? "没有设置每日上限。" : "启动后可查看用量。", "muted"));
   for (const {label, used, limit} of quotas || []) {
+    if (limit == null) {
+      root.append(el("div", "spread", span(label), el("b", "big", used)));
+      continue;
+    }
     const full = used >= limit;
     const gauge = el("progress");
     gauge.max = limit || 1;
@@ -173,7 +196,7 @@ function summary(events) {
   const second = tasks ? `完成了 ${tasks} 个委托` : "还没有完成委托";
   return `今天${first}，${second}。`;
 }
-export function overview(context, data) {
+export function overview(context, data, schedules) {
   const {status, row} = context;
   const {now, timezone: zone} = status;
   const local = new Date(now);
@@ -182,11 +205,20 @@ export function overview(context, data) {
   $("#date").textContent = local.toLocaleDateString("zh-CN", {month:"long", day:"numeric", weekday:"long", timeZone:zone}) + " · " + period;
   $("#greeting").textContent = period + "好，" + (row.state === "running" ? "今天也在好好运转" : "来看看今天的情况");
   const events = data.today_events;
-  $(".lead").textContent = summary(events);
+  const items = schedules.flatMap(p => p.data?.items || []);
+  const bands = schedules.flatMap(p => p.data?.bands || []);
+  const quotas = schedules.flatMap(p => p.data?.quotas || []);
+  const next = items.filter(e => e.state === "planned" && e.at >= formatDate(now, zone))
+    .sort((a, b) => a.at.localeCompare(b.at))[0];
+  $(".lead").textContent = summary(events) + (next ? `接下来，${next.at} ${next.label}。` : "");
   $("#uptime").textContent = elapsed(status.uptime);
   $("#backup").textContent = status.last_backup_at ? stamp(status.last_backup_at, zone) : "暂无记录";
   card(context, data);
-  timeline(events || [], now, zone);
-  usage(data.usage);
+  timeline([...(events || []), ...items], bands, now, zone);
+  $("#schedule-notes").textContent = [
+    ...bands.map(b => b.label + " " + b.start + "–" + b.end),
+    ...schedules.filter(p => p.error).map(p => p.title + " · " + p.error),
+  ].join("　");
+  usage(quotas.length ? [...(data.usage || []), ...quotas] : data.usage);
   tasks(data.recent_tasks, zone);
 }

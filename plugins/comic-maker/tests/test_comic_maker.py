@@ -342,6 +342,7 @@ async def test_failure_or_cancellation_drains_siblings_and_stops_queued_pages(co
             assert task.cancelled()
             assert render.cancelled == {2, 3}
     assert set(render.requests) == {1, 2, 3} and not render.pending
+    assert await works(comic[0], "comics") == []
 
 
 async def test_reference_previews_revalidate_and_strip_metadata(comic):
@@ -425,7 +426,7 @@ async def test_recent_comics_store_only_five_summaries_per_conversation(comic):
     req.conversation = None
     assert "最近画过的" not in (await plugin.contribute(req)).text
 
-    records = [await ctx.storage.get(k) for k in await ctx.storage.keys()]
+    records = [await ctx.storage.get(k) for k in await ctx.storage.keys("recent.")]
     assert sorted(map(len, records)) == [1, 5]
     for rows in records:
         for row in rows:
@@ -622,6 +623,7 @@ async def test_font_import_license_private_storage_and_header_footer(comic):
     result = await draw(plugin, arguments(panel()))
     data = await ctx.assets.read(result.assets[0].asset_id)
     assert data != png("blue")
+    assert (await works(plugin, "comics"))[0]["images"] == [result.assets[0].asset_id]
     with Image.open(io.BytesIO(data)) as image:
         assert image.size == (1024, 1536)
         for region in [(0, 0, 1024, 78), (0, 1458, 1024, 1536)]:
@@ -676,6 +678,167 @@ def episode(**series):
 
 
 NEW = {"title": "纸船游记", "premise": "纸船寻找纸做的港口"}
+
+
+async def works(plugin, panel_id):
+    manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))["contributes"]
+    panels = manifest.get("webui_panels", [])
+    assert [(p["id"], p["title"], p["kind"], p["placement"]) for p in panels] == [
+        ("comics", "漫画", "gallery", "works"),
+        ("series", "连载", "cards", "works"),
+        ("cast", "角色表", "cards", "works"),
+    ]
+    path = next(p["data_route"] for p in panels if p["id"] == panel_id)
+    route = next(r for r in manifest["api_routes"] if r["method"] == "GET" and r["path"] == path)
+    response = await getattr(plugin, route["handler"])({})
+    assert response["status"] == 200
+    return response["json"]["items"]
+
+
+async def test_cast_panel_only_exposes_primary_reference_and_scope_count(comic):
+    plugin, ctx, _ = comic
+    for color in ("red", "green"):
+        ctx.uploads["art"] = png(color)
+        entry = character(
+            kind="character",
+            upload_id="art",
+            conversations=["test_group"],
+            personality="花" * 81,
+            relation="友" * 81,
+        )
+        assert (await commit(plugin, entry))["status"] == 200
+    await commit(plugin, character(kind="character", character_id="bud", name="花苞"))
+    refs = (await ctx.storage.get("character.sprout"))["references"]
+    cards = {card["id"]: card for card in await works(plugin, "cast")}
+    assert cards["sprout"] == {
+        "id": "sprout",
+        "title": "嫩芽",
+        "subtitle": "限定 1 个会话 · 2 张参考图",
+        "image": refs[0]["asset_id"],
+        "text": "性格　" + "花" * 80 + "\n关系　" + "友" * 80,
+        "chips": ["花店"],
+    }
+    assert "image" not in cards["bud"] and "所有会话" in cards["bud"]["subtitle"]
+    assert refs[1]["asset_id"] not in str(cards) and "test_group" not in str(cards)
+
+
+async def test_series_panel_includes_finished_latest_synopsis_without_private_origin(comic):
+    plugin, _, _ = comic
+    await draw(plugin, episode(new=NEW))
+    await draw(plugin, episode(id="s1", synopsis="纸船启程回家", finale=True))
+    await draw(plugin, episode(new=NEW))
+    await plugin.set_series({"json": {"id": "s2", "status": "paused"}})
+    first, second = await works(plugin, "series")
+    assert first == {
+        "id": "s1",
+        "title": "纸船游记",
+        "subtitle": "s1 · 2000-01-01 · 群",
+        "text": "上一话：纸船启程回家",
+        "chips": ["完结"],
+        "progress": {"done": 2},
+    }
+    assert second["chips"] == ["暂停"] and second["progress"] == {"done": 1}
+    assert "test_group" not in str(second) and "last_page" not in str(second)
+    assert "纸船启程回家" not in str(await plugin.list_series({}))
+
+
+async def test_gallery_panel_uses_registered_finished_pages_in_order(comic, monkeypatch):
+    plugin, ctx, renderer = comic
+    alias = "c" * 64
+    original_read = ctx.assets.read
+    original = await ctx.asset_writer.put(png("blue"), "image/png", "image-gen")
+
+    async def read(asset_id):
+        return await original_read(original.asset_id if asset_id == alias else asset_id)
+
+    async def render(method, args):
+        result = await renderer.call(method, args)
+        if len(renderer.requests) == 1:
+            result["asset"]["asset_id"] = alias
+        ctx.clock.advance(60)
+        return result
+
+    monkeypatch.setattr(ctx.assets, "read", read)
+    ctx.services["image.render"] = SimpleNamespace(call=render)
+    story = episode(new=NEW)
+    story["pages"].append({"panels": [panel()]})
+    feed = sample_conversation().model_copy(update={"conversation_id": "feed:test_account"})
+    result = await draw(plugin, story, conversation=feed)
+    assert result.status == "ok"
+    [item] = await works(plugin, "comics")
+    assert item["images"] == [original.asset_id, result.assets[1].asset_id]
+    assert item["title"] == "蓝花" and item["at"] == ctx.clock.now().isoformat()
+    assert item["meta"] == ["2 页", "用时 2 分钟"]
+    assert item["badges"] == ["动态", "连载 s1《纸船游记》"]
+    assert alias not in str(item) and "test_account" not in str(item)
+    [record] = await ctx.storage.get("works")
+    assert record == {
+        "title": "蓝花",
+        "at": item["at"],
+        "pages": 2,
+        "seconds": 120,
+        "scene": "动态",
+        "series": {"id": "s1", "title": "纸船游记"},
+        "images": item["images"],
+    }
+    monkeypatch.setattr(ctx.assets, "read", original_read)
+    assert await ctx.assets.read(item["images"][0]) == png("blue")
+    ctx.assets._items.pop(original.asset_id)
+    assert await works(plugin, "comics") == [item]
+
+
+async def test_gallery_panel_never_backfills_legacy_summaries_or_series_last_pages(comic):
+    plugin, ctx, _ = comic
+    old = [{"date": "2000-01-01", "title": "旧作", "scene": "旧日花园", "panels": [2]}]
+    await ctx.storage.set("recent.fake", old)
+    page = await ctx.asset_writer.put(png(), "image/png", "image-gen")
+    row = {
+        "id": "s1",
+        "title": "纸船游记",
+        "status": "active",
+        "origin": {"kind": "群"},
+        "episodes": [
+            {"date": "2000-01-01", "synopsis": "旧港口", "last_page": page.model_dump(mode="json")}
+        ],
+    }
+    await ctx.storage.set("series.s1", row)
+    restarted = type(plugin)()
+    await restarted.start(ctx)
+    assert await works(restarted, "comics") == []
+    assert (await works(restarted, "series"))[0]["text"] == "上一话：旧港口"
+    assert await ctx.storage.get("recent.fake") == old
+    assert await ctx.storage.get("series.s1") == row
+
+
+async def test_gallery_panel_keeps_twenty_completed_comics_across_restart(comic):
+    plugin, ctx, renderer = comic
+    assert await works(plugin, "comics") == []
+    for index in range(21):
+        story = {**arguments(panel()), "title": f"花园第{index}幕"}
+        assert (await draw(plugin, story)).status == "ok"
+    renderer.fail_on = 22
+    assert (await draw(plugin, arguments(panel()))).status == "error"
+    restarted = type(plugin)()
+    await restarted.start(ctx)
+    items = await works(restarted, "comics")
+    assert [item["title"] for item in items] == [f"花园第{i}幕" for i in range(20, 0, -1)]
+    assert len({item["id"] for item in items}) == 20
+    assert all(item["badges"] == ["群", "短篇"] for item in items)
+    assert "test_group" not in str(items)
+
+
+async def test_gallery_keeps_stable_ids_for_other_works_and_limits_public_fields(comic):
+    plugin, ctx, _ = comic
+    private = sample_conversation().model_copy(
+        update={"conversation_id": "test_private", "kind": "private", "scene": "owner_private"}
+    )
+    await draw(plugin, {**arguments(panel()), "title": "云" * 201}, conversation=private)
+    [first] = await works(plugin, "comics")
+    assert first["badges"] == ["主人私聊", "短篇"] and len(first["title"]) == 200
+    ctx.clock.advance(1)
+    await draw(plugin, arguments(panel()))
+    assert (await works(plugin, "comics"))[-1] == first
+    assert "test_private" not in str(await ctx.storage.get("works"))
 
 
 def test_stage_config_schema():
@@ -1043,6 +1206,7 @@ async def test_missing_persistent_reference_keeps_episode_and_next_synopsis(comi
     assert first.status == "ok" and len(first.assets) == 1
     saved = await ctx.storage.get("series.s1")
     assert saved["episodes"][0]["last_page"] is None
+    assert (await works(plugin, "comics"))[0]["images"] == []
     second = await draw(plugin, episode(id="s1"))
     assert second.status == "ok" and len(second.assets) == 1
     assert renderer.requests[-1]["references"] == []

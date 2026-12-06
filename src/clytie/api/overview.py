@@ -69,6 +69,19 @@ async def live_overview(agent):
     return await run_sync(ledger, lambda: _activity(ledger, tools, limits, groups))
 
 
+def _last_reply_at(ledger):
+    # attempt 的主键是意图编号和重试次数。按写入顺序倒查，每条只按主键查对应意图。
+    row = ledger.db.execute(
+        """SELECT replace(json_extract(a.data,'$.receipt.at'), 'Z', '+00:00')
+           FROM attempt a NOT INDEXED CROSS JOIN intent i
+             ON i.id=json_extract(a.data,'$.receipt.intent_id')
+           WHERE json_extract(a.data,'$.receipt.status')='sent'
+             AND json_extract(i.data,'$.kind')='reply' AND json_extract(i.data,'$.status')='sent'
+           ORDER BY a.rowid DESC LIMIT 1"""
+    ).fetchone()
+    return row[0] if row else None
+
+
 def _activity(ledger, tools, limits, groups):
     now, zone = ledger.clock.now(), ledger.clock.local_tz
     day = now.astimezone(zone).date()
@@ -88,13 +101,6 @@ def _activity(ledger, tools, limits, groups):
         )
         for name, limit in limits.items()
     ]
-    # Receipts use a trailing Z. Normalize it before sorting whole and fractional seconds.
-    last_reply = ledger.db.execute(
-        """SELECT max(replace(json_extract(a.data,'$.receipt.at'), 'Z', '+00:00'))
-           FROM intent i JOIN attempt a ON json_extract(a.data,'$.receipt.intent_id')=i.id
-           WHERE json_extract(i.data,'$.kind')='reply' AND json_extract(i.data,'$.status')='sent'
-           AND json_extract(a.data,'$.receipt.status')='sent'"""
-    ).fetchone()[0]
     events = [
         dict(at=at, kind="feed", label="发出动态")
         for (at,) in ledger.db.execute(
@@ -150,7 +156,7 @@ def _activity(ledger, tools, limits, groups):
             )
         )
     return dict(
-        last_reply_at=last_reply,
+        last_reply_at=_last_reply_at(ledger),
         usage=usage,
         recent_tasks=tasks,
         today_events=sorted(events, key=lambda event: event["at"]),

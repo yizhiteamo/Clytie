@@ -11,7 +11,7 @@ from aiohttp import web
 
 from clytie.supervisor.common import write
 
-from . import appearance, static, uploads
+from . import appearance, static, uploads, webui_assets
 from .auth import APIError, Auth, Identity, csrf
 
 ROUTES = [
@@ -19,6 +19,8 @@ ROUTES = [
     ("GET", "/board"),
     ("POST", "/board/dismiss"),
     ("GET", "/companions/<cid>/overview"),
+    ("GET", "/companions/<cid>/feed/recent"),
+    ("GET", webui_assets.ROUTE),
     ("GET", "/companions/<cid>/config/plugins/<pid>"),
     ("POST", "/companions/<cid>/config/plugins/<pid>/plan"),
     ("POST", "/companions/<cid>/config/apply"),
@@ -162,6 +164,10 @@ class Server:
                 )
             if (route in appearance.FIELDS or route in uploads.OPERATIONS) and request.query:
                 raise APIError("invalid_request")
+            if route == webui_assets.ROUTE and (len(request.query) != 1 or request.can_read_body):
+                raise APIError("invalid_request")
+            if route == "/companions/<cid>/feed/recent" and len(request.query) > 1:
+                raise APIError("invalid_request")
             if route == appearance.ADD:
                 request = request.clone(client_max_size=appearance.UPLOAD_BODY_BYTES)
             elif route == uploads.CHUNK:
@@ -256,9 +262,14 @@ class Server:
                 if status >= 400:
                     result_code = "plugin_error"
                     body.update(ok=False, error={"code": result_code, "message": "插件返回错误"})
-            response = web.json_response(
-                body, status=status, dumps=lambda v: json.dumps(v, ensure_ascii=False)
-            )
+            if route == webui_assets.ROUTE and isinstance(result, webui_assets.ImageResponse):
+                response = web.Response(
+                    body=result.body, content_type=result.media_type, headers=static.IMAGE_HEADERS
+                )
+            else:
+                response = web.json_response(
+                    body, status=status, dumps=lambda v: json.dumps(v, ensure_ascii=False)
+                )
             if session_cookie:
                 response.set_cookie(
                     "clytie_session", session_cookie, httponly=True, samesite="Strict", path="/api/"

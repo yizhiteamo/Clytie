@@ -6,10 +6,12 @@
 - 每次准备分享到群里时，伴侣用自己的模型写一句开场白。超过 20 秒、生成失败、为空、超过 30 字或未通过出站检查时，照常分享原文和图片。
 - 开场白的模型用量以 `feed_share_lead` 记在分享记录下。
 
-## SDK 0.34.0（WebUI 插件配置）
+## SDK 0.34.0（WebUI 插件配置和面板）
 
 - 插件可以在依赖项中写一行不超过 60 个字符的 `reason`，说明为什么用到这个插件。省略时显示通用说明，依赖解析保持不变。
 - 插件配置 Schema 可用 `x-ui` 提供分组、标签、说明、单位、控件和只读、隐藏提示。旧插件无需补写提示。
+- `webui_panels` 可用 `placement` 选择插件详情、作品页或总览，新增 `gallery`、`cards` 和 `schedule`。每个插件最多声明 4 个面板。宿主按面板种类校验数据，截断超限的部分，格式错误时返回 `panel_invalid`。
+- 本机 API 新增最近动态和作品图片读取。伴侣停止时，`GET /companions/<cid>/panels` 由 404 `plugin_unavailable` 改为 409 `companion_not_running`，与动态和图片路由一致。插件自己的数据路由仍返回 404 `plugin_unavailable`。
 
 ## B19 看合并转发和分享卡片
 

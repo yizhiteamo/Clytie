@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from clytie.api.operations import plugin_route
 from clytie.sdk.types import HttpResponse
 
 from .host_helpers import enable
@@ -139,6 +140,15 @@ async def test_comic_pages_share_record_and_deliver_in_order_or_none(tmp_path, f
         )
         (invocation,) = agent.ledger.rows("invocation")
         assert invocation["asset_ids"] == ([] if failure else expected_pages)
+        gallery = await plugin_route(
+            h,
+            agent.cid,
+            h.clock,
+            dict(pid="comic-maker", method="GET", subpath="panels/comics", query={}, json={}),
+        )
+        assert [work["images"] for work in gallery["json"]["items"]] == (
+            [] if failure else [expected_pages]
+        )
         if not failure:
             sequel = {
                 "title": "episode-two",

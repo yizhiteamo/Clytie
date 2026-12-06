@@ -1,6 +1,8 @@
 import {$, api, ask, button, companionPath, credentials, notice, run, stamp} from "./common.js";
 import {overview, board} from "./overview.js";
 import {plugins, resetPlugins, hasEdits} from "./plugins.js";
+import {loadPanels} from "./panels.js";
+import {works, clearWorks} from "./works.js";
 
 let active = false, generation = 0, selected, current, page, target;
 const nav = [...document.querySelectorAll("nav a")];
@@ -15,6 +17,7 @@ function login() {
   $("#password").focus();
   $("#login-error").textContent = "";
   resetPlugins();
+  clearWorks();
   current = selected = target = undefined;
   notice();
 }
@@ -62,7 +65,10 @@ function navigate() {
   run(() => refresh());
 }
 function choose(cid) {
-  if (selected && selected !== cid) resetPlugins();
+  if (selected && selected !== cid) {
+    resetPlugins();
+    clearWorks();
+  }
   selected = cid;
   try { localStorage.setItem(last, cid); } catch { /* Storage may be unavailable. */ }
 }
@@ -118,8 +124,12 @@ async function refresh(background = false) {
         return b;
       }));
     }
-    const data = await api(companionPath(selected) + "/overview");
-    if (valid()) overview(context, data);
+    const [data, schedules] = await Promise.all([
+      api(companionPath(selected) + "/overview"), loadPanels(context, "overview"),
+    ]);
+    if (valid()) overview(context, data, schedules);
+  } else if (page === "works") {
+    await works(context, background);
   } else if (page === "plugins" && !background) {
     const requested = target;
     target = undefined;
@@ -132,7 +142,8 @@ window.addEventListener("beforeunload", event => {
   if (active && hasEdits()) { event.preventDefault(); event.returnValue = ""; }
 });
 setInterval(() => {
-  if (active && !document.hidden && !$("dialog").open && !document.querySelector(":focus-visible")) {
+  const waiting = page === "works" && !$("#page-works .empty").hidden;
+  if (active && !document.hidden && !$("dialog[open]") && (waiting || !$(":focus-visible"))) {
     refresh(true).catch(err => notice(err.message));
   }
 }, 30_000);
