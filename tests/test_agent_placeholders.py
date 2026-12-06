@@ -146,7 +146,10 @@ async def test_mixed_parts_preserve_order_and_text_only_policy(tmp_path):
         await agent.drain()
         (current,) = [m for m in model.requests[0].messages if m.role == "user"]
         text = text_parts(current.parts)
-        assert "fictional start\n[图片]\nfictional end\nlink\ncard\nbody" in text
+        assert (
+            "fictional start\n[图片]\nfictional end\n[链接：link https://example.invalid]\ncard\nbody"
+            in text
+        )
         assert text_parts(parts) == "fictional start\n\nfictional end\nlink\ncard\nbody"
         assert (
             fast_cancel(

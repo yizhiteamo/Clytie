@@ -30,6 +30,16 @@ def test_retained_invocation_asset_ids_survive_content_retention():
     }
 
 
+def test_forwarded_media_dependencies_only_follow_declared_message_parts():
+    asset = dict(asset_id="a" * 64, media_type="image/png", size=3, origin="fake")
+    other = {**asset, "asset_id": "b" * 64}
+    image = dict(type="image", asset=asset)
+    nested = dict(type="forward", messages=[dict(parts=[image])])
+    parts = [nested, dict(type="text", text=str(other))]
+    forward = dict(type="forward", messages=[dict(parts=parts)])
+    assert ledger_references("inbound", {"message": {"parts": [forward]}}) == {asset["asset_id"]}
+
+
 def test_material_images_supply_temporary_invocation_dependencies():
     ref = dict(asset_id="a" * 64, media_type="image/png", size=3, origin="fictional")
     product = {**ref, "asset_id": "b" * 64}

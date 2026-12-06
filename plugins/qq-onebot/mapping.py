@@ -5,13 +5,17 @@ import hashlib
 import json
 import re
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from clytie.sdk.types import (
     AudioPart,
+    CardPart,
     EventEnvelope,
     FilePart,
+    ForwardPart,
     ImagePart,
+    LinkPart,
     MentionPart,
     Message,
     MessageRef,
@@ -38,6 +42,46 @@ def _raw(data):
         return raw if len(raw.encode("utf-8")) <= 4096 else None
     except (ValueError, TypeError, UnicodeError, RecursionError):
         return None
+
+
+def _string(value):
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _web_link(url):
+    if not url or len(url) > 2000 or "\\" in url or any(c.isspace() or ord(c) < 32 for c in url):
+        return False
+    try:
+        parsed = urlsplit(url)
+        return parsed.scheme in {"http", "https"} and bool(parsed.hostname)
+    except ValueError:
+        return False
+
+
+def _share(data):
+    raw = data.get("data") if isinstance(data, dict) else None
+    try:
+        card = json.loads(raw) if isinstance(raw, str) else None
+    except (ValueError, RecursionError):
+        card = None
+    if not isinstance(card, dict):
+        return [UnknownPart(raw_type="json")], 1
+    meta = card.get("meta")
+    detail, url = {}, ""
+    if isinstance(meta, dict):
+        for key in ("news", "detail_1", "music"):
+            if isinstance(meta.get(key), dict):
+                detail = meta[key]
+                url = _string(detail.get("qqdocurl" if key == "detail_1" else "jumpUrl"))
+                break
+    title = (_string(detail.get("title")) or _string(card.get("prompt")))[:100]
+    if not title:
+        return [UnknownPart(raw_type="json")], 0
+    body = "\n".join(filter(None, (_string(detail.get("desc")), _string(detail.get("tag")))))
+    parts = [CardPart(title=title, body=body[:300])]
+    if _web_link(url):
+        parts.append(LinkPart(url=url, title=title))
+    return parts, 0
 
 
 def _inbound_part(ctx, segment, expected, reference):
@@ -90,7 +134,50 @@ def _inbound_part(ctx, segment, expected, reference):
     return unknown, int(kind in {"text", "at", "image", "video", "reply", "face"})
 
 
-def normalize_event(ctx, payload, expected_account, *, mention_accounts=None):
+def inbound_parts(ctx, segments, expected, reference, forwards, mention_accounts=None):
+    """按映射后的下标记录待查询的段。转发没有当前会话的引用和身份。"""
+    parts, count = [], 0
+    for segment in segments:
+        kind = segment.get("type") if isinstance(segment, dict) else None
+        data = segment.get("data") if isinstance(segment, dict) else None
+        if kind == "json":
+            cards, malformed = _share(data)
+            parts.extend(cards)
+            count += malformed
+            continue
+        if kind == "forward":
+            if isinstance(data, dict):
+                forwards[len(parts)] = data
+            else:
+                count += 1
+            parts.append(ForwardPart(status="unavailable"))
+            continue
+        if reference is None and kind == "at":
+            data = data if isinstance(data, dict) else {}
+            name = _string(data.get("name")).lstrip("@").strip()
+            if data.get("qq") == "all":
+                name = "全体成员"
+            elif name == str(data.get("qq")):
+                name = ""
+            parts.append(TextPart(text="@" + (name or "某人")))
+            continue
+        if reference is None and kind == "reply":
+            parts.append(UnknownPart(raw_type="reply"))
+            continue
+        part, malformed = _inbound_part(ctx, segment, expected, reference)
+        if (
+            mention_accounts is not None
+            and isinstance(part, MentionPart)
+            and not part.is_self
+            and not part.everyone
+        ):
+            mention_accounts[len(parts)] = str(data["qq"])
+        parts.append(part)
+        count += malformed
+    return parts, count
+
+
+def normalize_event(ctx, payload, expected_account, *, mention_accounts=None, forwards=None):
     """丢弃不属于本账号的事件；畸形段单独计数，不下载媒体。"""
     if (
         isinstance(payload, dict)
@@ -147,19 +234,14 @@ def normalize_event(ctx, payload, expected_account, *, mention_accounts=None):
         conversation_id=conversation.conversation_id,
         platform_message_id=identifier,
     )
-    parts, count = [], 0
-    for segment in payload["message"]:
-        part, malformed = _inbound_part(ctx, segment, expected_account, reference)
-        if (
-            mention_accounts is not None
-            and kind == "group"
-            and isinstance(part, MentionPart)
-            and not part.is_self
-            and not part.everyone
-        ):
-            mention_accounts[len(parts)] = str(segment["data"]["qq"])
-        parts.append(part)
-        count += malformed
+    parts, count = inbound_parts(
+        ctx,
+        payload["message"],
+        expected_account,
+        reference,
+        forwards if forwards is not None else {},
+        mention_accounts if kind == "group" else None,
+    )
     return EventEnvelope(
         event_id=f"{channel}:{identifier}",
         type="conversation.message",

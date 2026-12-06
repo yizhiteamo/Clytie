@@ -12,12 +12,14 @@ from .types import (
     ChannelState,
     FeedFeatures,
     FeedStats,
+    ForwardedMessage,
+    ForwardPart,
     ProactiveOutcome,
     ProactiveSubmission,
     Transcript,
 )
 
-__version__ = "0.32.0"
+__version__ = "0.33.0"
 __all__ = [
     "BackupEntry",
     "BackupProvider",
@@ -30,6 +32,8 @@ __all__ = [
     "ChannelState",
     "FeedFeatures",
     "FeedStats",
+    "ForwardedMessage",
+    "ForwardPart",
     "Transcriber",
     "AudioTooLong",
     "MediaTooLarge",

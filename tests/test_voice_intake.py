@@ -8,6 +8,7 @@ import pytest
 
 from clytie.kernel.ledger import SCHEMA_VERSION, encode
 from clytie.kernel.migration import LedgerRuntime
+from clytie.kernel.transcripts import media_row
 from clytie.sdk import AudioTooLong, MediaTooLarge, Transcript
 from clytie.sdk.behavior import Skip
 from clytie.sdk.types import AudioPart, MediaContent
@@ -32,7 +33,7 @@ def voice(agent, refs=("fictional-audio",), **kw):
 
 
 def media(agent, message, index=0):
-    return agent.ledger.get("inbound_media", encode([message.event_id, index]))
+    return media_row(agent.ledger, message.event_id, index)
 
 
 def setup_audio(agent, channel, monkeypatch, fetch, transcribe, *, active=True):
@@ -136,12 +137,13 @@ async def test_audio_migration_preserves_media_without_backfilling_old_voice(tmp
     runtime = LedgerRuntime(tmp_path, "companion_a", clock)
     try:
         ledger = await runtime.open()
-        assert ledger.get("inbound_media", key) == {
+        assert media_row(ledger, "fictional-image", 0) == {
             **previous,
+            "sub_index": -1,
             "transcript": None,
             "duration_s": None,
         }
-        assert ledger.get("inbound_media", encode([incoming.event_id, 0])) is None
+        assert media_row(ledger, incoming.event_id, 0) is None
         assert ledger.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         assert list(runtime.snapshots.base.glob("*/snapshot.enc"))
     finally:
