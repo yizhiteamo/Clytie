@@ -1,4 +1,4 @@
-"""Read successful voice transcripts by their original message and part position."""
+"""Look up inbound media and read successful voice transcripts."""
 
 from .ledger import encode
 
@@ -9,5 +9,5 @@ def transcript(row):
     return ""
 
 
-def media_row(ledger, record_id, index):
-    return ledger.get("inbound_media", encode([record_id, index]))
+def media_row(ledger, record_id, index, sub_index=-1):
+    return ledger.get("inbound_media", encode([record_id, index, sub_index]))

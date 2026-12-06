@@ -4,6 +4,7 @@ import asyncio
 
 from clytie.sdk import Cancelled, ChannelUnavailable
 
+from .forward import with_forwards
 from .mapping import _number, normalize_event
 
 
@@ -89,11 +90,13 @@ async def read_history(channel, conversation_id, after, limit, cancel):
             if str(row.get("user_id")) == channel._expected:
                 continue
             accounts = {}
+            forwards = {}
             event, count = normalize_event(
                 ctx,
                 {"self_id": channel._expected, **row},
                 channel._expected,
                 mention_accounts=accounts,
+                forwards=forwards,
             )
             if (
                 not event
@@ -104,7 +107,7 @@ async def read_history(channel, conversation_id, after, limit, cancel):
                 continue
             malformed += count
             if event.message.sent_at > after:
-                events.setdefault(event.event_id, (event, accounts))
+                events.setdefault(event.event_id, (event, accounts, forwards))
         if malformed:
             channel._counts["malformed"] += malformed
             await channel._publish()
@@ -115,12 +118,13 @@ async def read_history(channel, conversation_id, after, limit, cancel):
             break
     selected = sorted(events.values(), key=lambda item: item[0].message.sent_at)[-limit:]
     result = []
-    for event, accounts in selected:
+    for event, accounts, forwards in selected:
         if connection is channel._ws and not cancel.cancelled:
             try:
                 event = await channel._with_mention_names(event, peer, accounts, cancel)
+                event = await with_forwards(channel, event, forwards, cancel)
             except Cancelled:
-                # 名称补充可以取消，已选出的历史消息仍要返回。
+                # 取消补充显示名和转发内容时，仍返回已选出的历史消息。
                 pass
         result.append(event)
     return result

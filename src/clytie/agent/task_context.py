@@ -7,6 +7,7 @@ from clytie.kernel.ledger import EXEC_TERMINAL
 from clytie.sdk.types import Actor
 
 from .chat_time import history_stamp
+from .image_context import MEDIA_REMINDER
 from .policy import actor_label
 from .reply_references import LABEL_COUNT
 from .reply_window import chat
@@ -74,6 +75,7 @@ class TaskHistory:
             kept = []
             size = 0
             clipped = False
+            has_media = False
             for item in selected[start:]:
                 label = ""
                 if number and item.ref and next_label <= LABEL_COUNT:
@@ -94,12 +96,17 @@ class TaskHistory:
                 size += len(text)
                 if size > 2000:
                     break
+                if item.media_at is not None and len(lead) + item.media_at < single:
+                    has_media = True
                 kept.append((chat(item.role, text), positions))
             else:
                 break
         self.next_label = next_label
         self.previous_time = previous
         note = HEADING + ("\n更早的省略了" if omitted or start or clipped else "")
+        if has_media and not snapshot.media_reminded:
+            note += "\n" + MEDIA_REMINDER
+            snapshot.media_reminded = True
         snapshot.messages.append(chat("system", note))
         for msg, positions in kept:
             for end, slot, n in positions:

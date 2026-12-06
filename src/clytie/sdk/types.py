@@ -215,6 +215,35 @@ class UnknownPart(SDKModel):
     raw_type: str
 
 
+class ForwardedMessage(SDKModel):
+    sender_name: str | None = Field(default=None, max_length=64)
+    sent_at: UTCDateTime | None = None
+    parts: FrozenList[MessagePart]
+
+
+class ForwardPart(SDKModel):
+    type: Literal["forward"] = "forward"
+    status: Literal["ok", "unavailable"]
+    messages: FrozenList[ForwardedMessage] = Field(default_factory=FrozenList)
+    total: int | None = Field(default=None, ge=0, strict=True)
+
+    @model_validator(mode="after")
+    def validate_forward(self):
+        if self.status == "unavailable" and self.messages:
+            raise ValueError("unavailable forward cannot contain messages")
+        if self.total is not None and self.total < len(self.messages):
+            raise ValueError("forward total smaller than visible message count")
+        for message in self.messages:
+            for nested in message.parts:
+                if isinstance(nested, ForwardPart) and any(
+                    isinstance(part, ForwardPart) and part.messages
+                    for row in nested.messages
+                    for part in row.parts
+                ):
+                    raise ValueError("only two levels of forwarded messages can be expanded")
+        return self
+
+
 MessagePart = Annotated[
     TextPart
     | MentionPart
@@ -226,9 +255,12 @@ MessagePart = Annotated[
     | QuotePart
     | StickerPart
     | CardPart
+    | ForwardPart
     | UnknownPart,
     Field(discriminator="type"),
 ]
+ForwardedMessage.model_rebuild()
+ForwardPart.model_rebuild()
 
 
 class Message(SDKModel):

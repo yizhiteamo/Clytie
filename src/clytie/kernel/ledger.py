@@ -13,7 +13,7 @@ from clytie.storage.owner import before_storage_commit
 
 from .projection import capability_origin, redact, visible
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 EXEC_TERMINAL = {"ok", "error", "denied", "cancelled", "interrupted"}
 INTENT_TERMINAL = {"sent", "failed", "unknown"}
 TABLES = {"inbound", "inbound_media", "record", "invocation", "intent", "attempt", "dedupe"}
@@ -340,17 +340,19 @@ class Ledger:
         status,
         asset=None,
         *,
+        sub_index=-1,
         first_frame=False,
         transcript=None,
         duration_s=None,
     ):
-        key = encode([record_id, part_index])
+        key = encode([record_id, part_index, sub_index])
         self.put(
             "inbound_media",
             key,
             dict(
                 record_id=record_id,
                 part_index=part_index,
+                sub_index=sub_index,
                 asset_id=asset.asset_id if asset else None,
                 asset=dump(asset) if asset else None,
                 status=status,
@@ -368,6 +370,7 @@ class Ledger:
         status,
         asset=None,
         *,
+        sub_index=-1,
         first_frame=False,
         transcript=None,
         duration_s=None,
@@ -382,6 +385,7 @@ class Ledger:
                 part_index,
                 status,
                 asset,
+                sub_index=sub_index,
                 first_frame=first_frame,
                 transcript=transcript,
                 duration_s=duration_s,

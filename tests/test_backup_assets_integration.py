@@ -150,22 +150,25 @@ async def test_production_tool_ledger_online_encrypted_restore_authorization(
         snapshot_ref = capability.owner.extra
         captured_ids = {ref.asset_id, snapshot_ref.asset_id}
         if inbound:
-            from clytie.sdk.types import ImagePart
+            from clytie.sdk.types import ForwardedMessage, ForwardPart, ImagePart
 
             from .test_agent import event
             from .test_agent_placeholders import with_parts
 
-            incoming = with_parts(
-                event(SimpleNamespace(clock=clock, cid="companion_a"), ""), [ImagePart()]
-            )
+            forward = ForwardPart(status="ok", messages=[ForwardedMessage(parts=[ImagePart()])])
+            incoming = with_parts(event(runtime, ""), [ImagePart(), forward])
             key, new = runtime.ledger.claim_inbound(incoming)
             assert new
-            raw_image = b"\x89PNG\r\n\x1a\nfictional restore image"
-            media = await host.asset_store.put(
-                "companion_a", raw_image, "image/png", "inbound_media", inbound_only=True
-            )
-            runtime.ledger.update_media(key, 0, "ok", media)
-            captured_ids.add(media.asset_id)
+            image_bytes = {
+                (0, -1): b"\x89PNG\r\n\x1a\nfictional restore image",
+                (1, 0): b"\x89PNG\r\n\x1a\nfictional forwarded image",
+            }
+            for (index, sub_index), raw_image in image_bytes.items():
+                media = await host.asset_store.put(
+                    "companion_a", raw_image, "image/png", "inbound_media", inbound_only=True
+                )
+                runtime.ledger.update_media(key, index, "ok", media, sub_index=sub_index)
+                captured_ids.add(media.asset_id)
         if config_asset:
             captured_ids.add(effective["artifact"])
         if late:
@@ -240,6 +243,7 @@ async def test_production_tool_ledger_online_encrypted_restore_authorization(
         if inbound:
             from clytie.assets.store import model_image_access
             from clytie.kernel.ledger import Ledger
+            from clytie.kernel.transcripts import media_row
             from clytie.sdk.types import AssetRef
 
             ledger = Ledger(
@@ -249,18 +253,21 @@ async def test_production_tool_ledger_online_encrypted_restore_authorization(
                 readonly=True,
             )
             try:
-                (row,) = ledger.rows("inbound_media")
-                assert row["record_id"] == key and row["asset_id"] == media.asset_id
-                selected = AssetRef.model_validate(row["asset"])
-                with model_image_access("companion_a", "fictional-model", [selected]):
-                    assert (
-                        await restored.bind("companion_a", "fictional-model").read(
-                            selected.asset_id
+                assert len(ledger.rows("inbound_media")) == len(image_bytes)
+                for (index, sub_index), raw_image in image_bytes.items():
+                    row = media_row(ledger, key, index, sub_index)
+                    assert row["record_id"] == key and row["sub_index"] == sub_index
+                    assert row["asset_id"] == hashlib.sha256(raw_image).hexdigest()
+                    selected = AssetRef.model_validate(row["asset"])
+                    with model_image_access("companion_a", "fictional-model", [selected]):
+                        assert (
+                            await restored.bind("companion_a", "fictional-model").read(
+                                selected.asset_id
+                            )
+                            == raw_image
                         )
-                        == raw_image
-                    )
-                    with pytest.raises(KeyError):
-                        await restored.bind("companion_a", "asset-tool").read(selected.asset_id)
+                        with pytest.raises(KeyError):
+                            await restored.bind("companion_a", "asset-tool").read(selected.asset_id)
             finally:
                 ledger.close()
         assert await restored.bind("companion_a").read(ref.asset_id) == b"fictional product"

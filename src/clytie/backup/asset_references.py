@@ -14,11 +14,16 @@ def ledger_references(table, value, *, details=None):
         if details is not None:
             details.append(value)
 
-    def parts(rows):
+    def parts(rows, depth=0):
         for part in rows or ():
             if part.get("type") in {"image", "audio", "video", "file", "sticker"}:
                 if part.get("asset") is not None:
                     ref(part["asset"])
+            elif part.get("type") == "forward":
+                for message in part["messages"]:
+                    if depth >= 2:
+                        raise ValueError
+                    parts(message["parts"], depth + 1)
 
     def tool_result(result, *, include_material):
         if result is None:

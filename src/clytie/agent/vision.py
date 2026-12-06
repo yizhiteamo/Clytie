@@ -3,6 +3,7 @@
 import asyncio
 from dataclasses import dataclass
 from io import BytesIO
+from itertools import count
 
 from PIL import Image
 
@@ -11,6 +12,32 @@ from clytie.sdk import CancelToken
 
 MAX_IMAGE_PIXELS = 50_000_000
 IMAGE_TIMEOUT_S = 15
+
+
+def detach_media(parts):
+    """Keep download handles outside the ledger, in the same order as the rendered parts."""
+    images, audio = {}, {}
+
+    def detach(part, index, sequence=None):
+        if part.type == "forward":
+            if sequence is None:
+                sequence = count()
+            messages = []
+            for row in part.messages:
+                clean = [detach(child, index, sequence) for child in row.parts]
+                messages.append(row.model_copy(update={"parts": clean}))
+            return part.model_copy(update={"messages": messages})
+        if part.type == "image":
+            images[index, next(sequence) if sequence is not None else -1] = part
+        elif part.type == "audio":
+            if sequence is None:
+                audio[index] = part
+        else:
+            return part
+        return part.model_copy(update={"asset": None, "raw_ref": None})
+
+    clean = [detach(part, index) for index, part in enumerate(parts)]
+    return clean, images, audio
 
 
 class ImageFetcher:

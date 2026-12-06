@@ -24,7 +24,8 @@ from clytie.sdk.types import (
 
 from .appearance import RULES as APPEARANCE_RULES
 from .chat_time import current_time_line
-from .image_context import Slot
+from .forward import MediaLayout, render_forward
+from .image_context import MEDIA_REMINDER, Slot
 from .materials import Materials
 from .policy import actor_label, text_parts
 from .private_order import PrivateOrder
@@ -35,6 +36,14 @@ from .task_context import current_tasks
 from .voice_context import VOICE_REMINDER, VoiceProjection
 
 PART = TypeAdapter(MessagePart)
+PART_LABELS = {
+    "image": "[图片]",
+    "audio": "[语音]",
+    "video": "[视频]",
+    "file": "[文件]",
+    "quote": "[引用]",
+    "unknown": "[不支持的消息]",
+}
 
 
 def message(role, text):
@@ -99,7 +108,7 @@ class LedgerSnapshot:
     @cached_property
     def media(self):
         return {
-            (row["record_id"], row["part_index"]): row
+            (row["record_id"], row["part_index"], row["sub_index"]): row
             for row in self.tables.get("inbound_media", [])
         }
 
@@ -234,22 +243,17 @@ class Context:
                 latest[actor_id] = (instant, name)
         return {actor_id: name for actor_id, (_, name) in latest.items()}
 
-    def render_parts(self, parts, names):
-        """Model context only; policy and retrieval retain text_parts semantics."""
-        rendered = []
-        labels = {
-            "image": "[图片]",
-            "audio": "[语音]",
-            "video": "[视频]",
-            "file": "[文件]",
-            "quote": "[引用]",
-            "unknown": "[不支持的消息]",
-        }
-        people = self.agent.instance.get("people", {})
-        for part in parts:
+    def render_parts(self, parts, names, *, positions=None, judgment=False, forwarded=None):
+        """Keep numbered image positions separate from literal text in the message."""
+
+        def plain(items, index):
+            part = items[index]
             if part.type == "mention":
+                people = self.agent.instance.get("people", {})
                 if part.everyone:
                     label = "全体成员"
+                elif items is not parts:
+                    return "@" + (part.display_name or "某人")
                 elif part.is_self:
                     label = "你"
                 elif people.get(part.actor_id, {}).get("role") == "owner":
@@ -257,13 +261,36 @@ class Context:
                 else:
                     name = part.display_name or names.get(part.actor_id) or ""
                     label = f"{part.actor_id}（昵称：{name}）"
-                rendered.append(f"[@{label}]")
-            elif part.type == "sticker":
-                rendered.append(f"[表情：{part.summary}]" if part.summary else "[表情]")
-            elif part.type in labels:
-                rendered.append(labels[part.type])
+                return f"[@{label}]"
+            if part.type == "link":
+                previous = items[index - 1] if index else None
+                duplicate = previous and previous.type == "card" and previous.title == part.title
+                title = f"{part.title} " if part.title and not duplicate else ""
+                return f"[链接：{title}{part.url}]"
+            if part.type == "sticker":
+                return f"[表情：{part.summary}]" if part.summary else "[表情]"
+            if part.type in PART_LABELS:
+                return PART_LABELS[part.type]
+            return text_parts([part])
+
+        rendered = []
+        pos = 0
+        for index, part in enumerate(parts):
+            if part.type == "forward":
+                text, offsets = render_forward(part, self.agent.clock.local_tz, plain)
+                if forwarded is not None:
+                    forwarded.append(pos)
+                if positions is not None:
+                    positions.extend((pos + off, index, sub) for sub, off in enumerate(offsets))
+            elif judgment and part.type in {"image", "sticker"}:
+                label = "图片" if part.type == "image" else "表情"
+                text = f"[{label}{index + 1}]"
             else:
-                rendered.append(text_parts([part]))
+                text = plain(parts, index)
+                if part.type == "image" and positions is not None:
+                    positions.append((pos, index, -1))
+            rendered.append(text)
+            pos += len(text) + 1
         return "\n".join(rendered)
 
     def visible(self, row, conversation):
@@ -276,37 +303,38 @@ class Context:
             ),
         )
 
-    def image_offsets(self, parts, media, key, at, rank, prefix, outgoing=False, *, render):
-        offsets = []
+    def render_with_images(self, parts, media, key, at, rank, prefix, outgoing=False, *, render):
+        positions = []
+        forwarded = []
+        text = render(parts, positions=positions, forwarded=forwarded)
+        offsets = MediaLayout()
+        if forwarded or positions:
+            offsets.media_at = len(prefix) + min(
+                forwarded[:1] + [pos for pos, _, _ in positions[:1]]
+            )
         if not self.agent.features.supports_images:
-            return offsets
-        pos = len(prefix)
-        for i, part in enumerate(parts):
-            row = media.get((key, i))
-            if part.type == "image" and (row or outgoing and part.asset):
-                asset = (
-                    part.asset
-                    if outgoing
-                    else AssetRef.model_validate(row["asset"])
-                    if row.get("asset")
-                    else None
-                )
-                offsets.append(
-                    (
-                        pos,
-                        Slot(
-                            (key, i),
-                            at,
-                            rank,
-                            "ok" if outgoing else row["status"],
-                            asset,
-                            bool(row and row.get("first_frame")),
-                            outgoing,
-                        ),
-                    )
-                )
-            pos += len(render([part])) + 1
-        return offsets
+            return text, offsets
+        for pos, index, sub in positions:
+            row = media.get((key, index, sub))
+            if outgoing:
+                asset = parts[index].asset if sub == -1 else None
+                if not asset:
+                    continue
+            elif row:
+                asset = AssetRef.model_validate(row["asset"]) if row.get("asset") else None
+            else:
+                continue
+            slot = Slot(
+                (key, index) if outgoing else (key, index, sub),
+                at,
+                rank,
+                "ok" if outgoing else row["status"],
+                asset,
+                bool(row and row.get("first_frame")),
+                outgoing,
+            )
+            offsets.images.append((len(prefix) + pos, slot))
+        return text, offsets
 
     async def quote(
         self,
@@ -337,17 +365,17 @@ class Context:
                 parts = voice.parts(row["event_id"], parts)
                 if image_info:
                     offsets, media, prefix = image_info
-                    offsets.extend(
-                        self.image_offsets(
-                            parts,
-                            media,
-                            row["event_id"],
-                            row["received_at"],
-                            image_rank,
-                            prefix,
-                            render=render_parts,
-                        )
+                    body, extra = self.render_with_images(
+                        parts,
+                        media,
+                        row["event_id"],
+                        row["received_at"],
+                        image_rank,
+                        prefix,
+                        render=render_parts,
                     )
+                    offsets.add_quote(extra)
+                    return body
                 return render_parts(parts)
             return "引用了一条看不到的消息"
         for attempt in ledger.attempts_by_platform_message.get(ref.platform_message_id, ()):
@@ -361,18 +389,18 @@ class Context:
                 parts = [PART.validate_python(p) for p in row.get("parts") or []]
                 if image_info:
                     offsets, media, prefix = image_info
-                    offsets.extend(
-                        self.image_offsets(
-                            parts,
-                            media,
-                            row["intent_id"],
-                            row.get("created_at", record["created_at"]),
-                            image_rank,
-                            prefix,
-                            outgoing=True,
-                            render=render_parts,
-                        )
+                    body, extra = self.render_with_images(
+                        parts,
+                        media,
+                        row["intent_id"],
+                        row.get("created_at", record["created_at"]),
+                        image_rank,
+                        prefix,
+                        outgoing=True,
+                        render=render_parts,
                     )
+                    offsets.add_quote(extra)
+                    return body
                 return render_parts(parts)
         return "引用了一条看不到的消息"
 
@@ -792,6 +820,11 @@ class Context:
                 )
             if voice.needs_reminder(window.messages):
                 state.append(message("system", VOICE_REMINDER))
+            if window.has_media:
+                if images is None:
+                    state.append(message("system", MEDIA_REMINDER))
+                else:
+                    images.has_media = True
             if catch_up:
                 state.append(message("system", catch_up.instructions))
             if extra:
@@ -815,7 +848,10 @@ class Context:
         single_limit = limits.get("max_single_message_chars", 2000)
         reminder_position = len(result)
         authors = []
+        has_media = False
         for item, content, shift, offsets in kept:
+            if offsets.media_at is not None and shift + offsets.media_at < len(content):
+                has_media = True
             history_msg = message(item.role, content)
             result.append(history_msg)
             if item.sender:
@@ -825,7 +861,7 @@ class Context:
                     history_msg,
                     [
                         (shift + pos, s)
-                        for pos, s in offsets
+                        for pos, s in offsets.images
                         if shift + pos + len("[图片]") <= len(content)
                     ],
                 )
@@ -837,6 +873,8 @@ class Context:
                     item.key, item.ref, "当时在聊的：" + earlier, limit=single_limit
                 )
                 result.append(message("user", content))
+                if any(p["type"] in {"forward", "image"} for p in item.parts):
+                    has_media = True
         for event in events:
             msg = event.message
             prefix = f"{msg.sender.role} {actor_label(msg.sender)}："
@@ -845,8 +883,7 @@ class Context:
                 prefix = f"[{local_time:%Y-%m-%d %H:%M:%S}] " + prefix
             prefix, _ = labels.line(event.event_id, msg.ref, prefix)
             parts = voice.parts(event.event_id, msg.parts)
-            text = prefix + render(parts)
-            offsets = self.image_offsets(
+            body, offsets = self.render_with_images(
                 parts,
                 media,
                 event.event_id,
@@ -855,6 +892,7 @@ class Context:
                 prefix,
                 render=render,
             )
+            text = prefix + body
             if msg.reply_to:
                 text += "\n引用：" + await self.quote(
                     msg.reply_to,
@@ -862,14 +900,21 @@ class Context:
                     authors,
                     ledger=ledger,
                     image_info=(offsets, media, text + "\n引用："),
+                    render_parts=render,
                     voice=voice,
                 )
             authors.append(msg.sender)
             result.append(message("user", text))
             if images:
-                images.register(result[-1], offsets)
+                images.register(result[-1], offsets.images)
+            has_media |= offsets.media_at is not None
         if voice.needs_reminder(result[reminder_position:]):
             result.insert(reminder_position, message("system", VOICE_REMINDER))
+        if has_media:
+            if images is None:
+                result.insert(reminder_position, message("system", MEDIA_REMINDER))
+            else:
+                images.has_media = True
         reminder = agent.boundary.reminder(authors)
         if reminder:
             result.insert(reminder_position, message("system", reminder))
@@ -888,21 +933,17 @@ class Context:
         if item.role == "user":
             query_parts = voice.parts(item.key, parts, for_query=True)
             parts = voice.parts(item.key, parts)
-        return (
-            item,
-            item.prefix + render(parts),
-            item.prefix + text_parts(query_parts),
-            self.image_offsets(
-                parts,
-                ledger.media,
-                item.key,
-                item.at,
-                2,
-                item.prefix,
-                item.role == "assistant",
-                render=render,
-            ),
+        text, offsets = self.render_with_images(
+            parts,
+            ledger.media,
+            item.key,
+            item.at,
+            2,
+            item.prefix,
+            item.role == "assistant",
+            render=render,
         )
+        return item, item.prefix + text, item.prefix + text_parts(query_parts), offsets
 
     async def history_line(
         self,
@@ -919,7 +960,6 @@ class Context:
         conversation,
         render,
         voice,
-        with_images,
         current=False,
     ):
         source = ledger.inbound_by_id.get(key, {})
@@ -934,7 +974,7 @@ class Context:
                 conversation,
                 quote_authors,
                 ledger=ledger,
-                image_info=(offsets, ledger.media, body) if with_images else None,
+                image_info=(offsets, ledger.media, body),
                 image_rank=1 if current else 2,
                 render_parts=render,
                 voice=voice,
@@ -947,11 +987,12 @@ class Context:
             body,
             ref,
             sender,
-            offsets,
+            offsets.images,
             display_time,
             bool(source.get("historical")),
             quote_authors,
             quote_start,
+            offsets.media_at,
         )
 
     async def append_task_history(self, snapshot, trace, conversation, *, number):
@@ -1013,7 +1054,6 @@ class Context:
                 conversation=conversation,
                 render=render,
                 voice=voice,
-                with_images=True,
             )
             lines.append(line)
         history.append(
@@ -1047,7 +1087,6 @@ class Context:
             conversation=conversation,
             render=render,
             voice=voice,
-            with_images=bool(images),
         )
         zone = self.agent.clock.local_tz
         rows = []
@@ -1072,7 +1111,7 @@ class Context:
             at = history_time(at.isoformat())
             prefix = f"{msg.sender.role} {actor_label(msg.sender)}："
             parts = voice.parts(event.event_id, msg.parts)
-            offsets = self.image_offsets(
+            text, offsets = self.render_with_images(
                 parts, ledger.media, event.event_id, at, 0, prefix, render=render
             )
             batch.append(
@@ -1081,7 +1120,7 @@ class Context:
                     at,
                     "user",
                     msg.sender,
-                    prefix + render(parts),
+                    prefix + text,
                     msg.ref.model_dump(mode="json"),
                     offsets,
                     datetime.fromisoformat(at),

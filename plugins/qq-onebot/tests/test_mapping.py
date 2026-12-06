@@ -116,6 +116,50 @@ def test_qq_mapping_all_inbound_parts(mapping, ctx):
     assert again.message.parts[8].sticker_id == actual[8].sticker_id
 
 
+@pytest.mark.parametrize(
+    "kind,key", [("news", "jumpUrl"), ("detail_1", "qqdocurl"), ("music", "jumpUrl")]
+)
+def test_share_cards_keep_only_display_fields_and_jump_link(mapping, ctx, kind, key):
+    url = "https://example.invalid/page"
+    detail = {"title": "小岛", "desc": "介绍", key: url, "musicUrl": "https://example.invalid/a"}
+    if kind != "detail_1":
+        detail["tag"] = "来源"
+    content = {"prompt": "备用", "meta": {kind: detail}}
+    payload = event([segment("json", data=json.dumps(content)), segment("at", qq="1000000002")])
+    accounts = {}
+    result, count = mapping.normalize_event(ctx, payload, "1000000000", mention_accounts=accounts)
+    assert count == 0 and accounts == {2: "1000000002"}
+    card, link, mention = result.message.parts
+    assert card == CardPart(title="小岛", body="介绍" if kind == "detail_1" else "介绍\n来源")
+    assert link == LinkPart(title="小岛", url=url)
+    assert mention.type == "mention"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "javascript:alert(1)",
+        "file:///a",
+        "http://",
+        "https://[",
+        "https://a/b\nc",
+        "http://" + "a" * 1994,
+    ],
+)
+def test_share_prompt_and_limits_with_invalid_link(mapping, ctx, url):
+    data = {"prompt": "题" * 101, "meta": {"news": {"desc": "文" * 301, "jumpUrl": url}}}
+    result, _ = mapping.normalize_event(
+        ctx, event([segment("json", data=json.dumps(data))]), "1000000000"
+    )
+    assert list(result.message.parts) == [CardPart(title="题" * 100, body="文" * 300)]
+
+
+@pytest.mark.parametrize("raw", [None, {}, "bad", "[]", '{"meta":{"music":[]}}', '{"prompt":" "}'])
+def test_share_malformed_or_untitled_is_unknown(mapping, ctx, raw):
+    result, _ = mapping.normalize_event(ctx, event([segment("json", data=raw)]), "1000000000")
+    assert list(result.message.parts) == [UnknownPart(raw_type="json")]
+
+
 @pytest.mark.parametrize("kind", ["group", "private"])
 def test_qq_record_reference_is_bounded_sorted_utf8_json(mapping, ctx, kind):
     data = {"url": "https://example.invalid/record", "file": "虚构文件"}

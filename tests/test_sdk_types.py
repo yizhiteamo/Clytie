@@ -223,6 +223,8 @@ def samples():
         t.Transcript(text="fictional", language="en", duration_s=1.5),
         t.MediaContent(data=b"\x89PNG\xff", media_type="image/png"),
         *parts,
+        t.ForwardedMessage(parts=[parts[0]]),
+        t.ForwardPart(status="ok", messages=[t.ForwardedMessage(parts=[parts[0]])]),
         message,
         event,
         split,

@@ -341,7 +341,7 @@ def _database(path, required):
                 if (
                     tables != set(required)
                     or any(kind not in {"table", "index"} for _, kind in objects)
-                    or version not in ((2, 3, 4, 5) if is_ledger else (2,))
+                    or version not in ((2, 3, 4, 5, 6) if is_ledger else (2,))
                     or db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]
                 ):
                     raise RestoreError("restore_database_invalid")

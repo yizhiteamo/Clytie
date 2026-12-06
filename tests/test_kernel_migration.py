@@ -1,5 +1,6 @@
 """仅临时实例：加密失败现场、恢复日志、只读查询与进程锁。"""
 
+import base64
 import json
 import sqlite3
 
@@ -7,11 +8,15 @@ import pytest
 
 from clytie.api import local_status
 from clytie.cli import main
-from clytie.kernel.ledger import Ledger, LedgerError
+from clytie.kernel.ledger import SCHEMA_VERSION, Ledger, LedgerError, encode
 from clytie.kernel.migration import LedgerRuntime, migration_status
 from clytie.kernel.query import local_task, lock_held, task_exit_code
+from clytie.kernel.transcripts import media_row
 from clytie.sdk.testing import MockClock
+from clytie.sdk.types import AssetRef, ForwardedMessage, ForwardPart, ImagePart, TextPart
 
+from .test_agent import event
+from .test_agent_placeholders import with_parts
 from .test_kernel_reactions import fixture
 
 
@@ -22,6 +27,61 @@ def old_ledger(home, clock):
     ledger.db.execute("PRAGMA user_version=0")
     ledger.close()
     return path
+
+
+async def test_version_five_media_rekey_after_verified_snapshot(tmp_path):
+    clock = MockClock()
+    runtime = LedgerRuntime(tmp_path, "companion_a", clock)
+    old = Ledger(runtime.path, "companion_a", clock)
+    record_id = 'fake:示例"图'
+    previous = [
+        dict(record_id=record_id, part_index=0, status="ok", asset_id="a" * 64, first_frame=True),
+        dict(record_id=record_id, part_index=1, status="ok", transcript="fictional", duration_s=2),
+    ]
+    with old.transaction():
+        for row in previous:
+            old.put("inbound_media", encode([record_id, row["part_index"]]), row)
+        old.db.execute("PRAGMA user_version=5")
+    old.close()
+    before = runtime.path.read_bytes()
+    try:
+        ledger = await runtime.open()
+        assert runtime.version() == SCHEMA_VERSION > 5
+        (snapshot,) = runtime.snapshots.base.glob(f"5-{SCHEMA_VERSION}-*/snapshot.enc")
+        original = runtime.snapshots.read(snapshot)["files"]["ledger.sqlite3"]
+        assert base64.b64decode(original["data"]) == before
+        for row in previous:
+            index = row["part_index"]
+            assert ledger.get("inbound_media", encode([record_id, index])) is None
+            assert media_row(ledger, record_id, index) == {**row, "sub_index": -1}
+    finally:
+        runtime.close()
+
+
+async def test_forward_media_expire_with_message_and_reject_late_updates(tmp_path):
+    clock = MockClock()
+    runtime = LedgerRuntime(tmp_path, "companion_a", clock)
+    ledger = await runtime.open()
+    asset = AssetRef(asset_id="b" * 64, media_type="image/png", size=3, origin="inbound_media")
+    parts = [TextPart(text="fictional"), ImagePart(), ImagePart()]
+    forward = ForwardPart(status="ok", messages=[ForwardedMessage(parts=parts)])
+    try:
+        key, fresh = ledger.claim_inbound(with_parts(event(runtime), [forward]))
+        assert fresh
+        assert ledger.update_media(key, 0, "pending", sub_index=0)
+        assert ledger.update_media(key, 0, "failed", sub_index=1)
+        assert ledger.update_media(key, 0, "ok", asset, sub_index=0)
+        assert len(ledger.rows("inbound_media")) == 2
+        assert media_row(ledger, key, 0) is None
+        assert media_row(ledger, key, 0, 0)["asset_id"] == asset.asset_id
+        assert media_row(ledger, key, 0, 1)["status"] == "failed"
+        clock.advance(24 * 3600)
+        ledger.expire_content(1)
+        assert ledger.get("inbound", key)["message"]["parts"] is None
+        assert ledger.rows("inbound_media") == []
+        assert not ledger.update_media(key, 0, "ok", asset, sub_index=1)
+    finally:
+        runtime.close()
 
 
 async def test_successful_migration_encrypts_snapshot_and_holds_lock(tmp_path):

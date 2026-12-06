@@ -21,7 +21,7 @@ class VoiceProjection:
             return parts
         projected = []
         for index, part in enumerate(parts):
-            if part.type == "audio" and (row := self.media.get((record_id, index))):
+            if part.type == "audio" and (row := self.media.get((record_id, index, -1))):
                 words = transcript(row)
                 if for_query:
                     part = TextPart(text=words)
