@@ -169,6 +169,7 @@ Codex 向用户报告进度时固定为四项，每项一两句，总共不超�
 | `docs/architecture/ability-spec.md` | B14 能力感知：清单的 `ability`、本体能力、谁能用、私人能力、"你会做的事"、SDK 版本范围 |
 | `docs/architecture/voice-spec.md` | B12 听语音：取语音文件、`transcriber` 扩展点、等转写再处理、占位、本机转写插件 `local-whisper`；B12a 提示词表 |
 | `docs/architecture/catch-up-spec.md` | B11 掉线期间的消息补收：什么时候补、怎样判断看过、私聊和群的规则、她怎样回应、补收不到时、平台插件的历史读取；B11b 没发出去的消息和较早的群消息 |
+| `docs/architecture/forward-spec.md` | B19 看合并转发和分享卡片：`forward` 消息段（SDK 0.33）、取出转发内容、上下文展开、转发里的图片、分享卡片 |
 | `docs/architecture/runtime-services-spec.md` | 阶段二运行时服务：插件凭据、生产 HTTP/WebSocket |
 | `docs/architecture/backup-spec.md` | A4.3 备份与维护：在线快照、保留与容量、副本、恢复切换、旧实例与密钥 |
 | `docs/architecture/api-spec.md` | A4.2 本机 API、登录、审计、CLI、后台运行与插件路由 |

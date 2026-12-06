@@ -39,6 +39,8 @@ OneBot v11 标准没有规定表情回应、`file` 和 `mface` 消息段，也�
 
 ## 3. 标准之外的入站消息段
 
+- B19 起，`forward`（合并转发）和 `json`（分享卡片）按 forward-spec 第 4 节处理。
+
 - `file` 映射为 `FilePart`，`mface` 映射为 `StickerPart`（ADR 0033）。只按 `type` 判断，不要求 `data` 里有任何字段。
 - `raw_ref` 是这个段的 `data` 按 JSON 序列化得到的字符串（键排序、UTF-8），不超过 4 KB。超过 4 KB 或 `data` 不是对象时，`raw_ref` 为 `None`，并记一次畸形段计数。
 - `mface` 的 `sticker_id`：有 `raw_ref` 时为 `"mface:"` 加 `raw_ref` 的 SHA-256 前 16 位十六进制；没有时为 `"mface:unknown"`。插件不从 `data` 中挑选字段当编号。
