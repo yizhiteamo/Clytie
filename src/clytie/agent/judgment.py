@@ -20,6 +20,7 @@ from clytie.sdk.types import Budget, EventEnvelope, MessageRef, ModelRequest
 
 from .chat_time import current_time_line, history_stamp
 from .context import PART, LedgerSnapshot, message
+from .image_context import MEDIA_REMINDER
 from .policy import actor_label
 from .safety_belt import UNREGISTERED_USAGE
 from .voice_context import VOICE_REMINDER, VoiceProjection
@@ -207,16 +208,6 @@ class AttentionJudgments:
         )
         return tables
 
-    def _render(self, parts, names):
-        # Media are identified within their numbered message. Never open an asset or use raw_ref.
-        labels = {"image": "图片", "sticker": "表情"}
-        return "\n".join(
-            f"[{labels[part.type]}{i}]"
-            if part.type in labels
-            else self.agent.context.render_parts([part], names)
-            for i, part in enumerate(parts, 1)
-        )
-
     async def _chat(self, conversation, events, *, history, finalization, after_batch=None):
         messages = [e.message if isinstance(e, EventEnvelope) else e for e in events]
         messages = [
@@ -243,7 +234,10 @@ class AttentionJudgments:
         ledger = LedgerSnapshot(tables)
         voice = VoiceProjection(ledger.media)
         context = self.agent.context
-        render = partial(self._render, names=tables["mention_names"])
+        forwarded = []
+        render = partial(
+            context.render_parts, names=tables["mention_names"], judgment=True, forwarded=forwarded
+        )
         current_ids = {f"{m.ref.channel_id}:{m.ref.platform_message_id}" for m in messages}
         recent = sorted(
             context.history_rows(ledger, conversation, current_ids),
@@ -270,7 +264,11 @@ class AttentionJudgments:
             parts = [PART.validate_python(p) for p in item.parts]
             if item.role == "user":
                 parts = voice.parts(item.key, parts)
-            body = ("本批之后 " if later else "") + item.prefix + render(parts)
+            prefix = ("本批之后 " if later else "") + item.prefix
+            before = len(forwarded)
+            body = prefix + render(parts)
+            if len(forwarded) > before and len(prefix) + forwarded[before] >= room:
+                del forwarded[before:]
             ref = MessageRef.model_validate(item.ref) if item.ref else None
             if item.role == "assistant" and item.key in receipts:
                 row = ledger.get("intent", item.key)
@@ -315,7 +313,10 @@ class AttentionJudgments:
             stamp = history_stamp(at, previous, zone, historical=historical) if history else ""
             chat.append(message(role, f"[{number}] {stamp}{body}"))
             previous = at
-        return chat, refs, "\n" + VOICE_REMINDER if voice.needs_reminder(chat) else ""
+        reminder = "\n" + VOICE_REMINDER if voice.needs_reminder(chat) else ""
+        if forwarded:
+            reminder += "\n" + MEDIA_REMINDER
+        return chat, refs, reminder
 
     async def decide(
         self, conversation, events, facts, *, deadline=None, token=None, finalization=None

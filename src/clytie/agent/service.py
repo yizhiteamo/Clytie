@@ -88,7 +88,7 @@ from .proactive_pause import ProactivePause
 from .reply_references import parse_reply
 from .safety_belt import SafetyBelt
 from .task_context import TaskHistory
-from .vision import ImageFetcher
+from .vision import ImageFetcher, detach_media
 
 CANCEL_TASK = ToolSpec(
     name="core_cancel_task",
@@ -147,6 +147,8 @@ class ReplyContext:
     prompt_task_ack: bool = False
     pending_web: dict[int, tuple[list[Slot], bool]] = field(default_factory=dict)
     web_messages: dict[int, list[Slot]] = field(default_factory=dict)
+    media_reminded: bool = False
+    web_reminder_key: tuple | None = None
 
     def add_web_images(self, tool_message, invocation_id, host, assets, first_frames):
         fresh = invocation_id not in self.images.web_reads
@@ -174,14 +176,15 @@ class ReplyContext:
         # web supplement at its original position beside its tool exchange.
         history = self.messages[len(self.source) :]
         prefix = list(self.source)
-        had_attachments = bool(self.images.attached)
         self.images.limit = limit - len(selected_refs)
         outgoing_pick = self.images.apply(prefix, main_reply=True)
         self.images.limit = limit
-        if had_attachments or (self.messages and self.pending_web):
-            # Keep first-round state. A first-ever attachment (an outgoing
-            # image picked by the model) introduces the image safety reminder.
+        if self.messages:
+            # Once sent, the state stays fixed. New media carry the reminder
+            # with their first supplement instead.
             prefix[-1] = self.messages[len(self.source) - 1]
+        else:
+            self.media_reminded = self.images.has_media or bool(self.images.attached)
         self.messages = [*prefix, *self._tool_history(history)]
         if outgoing_pick is not None:
             self.messages.append(outgoing_pick)
@@ -194,7 +197,10 @@ class ReplyContext:
         self.web_messages = {}
 
         def append_web(slots):
-            m = web_message(slots, self.images)
+            if not self.media_reminded:
+                self.web_reminder_key = slots[0].key
+                self.media_reminded = True
+            m = web_message(slots, self.images, remind=self.web_reminder_key == slots[0].key)
             rendered.append(m)
             self.web_messages[id(m)] = slots
 
@@ -564,7 +570,7 @@ class Agent:
         task.add_done_callback(self.background.discard)
         return task
 
-    async def _fetch_image(self, channel, part, key, index):
+    async def _fetch_image(self, channel, part, key, index, sub_index):
         status, image = await self.image_fetcher.fetch(channel, part)
         asset = None
         if image is not None:
@@ -585,6 +591,7 @@ class Agent:
             index,
             status,
             asset,
+            sub_index=sub_index,
             first_frame=bool(asset and image.first_frame),
         )
 
@@ -818,13 +825,8 @@ class Agent:
             event = event.model_copy(update={"addressed": None})
         images, audio = {}, {}
         if event.message:
-            parts = list(event.message.parts)
-            for i, part in enumerate(parts):
-                if part.type in {"image", "audio"}:
-                    originals = images if part.type == "image" else audio
-                    originals[i] = part
-                    parts[i] = part.model_copy(update={"asset": None, "raw_ref": None})
-            if images or audio:
+            parts, images, audio = detach_media(event.message.parts)
+            if images or audio or any(p.type == "forward" for p in parts):
                 event = event.model_copy(
                     update={"message": event.message.model_copy(update={"parts": parts})}
                 )
@@ -1049,11 +1051,13 @@ class Agent:
             await self.host.behavior(self.cid, "message_received", event)
             return None
         channel = self.kernel.delivery.channels.get(event.channel_id)
-        for index, part in state.get("images", {}).items():
+        for (index, sub_index), part in state.get("images", {}).items():
             if channel is not None and channel.features().supports_media_fetch:
-                await finalization.persist(self.ledger.update_media, key, index, "pending")
-                job = self.track(self._fetch_image(channel, part, key, index))
-                media_key = (key, index)
+                await finalization.persist(
+                    self.ledger.update_media, key, index, "pending", sub_index=sub_index
+                )
+                job = self.track(self._fetch_image(channel, part, key, index, sub_index))
+                media_key = (key, index, sub_index)
                 self.media_jobs[media_key] = job
                 job.add_done_callback(lambda _, k=media_key: self.media_jobs.pop(k, None))
         if hasattr(self, "recollector"):
@@ -1713,7 +1717,7 @@ class Agent:
 
     async def _wait_for_images(self, events):
         ids = {e.event_id for e in events}
-        pending = [task for (key, _), task in self.media_jobs.items() if key in ids]
+        pending = [task for key, task in self.media_jobs.items() if key[0] in ids]
         if pending:
             timer = asyncio.create_task(self.clock.sleep(15))
             complete = asyncio.gather(*pending, return_exceptions=True)

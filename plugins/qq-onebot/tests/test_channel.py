@@ -1458,3 +1458,305 @@ async def test_queued_mention_skips_lookup_while_connection_is_unverified(tmp_pa
         assert [a["action"] for a in wire.actions] == ["get_login_info"]
     finally:
         await channel.close()
+
+
+def forward(**data):
+    return {"type": "forward", "data": data}
+
+
+def forwarded(*parts):
+    return {
+        "sender": {"nickname": "fictional-name", "user_id": 1000000008},
+        "time": 946_684_801,
+        "message": list(parts),
+    }
+
+
+def words(text):
+    return {"type": "text", "data": {"text": text}}
+
+
+async def test_forward_inline_preserves_parts_without_resolving_people_or_logging(tmp_path):
+    ctx, channel, wire = make(tmp_path)
+    url = "https://example.invalid/share"
+    card = {"meta": {"news": {"title": "fictional-title", "jumpUrl": url}}}
+    row = forwarded(
+        words("fictional-body"),
+        {"type": "at", "data": {"qq": "1000000009", "name": "fictional-mention"}},
+        {"type": "at", "data": {"qq": "1000000009"}},
+        {"type": "at", "data": {"qq": "all"}},
+        {"type": "image", "data": {"url": url}},
+        {"type": "face", "data": {"id": 1}},
+        {"type": "mface", "data": {"summary": "贴纸"}},
+        {"type": "record", "data": {"file": "audio"}},
+        {"type": "video", "data": {"file": "video"}},
+        {"type": "file", "data": {"name": "file"}},
+        {"type": "json", "data": {"data": json.dumps(card)}},
+    )
+    await channel.connect()
+    try:
+        raw = message(message=[forward(id="ignored", content=[row])])
+        wire.messages.put_nowait(json.dumps(raw))
+        part = (await anext(channel.events())).message.parts[0]
+        assert part.type == "forward" and part.status == "ok" and part.total == 1
+        (item,) = part.messages
+        assert item.sender_name == "fictional-name" and item.sent_at.timestamp() == row["time"]
+        assert [p.type for p in item.parts] == [
+            "text",
+            "text",
+            "text",
+            "text",
+            "image",
+            "sticker",
+            "sticker",
+            "audio",
+            "video",
+            "file",
+            "card",
+            "link",
+        ]
+        assert item.parts[1].text == "@fictional-mention" and item.parts[2].text == "@某人"
+        assert item.parts[3].text == "@全体成员"
+        assert item.parts[4].raw_ref == item.parts[-1].url == url
+        assert [a["action"] for a in wire.actions] == ["get_login_info"]
+        assert (
+            "1000000008" not in part.model_dump_json()
+            and "1000000009" not in part.model_dump_json()
+        )
+        assert all(
+            s not in repr(ctx.log.entries) for s in ("fictional-", url, "1000000008", "1000000009")
+        )
+    finally:
+        await channel.close()
+
+
+@pytest.mark.parametrize("standard", [True, False])
+async def test_forward_lookup_matches_history_and_live(tmp_path, standard):
+    ctx, channel, wire = make(tmp_path, history=True)
+    base = ctx.clock.now()
+    raw = message(time=int(base.timestamp()) + 1, message=[forward(id="sample")])
+    node = {"type": "node", "data": {"nickname": "名" * 65, "content": [words("正文")]}}
+    row = forwarded(words("正文"))
+    row["sender"]["nickname"] = "名" * 65
+
+    def reply(action):
+        if action["action"] == "get_group_msg_history":
+            return {"status": "ok", "data": {"messages": [raw, raw]}}
+        return {"status": "ok", "data": {"message": [node]} if standard else {"messages": [row]}}
+
+    wire.reply = reply
+    await channel.connect()
+    try:
+        wire.messages.put_nowait(json.dumps(raw))
+        live = await anext(channel.events())
+        events = await channel.history("test_group", after=base, limit=2, cancel=CancelToken())
+        assert len(events) == 1 and events[0].message == live.message
+        part = live.message.parts[0]
+        assert part.type == "forward" and part.status == "ok"
+        assert part.messages[0].sender_name == "名" * 64
+        assert part.messages[0].parts[0].text == "正文"
+        assert [
+            (a["action"], a["params"]) for a in wire.actions if a["action"] == "get_forward_msg"
+        ] == [("get_forward_msg", {"id": "sample"}), ("get_forward_msg", {"id": "sample"})]
+    finally:
+        await channel.close()
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"status": "failed", "retcode": 1404, "wording": "fictional-error"},
+        {"status": "ok", "data": {"messages": {}}},
+        {"status": "ok", "data": {"messages": [{"message": None}]}},
+        {"status": "ok", "data": {"message": [None]}},
+    ],
+)
+async def test_forward_error_delivers_unavailable_once(tmp_path, reply):
+    ctx, channel, wire = make(tmp_path, Protocol(reply=reply))
+    await channel.connect()
+    try:
+        wire.messages.put_nowait(json.dumps(message(message=[forward(id="sample"), words("后文")])))
+        part, tail = (await anext(channel.events())).message.parts
+        assert part.type == "forward" and part.status == "unavailable" and not part.messages
+        assert tail.text == "后文" and len(wire.actions) == 2
+        assert "fictional-error" not in repr(ctx.log.entries)
+    finally:
+        await channel.close()
+
+
+@pytest.mark.parametrize("mode", ["live", "history", "cancel"])
+async def test_forwards_share_five_seconds_per_event_and_cancel_cleanly(tmp_path, mode):
+    ctx, channel, wire = make(tmp_path, history=True)
+    base = ctx.clock.now()
+    parts = [forward(id="a"), forward(id="b"), forward(id="c")]
+    raw = message(time=int(base.timestamp()) + 1, message=parts)
+    wire.reply = lambda req: (
+        {"status": "ok", "data": {"messages": [raw]}}
+        if req["action"] == "get_group_msg_history"
+        else "silence"
+    )
+    await channel.connect()
+    token = CancelToken()
+    if mode == "live":
+        wire.messages.put_nowait(json.dumps(raw))
+        job = asyncio.create_task(anext(channel.events()))
+    else:
+        job = asyncio.create_task(channel.history("test_group", after=base, limit=1, cancel=token))
+    try:
+        await ctx.clock.drain(64)
+        assert wire.actions[-1]["action"] == "get_forward_msg"
+        if mode == "cancel":
+            token.cancel()
+        else:
+            await ctx.clock.advance_and_drain(3)
+            wire.messages.put_nowait(
+                json.dumps(
+                    {
+                        "echo": wire.actions[-1]["echo"],
+                        "status": "ok",
+                        "data": {"messages": [forwarded(words("正文"))]},
+                    }
+                )
+            )
+            await ctx.clock.drain(64)
+            await ctx.clock.advance_and_drain(1.99)
+            assert not job.done()
+            await ctx.clock.advance_and_drain(0.01)
+        await ctx.clock.drain(64)
+        assert job.done() and not channel._pending
+        result = await job
+        event = result if mode == "live" else result[0]
+        assert [part.status for part in event.message.parts] == [
+            "unavailable" if mode == "cancel" else "ok",
+            "unavailable",
+            "unavailable",
+        ]
+        ids = [a["params"]["id"] for a in wire.actions if a["action"] == "get_forward_msg"]
+        assert ids == (["a"] if mode == "cancel" else ["a", "b"])
+    finally:
+        job.cancel()
+        await asyncio.gather(job, return_exceptions=True)
+        await channel.close()
+
+
+@pytest.mark.parametrize(
+    "part,outer,inner",
+    [
+        (words("字"), 49, 1),
+        (words("文" * 1000), 2, 1),
+        ({"type": "image", "data": {"file": "fictional-image"}}, 28, 2),
+    ],
+)
+async def test_forward_limits_preserve_outer_prefix_and_each_original_total(
+    tmp_path, part, outer, inner
+):
+    _, channel, wire = make(tmp_path)
+    third = forward(content=[forwarded(words("第三层"))])
+    nested = forward(content=[forwarded(part, third)] + [forwarded(part)] * 4)
+    rows = [forwarded(part, nested)] + [forwarded(part)] * (outer - 1)
+    raw = message(message=[forward(content=rows), forward(content=[forwarded(part)] * 51)])
+    await channel.connect()
+    try:
+        wire.messages.put_nowait(json.dumps(raw))
+        first, another = (await anext(channel.events())).message.parts
+        assert first.type == "forward" and first.total == len(first.messages) == outer
+        child = first.messages[0].parts[1]
+        assert child.total == 5 and len(child.messages) == inner
+        leaf = child.messages[0].parts[1]
+        assert leaf.status == "ok" and leaf.total == 1 and not leaf.messages
+        assert another.total == 51 and len(another.messages) == outer + inner
+        assert len(wire.actions) == 1
+    finally:
+        await channel.close()
+
+
+@pytest.mark.parametrize("over", [0, 1])
+async def test_forward_mixed_text_budget_drops_whole_rows_and_never_fetches_third_level(
+    tmp_path, over
+):
+    _, channel, wire = make(tmp_path)
+    url = "https://example.invalid/post"
+    card = {"meta": {"news": {"title": "题", "desc": "文", "jumpUrl": url}}}
+    nested = forwarded(
+        {"type": "at", "data": {"name": "名", "qq": "1000000009"}},
+        {"type": "mface", "data": {"summary": "贴纸"}},
+        {"type": "json", "data": {"data": json.dumps(card)}},
+        forward(id="third"),
+    )
+    rows = [
+        forwarded(words("字" * (3000 - len("@名贴纸题文" + url) + over))),
+        forwarded(forward(id="second")),
+    ]
+    wire.reply = {"status": "ok", "data": {"messages": [nested, forwarded(words("后文"))]}}
+    await channel.connect()
+    try:
+        wire.messages.put_nowait(json.dumps(message(message=[forward(content=rows)])))
+        root = (await anext(channel.events())).message.parts[0]
+        assert root.type == "forward" and root.total == len(root.messages) == 2
+        child = root.messages[1].parts[0]
+        assert child.total == 2 and len(child.messages) == 1 - over
+        if not over:
+            leaf = child.messages[0].parts[-1]
+            assert leaf.status == "ok" and leaf.total is None and not leaf.messages
+        assert [a["params"] for a in wire.actions[1:]] == [{"id": "second"}]
+    finally:
+        await channel.close()
+
+
+async def test_bad_nested_forward_does_not_spend_sibling_budget(tmp_path):
+    _, channel, wire = make(tmp_path)
+    bad = forward(content=[forwarded(words("字" * 3000)), None])
+    good = forward(content=[forwarded(words("可见"))])
+    await channel.connect()
+    try:
+        raw = message(message=[forward(content=[forwarded(bad, good)])])
+        wire.messages.put_nowait(json.dumps(raw))
+        root = (await anext(channel.events())).message.parts[0]
+        broken, kept = root.messages[0].parts
+        assert broken.status == "unavailable" and not broken.messages
+        assert kept.messages[0].parts[0].text == "可见"
+    finally:
+        await channel.close()
+
+
+@pytest.mark.parametrize("prefix", ["", "@"])
+async def test_forward_account_as_display_name_is_never_exposed(tmp_path, prefix):
+    ctx, channel, wire = make(tmp_path)
+    account = "1000000008"
+    row = forwarded({"type": "at", "data": {"qq": int(account), "name": prefix + account}})
+    row["sender"]["nickname"] = prefix + account
+    await channel.connect()
+    try:
+        wire.messages.put_nowait(json.dumps(message(message=[forward(content=[row])])))
+        part = (await anext(channel.events())).message.parts[0]
+        assert part.messages[0].sender_name is None
+        assert part.messages[0].parts[0].text == "@某人"
+        assert account not in part.model_dump_json() and account not in repr(ctx.log.entries)
+    finally:
+        await channel.close()
+
+
+async def test_forward_deadline_includes_blocked_write(tmp_path):
+    ctx, channel, wire = make(tmp_path)
+    await channel.connect()
+
+    async def slow_write(text):
+        wire.actions.append(json.loads(text))
+        await ctx.clock.sleep(20)
+
+    wire.send_text = slow_write
+    wire.messages.put_nowait(json.dumps(message(message=[forward(id="sample")])))
+    stream = channel.events()
+    task = asyncio.create_task(anext(stream))
+    try:
+        await ctx.clock.drain()
+        await ctx.clock.advance_and_drain(5)
+        assert task.done() and not channel._pending
+        assert task.result().message.parts[0].status == "unavailable"
+        assert [a["action"] for a in wire.actions] == ["get_login_info", "get_forward_msg"]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await stream.aclose()
+        await channel.close()
+    assert ctx.clock.pending_sleep_count == 0

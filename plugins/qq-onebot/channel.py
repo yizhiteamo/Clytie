@@ -18,6 +18,7 @@ from clytie.sdk.types import (
 
 from .audio import RecordFetcher
 from .capture import Capture
+from .forward import with_forwards
 from .history import read_history
 from .mapping import _number, encode_media, encode_parts, normalize_event
 
@@ -264,8 +265,13 @@ class OneBotChannel:
                     self.capture.feed(payload)
                     continue
                 mention_accounts = {}
+                forwards = {}
                 event, malformed = normalize_event(
-                    self.ctx, payload, self._expected, mention_accounts=mention_accounts
+                    self.ctx,
+                    payload,
+                    self._expected,
+                    mention_accounts=mention_accounts,
+                    forwards=forwards,
                 )
                 self._counts["malformed"] += malformed
                 if event is not None:
@@ -278,7 +284,7 @@ class OneBotChannel:
                                 self._membership_revision += 1
                                 self._mention_names.pop((group, _number(payload["user_id"])), None)
                     try:
-                        self._queue.put_nowait((event, group, mention_accounts))
+                        self._queue.put_nowait((event, group, mention_accounts, forwards))
                     except asyncio.QueueFull:
                         self._counts["queue_overflow"] += 1
                         self.ctx.log.warning(
@@ -606,10 +612,11 @@ class OneBotChannel:
                 await asyncio.wait((read, stopped), return_when=asyncio.FIRST_COMPLETED)
                 if self._stop.is_set():
                     return
-                event, group, accounts = await read
+                event, group, accounts, forwards = await read
                 # 在队列的消费端查询；读连接的协程仍能接收动作回包和心跳。
                 try:
                     event = await self._with_mention_names(event, group, accounts, self._cancel)
+                    event = await with_forwards(self, event, forwards, self._cancel)
                 except asyncio.CancelledError:
                     if self._stop.is_set():
                         return

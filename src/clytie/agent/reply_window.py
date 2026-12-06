@@ -31,6 +31,7 @@ class Line:
     historical: bool = False
     quote_authors: list = field(default_factory=list)
     quote_start: int | None = None
+    media_at: int | None = None
 
     @property
     def position(self):
@@ -44,6 +45,7 @@ class RenderedWindow:
     targets: str
     shown_keys: set
     last_time: datetime | None
+    has_media: bool = False
 
 
 def layout(history, batch, start, preceding, group):
@@ -104,6 +106,7 @@ def render_window(history, batch, *, group, number, limits, refs, images, catch_
     messages, authors, tails, tail_offsets = [], [], [], []
     positions = {}
     tail_length = 0
+    has_media = False
     refs.clear()
     boundary = next((line for line in reversed(ordered) if line.role != "assistant"), None)
     for line in ordered:
@@ -111,6 +114,10 @@ def render_window(history, batch, *, group, number, limits, refs, images, catch_
         text = lead + line.body
         head = chat(line.role, text[:single], breakpoint=line is boundary)
         positions[line.key] = len(messages) + 1
+        if line.media_at is not None and (
+            line.key in batch_ids or len(lead) + line.media_at < single
+        ):
+            has_media = True
         messages.append(head)
         if line.author:
             authors.append(line.author)
@@ -169,4 +176,4 @@ def render_window(history, batch, *, group, number, limits, refs, images, catch_
             for line in preceding
         ]
         target_text += "\n当时在聊的：" + "、".join(context_refs)
-    return RenderedWindow(messages, authors, target_text, set(positions), previous)
+    return RenderedWindow(messages, authors, target_text, set(positions), previous, has_media)

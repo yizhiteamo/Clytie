@@ -4,7 +4,7 @@ import asyncio
 from functools import partial
 
 from clytie.backup.coordination import run_sync
-from clytie.kernel.ledger import encode
+from clytie.kernel.transcripts import media_row
 from clytie.plugin_host.invocations import GrantedAsset
 
 from .vision import normalize_image
@@ -31,7 +31,7 @@ def _verify_sources(ledger, selected):
             parts = (intent or {}).get("parts") or []
             asset = (parts[index].get("asset") or {}) if index < len(parts) else {}
         else:
-            row = ledger.get("inbound_media", encode([record, index]))
+            row = media_row(ledger, *slot.key)
             asset = (row or {}).get("asset") or {}
         if asset.get("asset_id") != slot.asset.asset_id:
             raise InvalidImageInput(f"图片 #{number} 没能加载")

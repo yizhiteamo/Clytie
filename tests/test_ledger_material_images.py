@@ -7,7 +7,7 @@ from clytie.backup.asset_references import ledger_references
 from clytie.backup.runtime_capture import capture_online
 from clytie.backup.source import capture_instance
 from clytie.config import load_home
-from clytie.kernel.ledger import Ledger
+from clytie.kernel.ledger import SCHEMA_VERSION, Ledger
 from clytie.kernel.migration import LedgerRuntime
 from clytie.kernel.service import Kernel
 from clytie.plugin_host import PluginHost
@@ -215,9 +215,9 @@ async def test_version_four_materials_migrate_with_verified_snapshot(tmp_path):
     runtime = LedgerRuntime(tmp_path, cid, clock)
     try:
         migrated = await runtime.open()
-        assert runtime.version() == 5
+        assert runtime.version() == SCHEMA_VERSION
         assert migrated.rows("invocation") == [{**inv, "material_first_frames": []}]
-        (snapshot,) = (tmp_path / "backups/ledger" / cid).glob("4-5-*/snapshot.enc")
+        (snapshot,) = runtime.snapshots.base.glob(f"4-{SCHEMA_VERSION}-*/snapshot.enc")
         assert "ledger.sqlite3" in runtime.snapshots.read(snapshot)["files"]
     finally:
         runtime.close()
