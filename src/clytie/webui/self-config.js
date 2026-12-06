@@ -116,7 +116,7 @@ export function habitsLink({cid, status}, data, showPlugin) {
     const groups = new Map();
     for (const item of data.items) {
       if (!groups.has(item.plugin)) {
-        const group = el("section", "", el("h3", "hand", item.plugin));
+        const group = el("section", "", el("h3", "hand", item.plugin_name));
         groups.set(item.plugin, group);
         body.append(group);
       }

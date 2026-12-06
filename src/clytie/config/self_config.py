@@ -128,15 +128,20 @@ def _range(node, kind):
     return {"min": number["minimum"], "max": number["maximum"]}
 
 
-def adjustable_fields(schema):
+def adjustable_fields(schema, *, leaf_only=False):
     result = {}
     for pointer, node in adjustable_nodes(schema).items():
         kind = _kind(node)
-        key = pointer.rsplit("/", 1)[-1].replace("~1", "/").replace("~0", "~")
+        labels = []
+        current = schema
+        for part in pointer[1:].split("/"):
+            key = part.replace("~1", "/").replace("~0", "~")
+            current = current["properties"][key]
+            labels.append(current.get("x-ui", {}).get("label") or current.get("title") or key)
         result[pointer] = {
             "kind": kind,
             "range": _range(node, kind),
-            "label": node.get("x-ui", {}).get("label") or node.get("title") or key,
+            "label": labels[-1] if leaf_only else " · ".join(labels),
         }
     return result
 

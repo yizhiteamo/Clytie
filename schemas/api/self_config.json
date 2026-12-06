@@ -9,9 +9,10 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["plugin", "path", "label", "range", "ask_first"],
+        "required": ["plugin", "plugin_name", "path", "label", "range", "ask_first"],
         "properties": {
           "plugin": {"type": "string"},
+          "plugin_name": {"type": "string"},
           "path": {"type": "string", "pattern": "^/"},
           "label": {"type": "string"},
           "value": {"$ref": "#/$defs/value"},

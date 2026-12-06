@@ -158,7 +158,7 @@ def view(home, cid, pid):
     _, records = _history(home, cid)
     rules = doc.self_config.get("allow", {}).get(pid, {})
     adjustable = {}
-    for pointer, field in adjustable_fields(schema).items():
+    for pointer, field in adjustable_fields(schema, leaf_only=True).items():
         if not doc.fields.get(pointer, {}).get("editable"):
             continue
         latest = next(

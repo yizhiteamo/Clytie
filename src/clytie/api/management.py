@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import re
 from collections.abc import Mapping
+from contextlib import AsyncExitStack
 from datetime import datetime, timezone
 
 from clytie.agent.proactive_pause import ProactivePause
@@ -1081,15 +1082,16 @@ class Management:
         try:
             if owner is not True:
                 raise APIError("not_owner")
-            if not self.running(cid):
-                raise APIError("unavailable")
             if args.get("action") == "list":
+                if not self.running(cid):
+                    raise APIError("unavailable")
                 return await self_config.describe(self, cid, web=False)
             outcome = await self.plugin_serial(
                 None, cid, args, {"private": private, "child": child, "target": target}
             )
-            if "error" not in outcome:
-                return outcome  # Successful writes are audited by PluginConfig.apply.
+            # Successful writes are audited by apply. A lock timeout must not touch disk.
+            if outcome.get("error") in {None, "busy"}:
+                return outcome
         except APIError as exc:
             code = exc.code
             if code in {"plan_stale", "operation_in_progress", "plan_expired"}:
@@ -1114,7 +1116,23 @@ class Management:
         return outcome
 
     async def plugin_serial(self, route, cid, data, params=None):
-        async with self.serial:
+        async with AsyncExitStack() as stack:
+            if route is None:
+                # A wait-mode stop can hold serial while draining this very reply.
+                try:
+                    await timed(stack.enter_async_context(self.serial), self.clock, 10)
+                except TimeoutError:
+                    return {"error": "busy"}
+                child = params["child"]
+                if (
+                    not self.running(cid)
+                    or getattr(self.svc, "stopping", False)
+                    or self.svc.rows[cid].get("phase") == "stopping"
+                    or (child is not None and self.svc.children.get(cid) is not child)
+                ):
+                    raise APIError("unavailable")
+            else:
+                await stack.enter_async_context(self.serial)
             lock = file_lock(
                 self.home / "plugins/.host/operations.lock",
                 {**process_identity(), "operation": "api_plugin_operation"},
@@ -1125,13 +1143,6 @@ class Management:
                 raise APIError("operation_in_progress", 409) from None
             try:
                 if route is None:
-                    child = params["child"]
-                    if (
-                        not self.running(cid)
-                        or child is not None
-                        and self.svc.children.get(cid) is not child
-                    ):
-                        raise APIError("unavailable")
                     state = await asyncio.to_thread(
                         self_config.Settings, self.home, cid, self.clock.now()
                     )

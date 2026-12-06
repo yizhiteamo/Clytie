@@ -89,7 +89,7 @@ def test_inherited_fields_are_public_leaves_only(tmp_path):
     assert fields["/group/a~0~1b"] == {
         "kind": "array",
         "range": {"min": 0, "max": 5},
-        "label": "次数",
+        "label": "group · 次数",
     }
     assert fields["/group/start"]["range"] == {"earliest": "00:00", "latest": "23:59"}
     assert fields["/group/choice"]["range"] == {"values": ENUM["enum"]}
@@ -196,6 +196,25 @@ def test_self_config_limits_and_locations(tmp_path, key, low, high):
             assert report.valid, report.errors
         else:
             assert any(e.pointer == f"/self_config/{key}" for e in report.errors)
+
+
+def test_official_habit_labels_and_start_times_in_prompt():
+    from clytie.agent.self_config import section
+    from clytie.config.self_config import adjustable_fields
+
+    manifests = discover(ROOT / "plugins", repo_root=ROOT)
+    starts = []
+    for pid in ("social-feed", "proactive-chat", "chat-timing"):
+        fields = adjustable_fields(manifests[pid].data["config"])
+        assert len({field["label"] for field in fields.values()}) == len(fields), pid
+        for path, field in fields.items():
+            if path.endswith("/from"):
+                starts.append(dict(field, value="01:00", ask_first=False, can_adjust=True))
+    prompt = section({"items": starts, "remaining": 1})
+    assert set(prompt.splitlines()[1:-1]) == {
+        f"{name} · 开始时间：01:00（00:00–23:59）"
+        for name in ("活跃时段", "她的休息时间 · 工作日", "她的休息时间 · 休息日")
+    }
 
 
 def test_defaults_and_official_openings(tmp_path):

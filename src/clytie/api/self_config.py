@@ -154,7 +154,9 @@ class Settings:
                     failed = last and last["result"] == "saved_not_applied"
                     note = "已保存，但没能生效，" if failed else "已保存，重启伴侣后生效；"
                     item["status_note"] = f"{note}现在仍按 {active[path]} 运行"
-                if not web:
+                if web:
+                    item["plugin_name"] = self.manifests[pid].data["name"]
+                else:
                     block = self.rules.blocked(pid, path, rule, False)
                     item.update(can_adjust=not block, reason=block.get("error"))
                     if "until" in block:

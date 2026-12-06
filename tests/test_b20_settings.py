@@ -29,6 +29,7 @@ def settings(settings_api):  # noqa: F811
     manifest = api.home / "plugins" / PID / "plugin.json"
     data = json.loads(manifest.read_bytes())
     fields = data["config"]["properties"]
+    fields["nested"]["title"] = "时段"
     for key in ("limit", "flag", "nested"):
         fields[key]["x-companion"] = MARK
     fields["limit"]["x-ui"] = {"label": "次数"}
@@ -247,6 +248,19 @@ async def test_companion_success_projection_board_history_backup(live, tmp_path)
     assert not live.svc.board.items()
 
 
+async def test_nested_name_in_list_summary_recent_and_board(live):
+    path = "/nested/a~1b"
+    assert (await call(live))["adjustable"][path]["label"] == "a/b"
+    assert (await adjust(live, change(6, path)))["result"] == "applied"
+    overview = await summary(live)
+    assert item(overview, path)["plugin_name"] == "示例插件"
+    for state in (overview, await adjust(live)):
+        assert item(state, path)["label"] == state["recent"][0]["label"] == "时段 · a/b"
+        assert item(state)["label"] == "次数"
+    (notice,) = live.svc.board.items()
+    assert "时段 · a/b" in notice["text"]
+
+
 async def test_denials_and_no_changes(live, monkeypatch):
     await rejected(live, "not_owner", change(5, asked=True), owner=False)
     await rejected(live, "own_idea_only_in_private", change(5), private=False)
@@ -379,6 +393,64 @@ async def test_concurrent_requests_share_webui_lock(live):
     assert results[0]["result"] == "applied"
     assert results[1]["error"] == "daily_limit"
     assert len((await adjust(live))["recent"]) == 1
+
+
+async def test_wait_stop_bounds_setting_lock_without_file_access(live, monkeypatch):
+    from .test_supervisor import spin
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def wait_stop(cid, mode):
+        assert (cid, mode) == (CID, "wait")
+        entered.set()
+        await release.wait()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("lock timeout touched persistent state")
+
+    live.svc.stop_companion = wait_stop
+    route, params = match("POST", f"/api/v1/companions/{CID}/stop")
+    stop = asyncio.create_task(live.call(route, params, {"task_mode": "wait"}, {}, "POST"))
+    await entered.wait()
+    args = change(5)
+    before = snapshot(live)
+    request = asyncio.create_task(adjust(live, args))
+    try:
+        with monkeypatch.context() as guard:
+            guard.setattr("clytie.api.management.file_lock", forbidden)
+            guard.setattr("clytie.api.self_config.Settings", forbidden)
+            guard.setattr(live.svc.audit, "append", forbidden)
+            await spin()
+            live.clock.advance(9)
+            await spin()
+            assert not request.done()
+            live.clock.advance(1)
+            await spin()
+            assert request.done() and request.result() == {"error": "busy"}
+            assert live.serial.locked() and not stop.done()
+            assert snapshot(live) == before
+    finally:
+        release.set()
+        await stop
+        await request
+    assert (await adjust(live, args))["result"] == "applied"
+
+
+@pytest.mark.parametrize("stopping", ["stopped", "stopping", "phase", "supervisor"])
+async def test_setting_rechecks_shutdown_after_lock(live, stopping):
+    before = snapshot(live)
+    async with live.serial:
+        request = asyncio.create_task(adjust(live, change(5)))
+        await live.clock.sleep(0)
+        assert not request.done()
+        if stopping == "supervisor":
+            live.svc.stopping = True
+        elif stopping == "phase":
+            live.svc.rows[CID]["phase"] = "stopping"
+        else:
+            live.svc.rows[CID]["state"] = stopping
+    assert await request == {"error": "unavailable"}
+    assert snapshot(live) == before
 
 
 async def test_tool_loop_serves_reload_while_awaiting_daemon(live, tmp_path):

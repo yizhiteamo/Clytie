@@ -58,6 +58,7 @@ class HabitsAPI(FictionalAPI):
             if self.rule:
                 item = dict(
                     plugin=PLUGIN,
+                    plugin_name=self.plugins[0]["name"],
                     path="/days",
                     label="每周天数",
                     range=dict(min=1, max=5),
@@ -243,6 +244,7 @@ async def exercise(tab, backend, width):
     await tab.until("q('#habits-link').innerText === '她能自己调整 1 项'")
     await tab.click("#habits-link")
     await tab.until("q('#habits[open]') && q('#habits').innerText.includes('配置值 4')")
+    assert await tab.script("document.querySelector('#habits-body h3').innerText") == "日常随笔"
     for text in ("每周天数", "1–5", "她自己的想法", "你让她改的", "每天 2 次", "6 天", RESTART):
         assert await tab.script(f"document.querySelector('#habits').innerText.includes('{text}')")
     await tab.capture("overview", width, milestone="b20")
