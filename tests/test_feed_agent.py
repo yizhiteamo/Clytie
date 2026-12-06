@@ -85,8 +85,8 @@ async def submit(agent, **options):
     )
 
 
-async def test_public_feed_shares_once_per_group_without_model_or_audit_content(setup_agent):
-    agent, channel, model = await setup_agent(stop("paper lantern"))
+async def test_public_feed_shares_once_per_group_without_audit_content(setup_agent):
+    agent, channel, model = await setup_agent(stop("paper lantern"), stop(""), stop(""))
     agent.config["feed"].update(share="all", share_to=["test_group", "test_group", "other_group"])
     other = dict(agent.admission.conversations["test_group"])
     agent.instance["conversations"]["other_group"] = agent.admission.conversations[
@@ -96,16 +96,16 @@ async def test_public_feed_shares_once_per_group_without_model_or_audit_content(
     await agent.drain()
     assert sorted(i.conversation_id for i in channel.sent) == ["other_group", "test_group"]
     assert all(text_parts(i.parts) == "paper lantern" for i in channel.sent)
-    assert len(model.requests) == 1
+    assert len(model.requests) == 3
     posts = agent.ledger.intents(source)
     for intent in channel.sent:
         record = agent.ledger.get("record", intent.trace_id)
         assert record["feed_share_of"] == posts[0]["intent_id"]
         assert record["requester"] is None and record["origin"] == "proactive"
-        assert record.get("model_calls", 0) == 0
+        assert record["model_calls"] == 1
     audits = [r for r in agent.ledger.rows("audit") if r["kind"].startswith("feed.share.")]
     assert sorted(r["kind"] for r in audits) == sorted(
-        ["feed.share.scheduled", "feed.share.sent"] * 2
+        ["feed.share.scheduled", "feed.share.lead", "feed.share.sent"] * 2
     )
     assert "paper lantern" not in str(audits)
     conversation = event(agent, scene="public_group").conversation
@@ -131,7 +131,7 @@ async def test_ineligible_feed_creates_no_group_delivery(setup_agent, source):
         if source == "owner"
         else [stop("paper")]
     )
-    agent, channel, _ = await setup_agent(*turns)
+    agent, channel, model = await setup_agent(*turns)
     agent.config["feed"].update(
         share_to=[] if source == "no_targets" else ["test_group"],
         share="comics" if source == "comics_without_image" else "all",
@@ -144,6 +144,7 @@ async def test_ineligible_feed_creates_no_group_delivery(setup_agent, source):
         await submit(agent)
     await agent.drain()
     assert len(channel.posts) == 1
+    assert len(model.requests) == len(turns)
     assert not any(intent.conversation_id == "test_group" for intent in channel.sent)
     assert not any(r["kind"].startswith("feed.share.") for r in agent.ledger.rows("audit"))
 
@@ -161,6 +162,7 @@ async def test_draw_comic_feed_shares_final_pages_in_order(
     agent, channel, model = await setup_agent(
         tool("draw_comic", title="纸港", pages=[{"panels": [panel]}]),
         stop("纸港"),
+        stop("  [图片 #1]小船靠岸啦  "),
         proactive={"tools": {"draw_comic": {"daily": 1}}},
     )
     settings = {
@@ -198,9 +200,18 @@ async def test_draw_comic_feed_shares_final_pages_in_order(
     await agent.drain()
     assert channel.posts == [("纸港", images[:2], "public")]
     expected = images[:2] if first_image_status == "sent" else images[:1]
-    assert text_parts(channel.sent[0].parts) == "纸港"
+    assert text_parts(channel.sent[0].parts) == "小船靠岸啦\n\n纸港"
     assert [p.asset for i in channel.sent[1:] for p in i.parts] == expected
-    assert len(model.requests) == 2 and len({i.trace_id for i in channel.sent}) == 1
+    assert len(model.requests) == 3 and len({i.trace_id for i in channel.sent}) == 1
+    request = model.requests[-1]
+    assert all(p.type == "text" for m in request.messages for p in m.parts)
+    assert "2 张图" in str(request.messages)
+    conversation = event(agent, scene="public_group").conversation
+    history = await agent.context.build(conversation, None, [], "")
+    lines = [text_parts(m.parts) for m in history if m.role == "assistant"]
+    assert len(lines) == len(channel.sent)
+    assert "（你把刚发的动态分享到了群里）小船靠岸啦" in lines[0]
+    assert all("你把刚发的动态" not in line for line in lines[1:])
 
 
 @pytest.mark.parametrize(
@@ -220,7 +231,7 @@ async def test_share_uses_published_tool_products_and_channel_limits(
     from clytie.kernel.feed import FeedIntent
     from clytie.sdk.types import AssetRef
 
-    agent, channel, model = await setup_agent()
+    agent, channel, model = await setup_agent(stop(""))
     agent.config["feed"].update(
         share_to=["test_group"], share="all" if arrangement == "all" else "comics"
     )
@@ -261,7 +272,7 @@ async def test_share_uses_published_tool_products_and_channel_limits(
         assert [p.asset for i in channel.sent[1:] for p in i.parts] == published
     else:
         assert not channel.sent
-    assert not model.requests
+    assert len(model.requests) == int(bool(expected))
 
 
 @pytest.mark.parametrize(
@@ -303,6 +314,7 @@ async def test_wait_and_skip_by_group_with_mock_clock(setup_agent, monkeypatch, 
     await submit(agent)
     await timed(minute.get(), SystemClock(), 5)
     assert not channel.sent and len(agent.ledger.rows("record")) == 1
+    assert len(model.requests) == 1
     if outcome == "restart":
         agent.shutting_down = True
         agent.feed_shares.stopping.set()
@@ -311,6 +323,7 @@ async def test_wait_and_skip_by_group_with_mock_clock(setup_agent, monkeypatch, 
         agent.clock.advance(3600)
         assert len(agent.ledger.rows("record")) == 1 and not channel.sent
         assert all(i["kind"] == "feed" for i in agent.ledger.rows("intent"))
+        assert len(model.requests) == 1
         return
     if outcome == "test_only":
         agent.admission.mode = "test_only"
@@ -338,17 +351,18 @@ async def test_wait_and_skip_by_group_with_mock_clock(setup_agent, monkeypatch, 
             await timed(minute.get(), SystemClock(), 5)
             assert not channel.sent
     await agent.drain()
-    assert len(model.requests) == 1
     if outcome in {"quiet", "busy"}:
+        assert len(model.requests) == 2
         assert len(channel.sent) == 1
     else:
+        assert len(model.requests) == 1
         assert not channel.sent
         assert any(r.get("reason") == outcome for r in agent.ledger.rows("audit"))
 
 
 @pytest.mark.parametrize("present", [[False], [True, False], [True, True]])
 async def test_owner_membership_is_fresh_at_platform_call(setup_agent, monkeypatch, present):
-    agent, channel, _ = await setup_agent(stop("paper bird"))
+    agent, channel, model = await setup_agent(stop("paper bird"))
     agent.admission.mode = "owner_present"
     agent.config["feed"].update(share="all", share_to=["test_group"])
     features = channel.features().model_copy(update={"supports_membership": True})
@@ -363,6 +377,7 @@ async def test_owner_membership_is_fresh_at_platform_call(setup_agent, monkeypat
     await submit(agent)
     await agent.drain()
     assert queried == [("test_group", "owner")] * len(present)
+    assert len(model.requests) == 1 + int(present[0])
     assert bool(channel.sent) == present[-1]
     if not present[-1]:
         assert any(r.get("reason") == "owner_absent" for r in agent.ledger.rows("audit"))
@@ -372,7 +387,7 @@ async def test_owner_membership_is_fresh_at_platform_call(setup_agent, monkeypat
 async def test_daily_share_limit_counts_once_through_local_midnight(
     setup_agent, monkeypatch, status
 ):
-    agent, channel, model = await setup_agent(*[stop("paper star")] * 3)
+    agent, channel, model = await setup_agent(*[stop("paper star")] * 5)
     agent.clock.local_tz = timezone(timedelta(hours=8))
     agent.clock.advance(16 * 3600 - 1)
     agent.config["feed"].update(share="all", share_to=["test_group"], share_daily_limit=1)
@@ -383,13 +398,13 @@ async def test_daily_share_limit_counts_once_through_local_midnight(
         return Receipt(intent_id=intent.intent_id, at=agent.clock.now(), status=status)
 
     monkeypatch.setattr(channel, "send", send)
-    for expected_calls in [1, 1, 2]:
-        if len(model.requests) == 2:
+    for index, expected_calls in enumerate([1, 1, 2], 1):
+        if index == 3:
             agent.clock.advance(1)
         await submit(agent)
         await agent.drain()
         assert len(calls) == expected_calls
-    assert len(model.requests) == 3
+        assert len(model.requests) == index + expected_calls
     assert len(agent.ledger.rows("attempt")) == 5
     assert any(r.get("reason") == "daily_limit" for r in agent.ledger.rows("audit"))
 
