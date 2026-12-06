@@ -1,6 +1,6 @@
 # ADR 0056：WebUI 精简版的页面服务、改配置服务和插件面板
 
-状态：草案，待用户确认（2026-12-06）。规格见 `docs/architecture/webui-spec.md`，视觉标准见 `docs/design/webui-mockup/index.html`。
+状态：已接受（2026-12-06），U1a 由 PR #309 实现。规格见 `docs/architecture/webui-spec.md`，视觉标准见 `docs/design/webui-mockup/index.html`。
 
 ## 背景
 
