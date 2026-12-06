@@ -142,15 +142,17 @@ class Auth:
         self.save()
         return Identity("webui:" + key[:8], key)
 
+    def reauth_until(self, identity):
+        return (
+            self.sessions[identity.session]["reauth"] + self.config.get("reauth_minutes", 15) * 60
+        )
+
     def require_password(self, identity, value):
         self.refresh()
         if identity.actor == "cli":
             if self.admin:
                 self.verify(value)
-        elif (
-            self.now() - self.sessions[identity.session]["reauth"]
-            >= self.config.get("reauth_minutes", 15) * 60
-        ):
+        elif self.now() >= self.reauth_until(identity):
             raise APIError("reauth_required", 401)
 
     def reauth(self, identity, value):

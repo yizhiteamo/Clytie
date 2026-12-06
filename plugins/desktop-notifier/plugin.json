@@ -24,6 +24,7 @@
     "type": "object",
     "properties": {
       "app_id": {
+        "x-ui": {"label": "通知应用标识", "help": "填写 Windows 已注册的应用标识，留空时使用 PowerShell 的标识。"},
         "type": "string",
         "minLength": 1,
         "description": "已在 Windows 注册的应用标识。省略时使用 Windows PowerShell 的标识。"

@@ -16,7 +16,7 @@ from clytie.plugin_host.snapshots import identifier
 from clytie.plugin_host.support import finish_cleanup, timed
 from clytie.supervisor.common import read, write
 
-from . import appearance, uploads
+from . import appearance, overview, plugin_config, uploads
 from .auth import APIError, RequestNotDelivered
 from .config_write import ConfigWriter, config_error_field
 from .management_workers import Workers
@@ -32,7 +32,9 @@ class Management:
     def __init__(self, supervisor, report):
         self.svc, self.report = supervisor, report
         self.home, self.clock = supervisor.home, supervisor.clock
+        self.started_at = getattr(supervisor, "started_at", self.clock.monotonic())
         self.writer = ConfigWriter(self.home, self.clock)
+        self.plugin_config = plugin_config.PluginConfig(self)
         self.plans, self.unsaved = {}, {}
         self.serial = asyncio.Lock()
         self.api_port = None
@@ -383,7 +385,7 @@ class Management:
             op,
             args,
             timeout=None
-            if op == "plugins/apply"
+            if op in {"plugins/apply", "config/reload"}
             else 600
             if op
             in {
@@ -400,10 +402,11 @@ class Management:
     def configuration(self):
         return load_home(self.home)
 
-    def configuration_status(self):
+    def configuration_status(self, report=None):
         # Revalidate current bytes, not the daemon's startup report. No credentials
         # or error.actual values are returned, and no business plugins are loaded.
-        report = self.configuration()
+        if report is None:
+            report = self.configuration()
 
         return {
             "valid": report.valid,
@@ -669,12 +672,33 @@ class Management:
                 else None,
                 "source_stopped": state.get("source_stopped", False) if state else False,
             }
-        if route == "/status":
+        if route == "/board/dismiss":
+            if set(data) != {"id"} or not isinstance(data["id"], str):
+                raise APIError("invalid_request")
+            if not self.svc.board.dismiss(data["id"]):
+                raise APIError("not_found", 404)
+            return {"dismissed": True}
+        if route == "/companions/<cid>/overview":
+            self.check_cid(cid)
+            result = await asyncio.to_thread(
+                lambda: overview.file_overview(self.home, cid, self.clock, self.configuration())
+            )
+            if self.running(cid):
+                result.update(await self.transfer(cid, "overview", {}))
+            return result
+        if route in {"/status", "/board"}:
+            report = await asyncio.to_thread(self.configuration)
             self.unsaved = {
                 c: generation
                 for c, generation in self.unsaved.items()
                 if self.svc.rows[c].get("restart_count", 0) == generation
             }
+            if route == "/board":
+                board = self.svc.board
+                board.health(self.svc.problems, self.svc.notifications.undelivered)
+                board.permissions(report.dialogue_notices)
+                board.unsaved(self.unsaved)
+                return {"items": board.items()}
             cids = tuple(self.svc.rows)
             pauses = await asyncio.gather(
                 *(ProactivePause(self.home, c, self.clock).status() for c in cids)
@@ -682,9 +706,18 @@ class Management:
             return {
                 "heavy_io": await self.svc.backup_io.recheck(),
                 "mode": "maintenance" if getattr(self.svc, "maintenance", False) else "normal",
-                "configuration": self.configuration_status(),
+                "configuration": self.configuration_status(report),
+                "now": self.clock.now().isoformat(),
+                "timezone": (report.instance or {}).get("timezone", "UTC"),
+                "uptime": int(self.clock.monotonic() - self.started_at),
+                "last_backup_at": await asyncio.to_thread(overview.last_backup, self.home),
                 "companions": {
-                    c: {**self.svc.rows[c], "proactive": p} for c, p in zip(cids, pauses)
+                    c: {
+                        **self.svc.rows[c],
+                        "proactive": p,
+                        "name": overview.companion_name(report, c),
+                    }
+                    for c, p in zip(cids, pauses)
                 },
                 "silence": read(
                     self.home / "supervisor/silence.json", {"on": False, "since": None}
@@ -985,10 +1018,32 @@ class Management:
             if not self.running(cid):
                 raise APIError("plugin_unavailable", 404)
             return await self.transfer(cid, "panels", {})
-        if "/plugins" in route:
-            if not self.running(cid):
+        if route == "/companions/<cid>/plugins" and query.get("detail") == "1":
+            from .plugin_details import plugin_details
+
+            self.check_cid(cid)
+            async with self.serial:
+                live = (
+                    await self.transfer(cid, "plugins", {"detail": True})
+                    if self.running(cid)
+                    else []
+                )
+                return await asyncio.to_thread(
+                    lambda: plugin_details(self.home, cid, self.configuration(), live)
+                )
+        if route in plugin_config.ROUTES or "/plugins" in route:
+            self.check_cid(cid)
+            if route in plugin_config.ROUTES:
+                if query:
+                    raise APIError("invalid_request")
+                if route == plugin_config.GET:
+                    async with self.serial:
+                        return await asyncio.to_thread(
+                            plugin_config.view, self.home, cid, params["pid"]
+                        )
+            elif not self.running(cid):
                 raise APIError("companion_not_running", 409)
-            operation = asyncio.create_task(self.plugin_serial(route, cid, data))
+            operation = asyncio.create_task(self.plugin_serial(route, cid, data, params))
             self.operations.add(operation)
 
             def finished(task):
@@ -1003,7 +1058,7 @@ class Management:
                 raise APIError("companion_timeout", 504) from None
         raise APIError("not_found", 404)
 
-    async def plugin_serial(self, route, cid, data):
+    async def plugin_serial(self, route, cid, data, params=None):
         async with self.serial:
             lock = file_lock(
                 self.home / "plugins/.host/operations.lock",
@@ -1014,6 +1069,14 @@ class Management:
             except OperationBusy:
                 raise APIError("operation_in_progress", 409) from None
             try:
+                if route == plugin_config.PLAN:
+                    return await self.plugin_config.plan(
+                        cid, params["pid"], data, actor=params.get("actor", "cli")
+                    )
+                if route == plugin_config.APPLY:
+                    return await self.plugin_config.apply(
+                        cid, data, actor=params.get("actor", "cli")
+                    )
                 return await self.plugin_call(route, cid, data)
             finally:
                 lock.__exit__(None, None, None)
@@ -1072,6 +1135,8 @@ class Management:
                 if plan["operation"] == "approve":
                     raise APIError(getattr(exc, "code", "config_write_failed"), 409) from None
                 self.unsaved[cid] = self.svc.rows[cid].get("restart_count", 0)
+                if hasattr(self.svc, "board"):
+                    self.svc.board.unsaved(self.unsaved)
                 raise APIError(
                     "applied_not_saved",
                     409,
@@ -1082,4 +1147,8 @@ class Management:
                     },
                 ) from None
             self.unsaved.pop(cid, None)
+            if hasattr(self.svc, "board"):
+                self.svc.board.unsaved(self.unsaved)
+                report = await asyncio.to_thread(self.configuration)
+                self.svc.board.permissions(report.dialogue_notices)
         return result

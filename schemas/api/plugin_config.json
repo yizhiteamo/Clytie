@@ -1,0 +1,126 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "layers", "bindings", "effective", "fields", "editable", "reason", "history"],
+  "properties": {
+    "schema": {
+      "type": "object"
+    },
+    "layers": {
+      "type": "object",
+      "properties": {
+        "default": {
+          "type": "object"
+        },
+        "instance": {
+          "type": "object"
+        },
+        "companion": {
+          "type": "object"
+        },
+        "bound": {
+          "type": "object"
+        }
+      },
+      "required": ["default", "instance", "companion"],
+      "additionalProperties": false
+    },
+    "bindings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["index", "role", "effective", "sources"],
+        "properties": {
+          "index": {"type": "integer", "minimum": 1},
+          "role": {"enum": ["channel", "model"]},
+          "effective": {"type": "object"},
+          "sources": {
+            "type": "object",
+            "additionalProperties": {"enum": ["default", "instance", "companion", "bound", null]}
+          }
+        }
+      }
+    },
+    "effective": {
+      "type": "object"
+    },
+    "fields": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["source", "editable", "reason"],
+        "properties": {
+          "source": {
+            "enum": ["default", "instance", "companion", "bound", null]
+          },
+          "editable": {
+            "type": "boolean"
+          },
+          "reason": {
+            "enum": ["readonly", "complex_field", "not_enabled", "bound_config", null]
+          }
+        }
+      }
+    },
+    "editable": {
+      "type": "boolean"
+    },
+    "reason": {
+      "enum": ["readonly", "complex_field", "not_enabled", "bound_config", null]
+    },
+    "history": {
+      "type": "array",
+      "maxItems": 5,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["at", "actor", "plugin_id", "plan_id", "result", "changes"],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "actor": {
+            "enum": ["webui", "cli"]
+          },
+          "plugin_id": {
+            "type": "string"
+          },
+          "plan_id": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{32}$"
+          },
+          "result": {
+            "enum": ["saved", "applied", "saved_not_applied", "restart_required"]
+          },
+          "changes": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["path", "before", "after", "before_source", "after_source"],
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "pattern": "^/"
+                },
+                "before": {},
+                "after": {},
+                "before_source": {
+                  "enum": ["default", "instance", "companion", "bound", null]
+                },
+                "after_source": {
+                  "enum": ["default", "instance", "companion", "bound", null]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

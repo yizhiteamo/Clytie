@@ -11,10 +11,17 @@ from aiohttp import web
 
 from clytie.supervisor.common import write
 
-from . import appearance, uploads
+from . import appearance, static, uploads
 from .auth import APIError, Auth, Identity, csrf
 
 ROUTES = [
+    ("GET", "/auth/session"),
+    ("GET", "/board"),
+    ("POST", "/board/dismiss"),
+    ("GET", "/companions/<cid>/overview"),
+    ("GET", "/companions/<cid>/config/plugins/<pid>"),
+    ("POST", "/companions/<cid>/config/plugins/<pid>/plan"),
+    ("POST", "/companions/<cid>/config/apply"),
     ("GET", "/status"),
     ("POST", "/companions/<cid>/plugins/<pid>/config/apply"),
     ("GET", "/backup/status"),
@@ -99,6 +106,7 @@ class Server:
                 continue
             self.port = sock.getsockname()[1]
             app = web.Application(client_max_size=1024 * 1024)
+            app.on_response_prepare.append(static.secure_response)
             app.router.add_route("*", "/{path:.*}", self.handle)
             self.runner = web.AppRunner(app, access_log=None)
             try:
@@ -133,11 +141,16 @@ class Server:
             except APIError:
                 pass
             hosts = {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}
-            if request.headers.get("Host") not in hosts:
+            if len(request.headers.getall("Host", [])) != 1 or request.headers["Host"] not in hosts:
                 raise APIError("host_rejected", 403)
             origin = request.headers.get("Origin")
-            if origin and origin not in {"http://" + h for h in hosts}:
+            if origin is not None and (
+                len(request.headers.getall("Origin")) != 1
+                or origin not in {"http://" + h for h in hosts}
+            ):
                 raise APIError("origin_rejected", 403)
+            if request.method == "GET" and (request.path == "/" or request.path.startswith("/ui/")):
+                return await asyncio.to_thread(static.asset, request.path)
             if route == "unmatched":
                 raise APIError("not_found", 404)
             if route != "/auth/login":
@@ -176,6 +189,13 @@ class Server:
                     "webui:" + hashlib.sha256(session_cookie.encode()).hexdigest()[:8]
                 )
                 result = {"csrf": csrf(session_cookie)}
+            elif route == "/auth/session":
+                if not identity.session:
+                    raise APIError("unauthorized", 401)
+                result = {
+                    "csrf": csrf(request.cookies["clytie_session"]),
+                    "reauth_until": self.auth.reauth_until(identity),
+                }
             else:
                 policy_params = (
                     {**params, "method": request.method} if "<subpath>" in route else params
@@ -214,6 +234,11 @@ class Server:
                     if route in {"/backup/memory/plan", "/backup/restore/plan"}:
                         clean["_source_repository_confirmed"] = data.get("confirm") is True
                     dispatch_params = params
+                    if route.startswith("/companions/<cid>/config/") and request.method == "POST":
+                        dispatch_params = {
+                            **params,
+                            "actor": "webui" if identity.session else "cli",
+                        }
                     if "<subpath>" in route:
                         dispatch_params = {
                             **params,

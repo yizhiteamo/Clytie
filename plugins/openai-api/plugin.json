@@ -13,18 +13,52 @@
   "permissions": ["network"],
   "contributes": {"model": {"factory": "create_model"}},
   "config": {
+    "x-ui": {"groups": [
+      {"title": "模型服务", "keys": ["base_url", "model", "api", "api_key_ref", "context_chars"]},
+      {"title": "请求设置", "keys": ["prompt_cache", "reasoning_effort", "supports_tools", "supports_images", "image_detail"]}
+    ]},
     "type": "object",
     "properties": {
-      "base_url": {"type": "string", "minLength": 1},
-      "model": {"type": "string", "minLength": 1},
-      "api_key_ref": {"type": "string", "minLength": 1},
-      "context_chars": {"type": "integer", "minimum": 1},
-      "api": {"type": "string", "enum": ["chat_completions", "responses"], "default": "chat_completions"},
-      "prompt_cache": {"type": "boolean", "default": false},
-      "reasoning_effort": {"type": "string", "minLength": 1, "maxLength": 16, "pattern": "^[a-z]+(?![\\s\\S])"},
-      "supports_tools": {"type": "boolean", "default": true},
-      "image_detail": {"type": "string", "enum": ["auto", "low", "high"], "default": "high"},
-      "supports_images": {"type": "boolean", "default": true}
+      "base_url": {
+        "x-ui": {"label": "服务地址", "help": "模型服务的接口根地址。"},
+        "type": "string", "minLength": 1
+      },
+      "model": {
+        "x-ui": {"label": "模型名称", "help": "使用服务端提供的模型标识。"},
+        "type": "string", "minLength": 1
+      },
+      "api_key_ref": {
+        "x-ui": {"label": "模型凭据", "help": "调用模型时使用的凭据引用。", "readonly": true},
+        "type": "string", "minLength": 1
+      },
+      "context_chars": {
+        "x-ui": {"label": "上下文字数", "help": "每次请求可以容纳的上下文字数。", "unit": "字"},
+        "type": "integer", "minimum": 1
+      },
+      "api": {
+        "x-ui": {"label": "接口类型", "help": "选择模型服务使用的请求格式。"},
+        "type": "string", "enum": ["chat_completions", "responses"], "default": "chat_completions"
+      },
+      "prompt_cache": {
+        "x-ui": {"label": "提示缓存", "help": "让支持缓存的服务复用重复的提示内容。"},
+        "type": "boolean", "default": false
+      },
+      "reasoning_effort": {
+        "x-ui": {"label": "推理强度", "help": "指定模型服务支持的推理强度。"},
+        "type": "string", "minLength": 1, "maxLength": 16, "pattern": "^[a-z]+(?![\\s\\S])"
+      },
+      "supports_tools": {
+        "x-ui": {"label": "支持工具", "help": "允许模型在对话中调用工具。"},
+        "type": "boolean", "default": true
+      },
+      "image_detail": {
+        "x-ui": {"label": "图片细节", "help": "决定模型读取图片时使用的细节级别。"},
+        "type": "string", "enum": ["auto", "low", "high"], "default": "high"
+      },
+      "supports_images": {
+        "x-ui": {"label": "支持看图", "help": "允许随请求向模型提供图片。"},
+        "type": "boolean", "default": true
+      }
     },
     "required": ["base_url", "model", "api_key_ref", "context_chars"],
     "additionalProperties": false

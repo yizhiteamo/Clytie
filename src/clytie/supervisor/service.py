@@ -13,6 +13,7 @@ from clytie.backup.io_control import IoControl
 from clytie.plugin_host.locking import file_lock, process_identity
 from clytie.plugin_host.support import HostLog, timed
 
+from .board import Board
 from .common import Audit, finish_shutdown, read, write
 from .notifications import Notifications
 
@@ -54,8 +55,11 @@ class Supervisor:
         self.home, self.clock = Path(home), clock
         self.launcher, self.companions = launcher, list(companions)
         self.config, self.log = config or {}, HostLog()
+        self.started_at = clock.monotonic()
+        self.board = Board(self.home, clock, self.log)
         self.audit = Audit(home, clock)
         self.notifications = notifications or Notifications(home, clock, self.log, self.audit)
+        self.notifications.board = self.board
         self.external = external
         self.rows, self.children, self.monitors = {}, {}, {}
         self.conversations = {}
@@ -121,6 +125,7 @@ class Supervisor:
                 inflight_tasks=0,
                 sending=0,
                 channels={},
+                channel_online_since={},
                 channel_offline_since={},
                 model="unknown",
                 quota="unknown",
@@ -240,6 +245,7 @@ class Supervisor:
                     kind = msg.get("type")
                     if kind == "ready":
                         ready = self.clock.monotonic()
+                        self.board.restarted(cid)
                         if not self.stopping and cid not in self.suspended:
                             row["state"] = "running"
                             first_sample_start = SampleTime(ready, self.clock.now())
@@ -497,6 +503,7 @@ class Supervisor:
         for plugin in self.offline_starts.pop(cid, {}):
             self.problems.pop(f"platform_offline:{cid}:{plugin}", None)
         self.rows[cid]["channel_offline_since"] = {}
+        self.rows[cid]["channel_online_since"] = {}
         self.last_channel_sample.pop(cid, None)
 
     def _expire_channel_sample(self, cid, now):
@@ -514,6 +521,13 @@ class Supervisor:
             first_sample_start = sampled_at
         row = self.rows[cid]
         previous = self.offline_starts.get(cid, {})
+        row["channel_online_since"] = {
+            plugin: row.get("channel_online_since", {}).get(
+                plugin, first_sample_start.wall.isoformat()
+            )
+            for plugin, status in row["channels"].items()
+            if status == "online"
+        }
         starts = {}
         for plugin, status in row["channels"].items():
             if status in {"offline", "connecting", "unknown"}:
@@ -548,6 +562,7 @@ class Supervisor:
                     await self.refresh_old_instances()
                 self._refresh_channel_problems()
                 await self.notifications.update(self.problems, pending=self.pending_health)
+                self.board.health(self.problems, self.notifications.undelivered)
                 await self.flush_health()
             except OSError as exc:
                 # A transient Windows file sharing violation must not kill monitoring.

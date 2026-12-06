@@ -25,6 +25,7 @@ class Notifications:
         self.zone = ZoneInfo("UTC")
         self.states = read(self.path, {})
         self.problems = {}
+        self.board = None
         self.silenced = False
         self._lock = asyncio.Lock()
 
@@ -97,6 +98,8 @@ class Notifications:
     async def safety_trip(self, cid, group, count, until):
         from clytie.agent.safety_belt import notice_body, recovery_time
 
+        if self.board is not None:
+            self.board.sent(f"safety_belt:{cid}")
         notice = Notice(
             level="warn",
             title="Clytie",
@@ -132,6 +135,8 @@ class Notifications:
                     continue
             notice = Notice(level="warn", title="Clytie", body=body, dedupe_key=key)
             sent = await self._send(notice, current_problems=problems)
+            if sent and self.board is not None:
+                self.board.sent(key)
             if key in self.problems and (sent or key in problems):
                 self.states[key] = {
                     "state": "cooldown" if sent else "failed",

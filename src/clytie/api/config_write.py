@@ -154,7 +154,7 @@ def config_error_field(home, error):
     return {"file": file, "pointer": error.pointer, "code": error.code or "config_invalid"}
 
 
-def proposal_source(source, pid, account, changes):
+def proposal_source(source, pid, account, changes, *, exact=False):
     """Apply a plugin's values to exactly one existing binding."""
     root = children(_document(source))
     channels = root.get("channels")
@@ -200,22 +200,61 @@ def proposal_source(source, pid, account, changes):
             )
             if child.start_mark.column <= key.start_mark.column:
                 replacement = " " + replacement
+        if exact and isinstance(child, SequenceNode) and "#" in source[start:end]:
+            raise APIError("config_not_writable")
         edits.append((start, end, replacement))
 
-    def update(node, values):
+    def remove(node, index):
+        key, child = node.value[index]
+        start, end = key.start_mark.index, child.end_mark.index
+        if isinstance(child, (MappingNode, SequenceNode)) and not child.flow_style:
+            end = len(source[:end].rstrip("\r\n "))
+        if "#" in source[start:end] and not isinstance(child, ScalarNode):
+            raise APIError("config_not_writable")
+        if node.flow_style:
+            if index + 1 < len(node.value):
+                end = node.value[index + 1][0].start_mark.index
+            elif index:
+                start = node.value[index - 1][1].end_mark.index
+            if "#" in source[start:end]:
+                raise APIError("config_not_writable")
+        else:
+            line = source.rfind("\n", 0, start) + 1
+            after = source.find("\n", end)
+            if after != -1 and not source[end:after].strip():
+                start, end = line, after + 1
+        edits.append((start, end, ""))
+
+    def update(node, values, previous=None):
         fields = mapping(node)
         key_nodes = {key.value: key for key, _ in node.value}
         added = []
+        if previous is not None:
+            removed = fields.keys() - values.keys()
+            if removed and (not values or (node.flow_style and len(removed) > 1)):
+                start = node.start_mark.index
+                end = node.end_mark.index
+                if not node.flow_style:
+                    end = max(child.end_mark.index for _, child in node.value)
+                if "#" in source[start:end]:
+                    raise APIError("config_not_writable")
+                edits.append((start, end, encode(values)))
+                return
+            for index, (key, _) in enumerate(node.value):
+                if key.value in removed:
+                    remove(node, index)
         for key, value in values.items():
             child = fields.get(key)
             if child is None:
                 added.append(f"{encode(key)}: {encode(value)}")
+            elif previous is not None and encode(previous[key]) == encode(value):
+                continue
             elif (
                 isinstance(child, MappingNode)
                 and isinstance(value, dict)
-                and mapping(child).keys() <= value.keys()
+                and (previous is not None or mapping(child).keys() <= value.keys())
             ):
-                update(child, value)
+                update(child, value, previous[key] if previous is not None else None)
             else:
                 replace(child, key_nodes[key], value)
         if not added:
@@ -234,11 +273,6 @@ def proposal_source(source, pid, account, changes):
             text = "".join(" " * first_key.column + line + newline for line in added)
             edits.append((start, start, text))
 
-    config = mapping(binding).get("config")
-    if config is None:
-        update(binding, {"config": changes})
-    else:
-        update(config, changes)
     expected = pyyaml.safe_load(source)
     plugins = expected.get("plugins", {})
     if not isinstance(plugins, dict) or not isinstance(plugins.get(pid, {}), dict):
@@ -250,7 +284,15 @@ def proposal_source(source, pid, account, changes):
     )
     if plugins.get(pid, {}).get("enabled") is False:
         raise APIError("config_binding_mismatch", 409)
-    target.setdefault("config", {}).update(changes)
+    config = mapping(binding).get("config")
+    if config is None:
+        update(binding, {"config": changes})
+    else:
+        update(config, changes, target["config"] if exact else None)
+    if exact:
+        target["config"] = changes
+    else:
+        target.setdefault("config", {}).update(changes)
     for start, end, text in sorted(edits, reverse=True):
         source = source[:start] + text + source[end:]
     try:

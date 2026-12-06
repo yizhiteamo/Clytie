@@ -104,7 +104,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             return run(arguments)
         return management_run(arguments)
-    if arguments.command in {"memory", "companion", "boundary", "plugin", "admin", "backup"}:
+    if arguments.command in {
+        "memory",
+        "companion",
+        "boundary",
+        "plugin",
+        "admin",
+        "backup",
+        "webui",
+    }:
         return management_run(arguments)
     if arguments.command == "task" and supervisor_status(resolve_home(arguments.home))["running"]:
         return management_run(arguments)

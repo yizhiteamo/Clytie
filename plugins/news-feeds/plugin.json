@@ -8,7 +8,12 @@
   "requires": {"sdk": ">=0.28,<1.0"},
   "entry": "plugin:Plugin",
   "permissions": ["network.public", "model.invoke"],
-  "dependencies": {"proactive-chat": {"version": ">=0.1,<1", "optional": true}},
+  "dependencies": {
+    "proactive-chat": {
+      "version": ">=0.1,<1", "optional": true,
+      "reason": "把突发新闻和每日简报交给它，在私聊里主动分享。"
+    }
+  },
   "contributes": {
     "schedule": [{"id": "poll", "every": "PT1M", "handler": "on_tick"}],
     "api_routes": [{
@@ -31,18 +36,31 @@
   "config": {
     "type": "object", "additionalProperties": false,
     "properties": {
-      "sources": {"type": "array", "items": {
-        "type": "object", "required": ["id", "type", "url"], "additionalProperties": false,
-        "properties": {
-          "id": {"type": "string", "minLength": 1, "maxLength": 64},
-          "type": {"enum": ["rss", "hackernews", "hf_papers", "github_rising", "arxiv"]},
-          "url": {"type": "string", "minLength": 1, "maxLength": 2048},
-          "major": {"type": "boolean", "default": false}
+      "sources": {
+        "x-ui": {"label": "新闻来源", "help": "用自己的订阅列表替换默认的科技新闻来源。"},
+        "type": "array",
+        "items": {
+          "type": "object", "required": ["id", "type", "url"], "additionalProperties": false,
+          "properties": {
+            "id": {"type": "string", "minLength": 1, "maxLength": 64},
+            "type": {"enum": ["rss", "hackernews", "hf_papers", "github_rising", "arxiv"]},
+            "url": {"type": "string", "minLength": 1, "maxLength": 2048},
+            "major": {"type": "boolean", "default": false}
+          }
         }
-      }},
-      "interests": {"type": "array", "items": {"type": "string", "minLength": 1}},
-      "exclude": {"type": "array", "items": {"type": "string", "minLength": 1}},
-      "github_credential": {"type": "string", "minLength": 1}
+      },
+      "interests": {
+        "x-ui": {"label": "感兴趣的主题", "help": "进一步限定希望留意的新闻主题。"},
+        "type": "array", "items": {"type": "string", "minLength": 1}
+      },
+      "exclude": {
+        "x-ui": {"label": "排除的主题", "help": "按标题和摘要过滤不想看到的内容。"},
+        "type": "array", "items": {"type": "string", "minLength": 1}
+      },
+      "github_credential": {
+        "x-ui": {"label": "GitHub 凭据", "help": "搜索 GitHub 新项目时使用的凭据引用。", "readonly": true},
+        "type": "string", "minLength": 1
+      }
     }
   },
   "data": {"version": 1, "on_uninstall": "keep"}

@@ -721,11 +721,19 @@ class PluginHost(MigrationMixin):
         return getattr(module, class_name), namespace
 
     async def _start(
-        self, companion_id, manifest, *, cls=None, override=None, version_check=True, setting=None
+        self,
+        companion_id,
+        manifest,
+        *,
+        override=None,
+        version_check=True,
+        setting=None,
+        restart_from=None,
     ):
         plugin_id = manifest.id
         self.operations.require(companion_id, plugin_id)
         key = companion_id, plugin_id
+        runtime = None
         path = self.snapshots.state_path(*key)
         status, detail = self._before_load(companion_id, manifest.id)
         if status:
@@ -747,7 +755,10 @@ class PluginHost(MigrationMixin):
                 status, detail = self._load_status(companion_id, manifest)
                 if status:
                     return await self._blocked_start(companion_id, manifest, status, detail)
-            storage = self._storages.setdefault(key, FileStorage(path, self.clock))
+            if restart_from is not None:
+                storage = FileStorage(path, self.clock, staged=True)
+            else:
+                storage = self._storages.setdefault(key, FileStorage(path, self.clock))
             priority = (
                 self.settings.get(companion_id, {})
                 .get("plugins", {})
@@ -767,12 +778,20 @@ class PluginHost(MigrationMixin):
                     **permission_notice(companion_id, plugin_id, permission),
                 )
             self.runtimes[key] = runtime
-            if cls is None:
-                cls, runtime.module_name = self._load_class(manifest)
-            if key in self.unit_configs:
-                layouts = self.unit_configs[key]
+            if restart_from is not None:
+                # A config edit cannot grant permissions or load different plugin code.
+                runtime.granted_permissions = restart_from.granted_permissions
+                runtime.module_name = restart_from.module_name
+                cls = type(restart_from.plugin)
+                layouts = [{"role": None, "config": override}]
             else:
-                layouts = [{"role": None, "config": self._config(companion_id, manifest, override)}]
+                cls, runtime.module_name = self._load_class(manifest)
+                if key in self.unit_configs:
+                    layouts = self.unit_configs[key]
+                else:
+                    layouts = [
+                        {"role": None, "config": self._config(companion_id, manifest, override)}
+                    ]
             for index, layout in enumerate(layouts):
                 unit = runtime if index == 0 else Runtime(companion_id, manifest, storage, priority)
                 unit.granted_permissions = runtime.granted_permissions
@@ -799,9 +818,12 @@ class PluginHost(MigrationMixin):
                     backends["identity"] = self.identities[
                         companion_id, plugin_id, unit.account_ref
                     ]
-                unit.ctx = build_context(
-                    self, unit, self._config(companion_id, manifest, layout["config"]), backends
+                config = (
+                    layout["config"]
+                    if restart_from is not None
+                    else self._config(companion_id, manifest, layout["config"])
                 )
+                unit.ctx = build_context(self, unit, config, backends)
                 unit.plugin = cls()
                 with bind_scene():
                     await timed(unit.plugin.start(unit.ctx), self.clock, 10)
@@ -824,6 +846,9 @@ class PluginHost(MigrationMixin):
                         },
                     )
             self._register_schedules(companion_id, runtime)
+            if restart_from is not None:
+                storage._commit_start()
+                self._storages[key] = storage
             await self.emit(
                 companion_id,
                 "plugin.enabled",
@@ -831,9 +856,9 @@ class PluginHost(MigrationMixin):
             )
             return True
         except (Exception, asyncio.CancelledError) as exc:
-            if key not in self.runtimes:
-                self.runtimes[key] = Runtime(companion_id, manifest, None, manifest.priority)
-            runtime = self.runtimes[key]
+            if runtime is None:
+                runtime = Runtime(companion_id, manifest, None, manifest.priority)
+                self.runtimes[key] = runtime
 
             from clytie.sdk import PluginUnavailable
 
@@ -849,6 +874,8 @@ class PluginHost(MigrationMixin):
                     await runtime.processes.close()
 
             async def cleanup_units():
+                if restart_from is not None and companion_id in self.schedulers:
+                    await self.schedulers[companion_id].remove(plugin_id)
                 for unit in reversed(runtime.units or [runtime]):
                     if unit.plugin is None:
                         if unit.owned_http is not None:
@@ -1415,6 +1442,49 @@ class PluginHost(MigrationMixin):
 
     def companion_state(self, companion_id):
         return CompanionState(companion_id=companion_id, states=self.states.get(companion_id, {}))
+
+    async def apply_config(self, cid, pid, report):
+        """Rebuild one unbound plugin using exactly the validated, saved layers."""
+        key = cid, pid
+        if not report.valid or key in self.unit_configs or not self.is_active(cid, pid):
+            return {"outcome": "rejected"}
+        with self.operations.hold(cid, [pid], "reload"):
+            self.refresh()
+            current = self.runtimes[key]
+            manifest = current.manifest
+            if self.manifests.get(pid) != manifest or not manifest.data.get("hot_reload"):
+                return {"outcome": "rejected"}
+            values = report.plugin_configs[cid]
+            local = values["config"]["plugins"][pid]
+            if not local.get("enabled") or self._before_load(cid, pid)[0]:
+                return {"outcome": "rejected"}
+            new_config = values["plugins"][pid]
+            previous_config = current.ctx.config
+            await self._stop(cid, pid, "reconfigure")
+            # stop() can save work completed since the last tick. Each start reads
+            # that checkpoint and commits its own storage only after assembly.
+            states = self.states.setdefault(cid, {})
+            previous_state = json_copy(states.get(pid))
+            if not await self._start(
+                cid, manifest, override=new_config, version_check=False, restart_from=current
+            ):
+                if previous_state is None:
+                    states.pop(pid, None)
+                else:
+                    states[pid] = previous_state
+                await self._start(
+                    cid,
+                    manifest,
+                    override=previous_config,
+                    version_check=False,
+                    restart_from=current,
+                )
+                return {"outcome": "rejected"}
+            self.settings[cid]["plugins"][pid]["config"] = thaw(local.get("config", {}))
+            self.settings[cid]["instance"][pid] = thaw(
+                report.instance.get("plugins", {}).get(pid, {})
+            )
+            return {"outcome": "applied"}
 
     async def reconfigure(self, companion_id, plugin_id, config=None):
         try:

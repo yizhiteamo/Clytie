@@ -34,6 +34,16 @@ uv run --no-sync python scripts/build_catalog.py --check
 
 SDK 规格见 [sdk-spec.md](docs/architecture/sdk-spec.md)，配置格式见 [config-spec.md](docs/architecture/config-spec.md)。插件作者可使用 `clytie.sdk.testing` 中的假实现、`MockClock` 和 `assert_*_contract` 函数；完整样例见 [fake-model](plugins/fake-model/README.md) 与 [fake-channel](plugins/fake-channel/README.md)。
 
+## 打开本机管理页面
+
+1. 启动守护进程。它已经运行时跳过这一步。
+2. 首次使用时，在同一实例下运行 `clytie admin set-password` 设置管理口令。
+3. 运行 `clytie webui open`，用管理口令登录。也可以双击 Windows 的 `scripts/open-webui.cmd`，或在 Linux 上运行 `sh scripts/open-webui.sh`。
+
+在源码环境中，可以把命令开头的 `clytie` 换成 `uv run --no-sync python -m clytie`。指定实例时用 `clytie webui open --home <实例目录>`。守护进程没有运行时，命令提示先启动并返回退出码 3。
+
+网页只在本机开放。关闭浏览器不会停止伴侣。离开共用电脑时请点“退出”。总览可以查看状态和告示牌，在“插件与配置”里可以核对修改并保存。“她的作品”暂时只显示空页。
+
 ## 开发约定
 
 ### 命令行使用须知
@@ -70,7 +80,7 @@ SDK 契约与四层配置见 [A1 实现说明](docs/implementation/a1.md)。A2 �
 
 持久记忆、账本、边界流程与调度、守护进程、本机管理 API 和 CLI 已在 `main` 实现；A4.3 的完整备份、恢复及维护能力属于未合并候选，尚未完成最终验收。官方插件同进程运行，ctx 是能力接口裁剪，不能作为运行任意不可信 Python 代码的安全沙箱。
 
-WebUI、看图与形象识别尚不在当前交付范围；单独记忆包的资产导入继续预留。
+单独记忆包的资产导入继续预留。
 
 ## 许可证
 
