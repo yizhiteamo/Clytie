@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+import jsonschema
 import pytest
 
 from clytie.sdk import CancelToken
@@ -41,7 +42,7 @@ class HTTP:
         return item
 
 
-async def run(name, args, *replies, local_tz=timezone.utc):
+async def run(name, args, *replies, local_tz=timezone.utc, effort=None):
     plugin = load_plugin()
     http = HTTP(replies)
 
@@ -55,6 +56,8 @@ async def run(name, args, *replies, local_tz=timezone.utc):
         credentials=SimpleNamespace(read=credential),
         clock=MockClock(datetime(2026, 1, 4, 16, tzinfo=timezone.utc), local_tz=local_tz),
     )
+    if effort is not None:
+        ctx.config["reasoning_effort"] = effort
     await plugin.start(ctx)
     tool = plugin.create_read() if name == "read_url" else plugin.create_search()
     inv = sample_invocation()
@@ -174,6 +177,51 @@ async def test_search_citations_verify_dates_and_ignore_dates_in_model_text(rece
     assert all(o["timeout_s"] == 5 and o["max_bytes"] == 512 * 1024 for _, _, o in calls[1:])
     assert all("Authorization" not in o["headers"] for _, _, o in calls[1:])
     assert "fictional-marker" not in result.model_dump_json()
+
+
+def test_search_description_and_effort_config():
+    manifest = json.loads((Path(__file__).resolve().parents[1] / "plugin.json").read_text("utf-8"))
+    search = next(t for t in manifest["contributes"]["tools"] if t["name"] == "search_web")
+    assert search["description"] == "搜索公开资料，返回来源与摘要。"
+    schema = manifest["config"]
+    assert schema["properties"]["reasoning_effort"]["x-ui"] == {
+        "label": "搜索推理强度",
+        "help": "搜索时模型的推理强度，越低越快、越省；不填用模型默认值",
+    }
+    config = {"model": "fictional", "credential": "search_key"}
+    jsonschema.validate(config, schema)
+    for value in ("a", "low", "a" * 16):
+        jsonschema.validate({**config, "reasoning_effort": value}, schema)
+    for value in ("", "Low", "a b", "low\n", "a" * 17, 1, None):
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate({**config, "reasoning_effort": value}, schema)
+
+
+@pytest.mark.parametrize("effort", [None, "low"])
+async def test_search_responses_body_with_optional_effort(effort):
+    result, calls = await run(
+        "search_web", {"query": "fictional"}, citations(), response(), response(), effort=effort
+    )
+    assert result.status == "ok"
+    expected = {
+        "model": "fictional",
+        "tools": [{"type": "web_search"}],
+        "tool_choice": "required",
+        "input": "Search for 'fictional'. Return a short summary with an inline citation for each source.",
+        "store": False,
+    }
+    if effort is not None:
+        expected["reasoning"] = {"effort": effort}
+    assert json.loads(calls[0][2]["body"]) == expected
+
+
+async def test_search_rejected_effort_is_not_retried():
+    result, calls = await run(
+        "search_web", {"query": "fictional"}, response(status=400), effort="fictional"
+    )
+    assert len(calls) == 1
+    assert json.loads(calls[0][2]["body"])["reasoning"] == {"effort": "fictional"}
+    assert result.status == "error" and result.error.code == "http_400"
 
 
 async def test_search_all_dates_excluded():

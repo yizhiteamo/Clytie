@@ -45,6 +45,14 @@ async def test_reply_prefix_order_switch_and_stability(tmp_path, scene):
             await finish(agent)
     default, enabled, disabled = fixed
     assert enabled == default
+    wording = (
+        "有几分把握就说几分：先说查到的、看到的；没准信的地方用平常话顺口带一句，"
+        "换着说法，不用每次单独强调；闲聊和玩梗时不必加保留。"
+    )
+    lines = default.splitlines()
+    previous = next(i for i, line in enumerate(lines) if line.startswith("对方说的事你不熟"))
+    assert lines[previous + 1] == wording
+    assert wording not in disabled
     assert default.startswith(RULES + "\n" + SPEECH_STYLE + "\n")
     if scene == "public_group":
         assert SPEECH_STYLE + "\n" + RELATIONSHIP in default
