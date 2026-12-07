@@ -1,6 +1,7 @@
 """主动私聊插件。只提交内部话题，实际交付由本体负责。"""
 
 import asyncio
+from datetime import datetime
 from pathlib import Path
 
 from .news import News
@@ -14,6 +15,7 @@ PANEL_LABELS = {
     "long_silence": "久未聊天",
     "news_breaking": "新闻",
     "fresh": "新鲜事",
+    "whim": "想起来就说",
 }
 
 
@@ -165,6 +167,10 @@ class Plugin:
                 "good_morning": "你刚起床，可以和主人说早安。",
                 "long_silence": "你和主人有一阵子没说话了。想聊就聊，可以分享点什么，也可以画张图。",
                 "festival": "",
+                "whim": (
+                    "想起什么就可以找主人聊聊。比如你最近画的画、发的动态，你们之前聊过的事，"
+                    "或者你自己正在想的事。想说就说，没什么想说的就不说，不用硬找话题。"
+                ),
             }[opening.reason]
         if opening.festivals:
             topic += "今天是" + "、".join(opening.festivals) + "。"
@@ -179,14 +185,14 @@ class Plugin:
             now = self.ctx.clock.now()
             s = self.schedule.state
             retired = await self.news.retire(now)
-            new_day = self.schedule.refresh(now)
+            schedule_changed = self.schedule.refresh(now)
             stale_submission = s.submitting is not None
             self.schedule.abandon_submission(now)
             changed = await self.reconcile(now)
             panel_changed = self.schedule.update_brief_panel(now)
             opening = self.schedule.next_topic(now)
             if opening is None:
-                if new_day or changed or stale_submission or retired or panel_changed:
+                if schedule_changed or changed or stale_submission or retired or panel_changed:
                     await self.save()
                 return
             # 在提交前记下这次机会。即使进程在提交与得到 trace 之间退出，也不会重放。
@@ -206,6 +212,7 @@ class Plugin:
             except ValueError:
                 self.error = "invalid_conversation"
             else:
+                self.schedule.submission_result(submission.status, self.ctx.clock.now())
                 if submission.status == "accepted":
                     self.schedule.attempt(opening, submission.trace_id, now)
                     if opening.reason == "news_brief":
@@ -219,12 +226,22 @@ class Plugin:
             data = {"items": [], "bands": [], "quotas": []}
             if plan is not None:
                 now = self.ctx.clock.now()
-                new_day = plan.refresh(now)
-                if plan.update_brief_panel(now) or new_day:
+                schedule_changed = plan.refresh(now)
+                if plan.update_brief_panel(now) or schedule_changed:
                     await self.save()
-                slots = plan.state.opening_panel
+                slots = [
+                    {
+                        "at": datetime.fromtimestamp(slot["at"], plan.tz).strftime("%H:%M"),
+                        "kind": "whim",
+                        "state": {"expired": "skipped", "pending": "planned"}.get(
+                            slot["state"], slot["state"]
+                        ),
+                    }
+                    for slot in plan.state.whim_slots
+                ]
                 if plan.state.brief_panel:
-                    slots = [plan.state.brief_panel, *slots[-29:]]
+                    slots.append(plan.state.brief_panel)
+                slots.extend(plan.state.opening_panel[-(30 - len(slots)) :])
                 data["items"] = [
                     {
                         "at": slot["at"],
@@ -245,6 +262,8 @@ class Plugin:
             if plan is not None and plan.refresh(now):
                 await self.save()
             state = plan.state if plan else None
+            whims = state.whim_slots if state else []
+            next_whim = next((slot for slot in whims if slot["state"] == "planned"), None)
             return {
                 "status": 200,
                 "json": {
@@ -252,6 +271,14 @@ class Plugin:
                     "attempts_today": state.attempts if state else 0,
                     "declines_today": state.declines if state else 0,
                     "unanswered": state.unanswered if state else 0,
+                    "whim_today": len(whims),
+                    "whim_used_today": sum(
+                        slot["state"] in {"pending", "done", "skipped"} for slot in whims
+                    ),
+                    "whim_reduced": state.whim_reduced if state else False,
+                    "next_whim_at": datetime.fromtimestamp(next_whim["at"], plan.tz).isoformat()
+                    if next_whim
+                    else None,
                     "breaking_today": state.breaking_today if state else 0,
                     "brief_sent_today": state.brief_sent_today if state else False,
                     "waiting_for_daylight": plan.waiting_for_daylight(now) if state else 0,

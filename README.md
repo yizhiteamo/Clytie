@@ -12,6 +12,8 @@ Clytie 是可复用的 AI 伴侣框架：本体提供事件、账本、记忆、
 
 伴侣可以把自己发布的公开动态分享到指定的登记群。默认只分享带漫画的动态。配置见 [social-feed 使用说明](plugins/social-feed/README.md)。
 
+即使白天经常聊天，伴侣也可以想起什么就主动找主人聊聊。`proactive-chat` 默认每天在双方醒着时随机安排 5 次机会。正在聊天时会顺延，伴侣也可以决定不说。配置见 [主动私聊使用说明](plugins/proactive-chat/README.md)。
+
 画图、漫画等委托接单后在后台继续，同一会话可以继续聊天。在伴侣配置中，`agent.max_concurrent_chats` 控制同时处理的对话数（默认 3），`tasks.max_concurrent` 控制同时执行的委托数（默认 2）。
 
 ## 安装与离线验证
