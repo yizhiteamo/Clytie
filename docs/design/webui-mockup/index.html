@@ -302,6 +302,23 @@ button.rnode{cursor:pointer}button.rnode:hover::before{background:rgba(246,225,2
 .rel-fold[open] > summary .caret{transform:rotate(90deg)}
 .rel-fold > summary:focus-visible{outline:2px dashed var(--indigo);outline-offset:4px}
 .rel-fold .rmap{border-top:0;margin-top:4px;padding-top:4px}
+.she{font-family:var(--sans);font-weight:500;font-size:12px;line-height:20px;padding:0 9px;border-radius:9px;border:0;background:var(--leaf-wash);color:#2C4D28;cursor:pointer}
+.she:hover{background:rgba(110,154,98,.42)}
+.she:focus-visible{outline:2px dashed var(--indigo);outline-offset:2px}
+.self-intro{margin:2px 0 10px;font-size:13.5px;color:var(--ink-2)}
+.self-wrap{overflow-x:auto}
+.self-tbl{width:100%;border-collapse:collapse;font-size:14.5px}
+.self-tbl th{text-align:left;font-weight:500;font-size:12.5px;color:var(--muted);padding:4px 8px;border-bottom:1.5px dashed rgba(86,64,45,.3);white-space:nowrap}
+.self-tbl td{padding:4px 8px;height:48px;vertical-align:middle;border-bottom:1px dashed rgba(86,64,45,.16)}
+.self-tbl td.nm{font-weight:500}
+.self-tbl td.cv{color:var(--ink-2);white-space:nowrap}
+.self-tbl tr.on td.nm{color:#2C4D28}
+.self-tbl tr.flash td{background:rgba(215,166,74,.28);transition:background .6s}
+.self-tbl .rng{display:flex;align-items:center;gap:6px;white-space:nowrap}
+.self-tbl .rng .field{min-height:36px;padding:4px 8px;width:5.2em}
+.self-tbl .rng .field[type=time]{width:7.4em}
+.self-tbl input[type=checkbox]{width:20px;height:20px;accent-color:#3F6B3A;cursor:pointer;vertical-align:middle}
+.self-tbl tr.changed td:first-child{box-shadow:inset 3px 0 0 var(--ochre)}
 .mini{font-size:13px;padding:1px 10px;border-radius:10px;border:1.5px solid rgba(86,64,45,.3);background:rgba(255,250,236,.8);color:var(--ink-2)}
 .mini.need{border-color:rgba(58,40,27,.7)}.mini.hint{border-style:dashed;border-color:rgba(138,94,18,.6)}.mini.core{border-style:dotted}
 .rnode{padding:6px 10px}
@@ -765,6 +782,47 @@ const saved = {min_daily:1, max_daily:5, chances:3, start:'10:00', end:'23:00', 
 let cur = {...saved};
 let justSaved = false;
 const LIMIT = {min_daily:[0,3], max_daily:[1,10], chances:[0,6]};
+// 让她自己调整：只有插件标了 x-companion 的项才出现在这里（假数据）
+const SELF = [
+  {k:'comic', label:'每周小剧场日', unit:'天', lo:0, hi:7},
+  {k:'min_daily', label:'每天至少', unit:'条', lo:0, hi:3},
+  {k:'chances', label:'"想发就发"的机会', unit:'次', lo:0, hi:6},
+  {k:'start', label:'活跃时间 · 开始', time:true},
+  {k:'end', label:'活跃时间 · 结束', time:true},
+];
+const clone = o => JSON.parse(JSON.stringify(o));
+let savedRules = {comic:{min:1, max:4, ask:false}, start:{min:'09:00', max:'11:00', ask:true}};
+let rules = clone(savedRules);
+let selfOpen = false, flashKey = null;
+const ruleDirty = () => SELF.filter(s => JSON.stringify(rules[s.k]) !== JSON.stringify(savedRules[s.k])).length;
+function she(k, prefix = ''){
+  const r = rules[k]; if (!r) return '';
+  const s = SELF.find(x => x.k === k);
+  const rng = s.time ? '' : ` ${r.min}–${r.max}`;
+  return `<button class="she" type="button" data-she="${k}" title="在下面的「让她自己调整」里设置">${prefix}她可调${rng}${r.ask ? ' · 先问' : ''}</button>`;
+}
+function selfFold(){
+  const open = SELF.filter(s => rules[s.k]).length;
+  const rows = SELF.map(s => {
+    const r = rules[s.k];
+    const now = s.time ? cur[s.k] : `${cur[s.k]} ${s.unit}`;
+    const inp = (side, v) => s.time
+      ? `<input class="field" type="time" data-rule="${s.k}:${side}" value="${v}" aria-label="${s.label} ${side==='min'?'最早':'最晚'}">`
+      : `<input class="field" type="number" min="${s.lo}" max="${s.hi}" data-rule="${s.k}:${side}" value="${v}" aria-label="${s.label} ${side==='min'?'最小':'最大'}">`;
+    return `<tr class="${r ? 'on' : ''}${flashKey === s.k ? ' flash' : ''}${JSON.stringify(r) !== JSON.stringify(savedRules[s.k]) ? ' changed' : ''}" id="self-${s.k}">
+      <td class="nm">${s.label}</td><td class="cv">${now}</td>
+      <td><input type="checkbox" data-rule="${s.k}:on" ${r ? 'checked' : ''} aria-label="让她自己调整：${s.label}"></td>
+      <td>${r ? `<span class="rng">${inp('min', r.min)}<span aria-hidden="true">–</span>${inp('max', r.max)}${s.time ? '' : ' ' + s.unit}</span>` : ''}</td>
+      <td>${r ? `<input type="checkbox" data-rule="${s.k}:ask" ${r.ask ? 'checked' : ''} aria-label="改之前先问我：${s.label}">` : ''}</td></tr>`;
+  }).join('');
+  return `<details class="rel-fold" id="self-fold"${selfOpen ? ' open' : ''}>
+    <summary><span class="caret" aria-hidden="true">▶</span><b style="font-family:var(--hand);font-size:18px">让她自己调整</b>
+      <span class="small muted">· 可以开放 ${SELF.length} 项 · 已开放 ${open} 项</span></summary>
+    <p class="self-intro">勾上的项，她可以在范围内自己改，改完会告诉你；勾了"先问我"的，她会先在私聊里问你。每天次数和间隔在总览的"她能自己调整"里查看。</p>
+    <div class="self-wrap"><table class="self-tbl">
+      <thead><tr><th>项目</th><th>现在</th><th>让她调</th><th>范围</th><th>先问我</th></tr></thead>
+      <tbody>${rows}</tbody></table></div></details>`;
+}
 
 function problems(){
   const p = {};
@@ -775,7 +833,7 @@ function problems(){
 function stepper(key, label, hint){
   const bad = problems()[key];
   return `<div class="fld${cur[key]!==saved[key]?' dirty':''}${bad?' bad':''}">
-    <span class="lab" id="lab-${key}">${label}</span>
+    <span class="lab" id="lab-${key}">${label}${she(key)}</span>
     <div class="stepper" role="group" aria-labelledby="lab-${key}">
       <button class="btn" type="button" data-step="${key}:-1" aria-label="减少">−</button>
       <output aria-live="polite">${cur[key]}</output>
@@ -796,13 +854,13 @@ function feedForm(){
     ${stepper('chances','"想发就发"的机会','每天随机几个时间点，发不发由她决定。')}
   </div></fieldset>
   <fieldset class="fs"><legend>什么时候发</legend><div class="fs-grid">
-    <div class="fld${dirtyTime?' dirty':''}${bad.end?' bad':''}"><span class="lab">活跃时间</span>
+    <div class="fld${dirtyTime?' dirty':''}${bad.end?' bad':''}"><span class="lab">活跃时间${she('start','开始：')}${she('end','结束：')}</span>
       <div style="display:flex;align-items:center;gap:8px">
         <label style="flex:1"><span class="sr">开始</span><input class="field" type="time" data-time="start" value="${cur.start}"></label><span aria-hidden="true">—</span>
         <label style="flex:1"><span class="sr">结束</span><input class="field" type="time" data-time="end" value="${cur.end}"></label></div>
       <span class="key">active_hours</span>
       ${bad.end ? `<span class="err">${bad.end}</span>` : '<span class="hint">睡眠作息上线后，改成跟着她的作息走。</span>'}</div>
-    <div class="fld${cur.comic!==saved.comic?' dirty':''}"><label class="lab" for="comic-days">每周小剧场日：<span style="color:var(--rose);font-size:26px">${cur.comic}</span> 天</label>
+    <div class="fld${cur.comic!==saved.comic?' dirty':''}"><label class="lab" for="comic-days">每周小剧场日：<span style="color:var(--rose);font-size:26px">${cur.comic}</span> 天${she('comic')}</label>
       <input id="comic-days" type="range" min="0" max="7" value="${cur.comic}" style="accent-color:var(--rose);min-height:44px">
       <div class="week" aria-hidden="true">${week}</div>
       <span class="key">comic_days_per_week · 0–7</span>
@@ -810,7 +868,7 @@ function feedForm(){
   </div></fieldset>`;
 }
 function saveBar(){
-  const dirty = Object.keys(saved).filter(k => cur[k] !== saved[k]).length;
+  const dirty = Object.keys(saved).filter(k => cur[k] !== saved[k]).length + ruleDirty();
   const bad = Object.keys(problems()).length;
   let msg, cls = '';
   if (bad) msg = `<span class="err">有 ${bad} 处要改一下，改好才能保存。</span>`;
@@ -864,12 +922,12 @@ function renderDetail(){
       <div class="perm-row">${p.perms.length ? p.perms.map(([t, s]) => `<span class="stamp ${s==='ok'?'s-leaf':'s-rose'}">${s==='ok'?'✓ ':'待确认 · '}${t}</span>`).join('') : '<span class="small muted">不需要任何权限</span>'}</div></div>
     <div class="gives">${ico('gift','style="color:var(--ochre);margin-top:2px"')}<span>${p.gives}</span></div>
     ${picked === 'social-feed'
-      ? `<form id="pd-form" onsubmit="return false">${feedForm()}</form><div id="pd-bar">${saveBar()}</div>`
+      ? `<form id="pd-form" onsubmit="return false">${feedForm()}</form><div id="pd-self">${selfFold()}</div><div id="pd-bar">${saveBar()}</div>`
       : `<p class="muted" style="margin-top:24px;padding-top:18px;border-top:1.5px dashed rgba(86,64,45,.3)">样稿中只画了 social-feed 的配置。正式页面会按每个插件声明的配置格式，自动生成同样的表单。</p>`}
     ${relMap(p)}`;
   $('#rel-fold').addEventListener('toggle', e => { relOpen = e.target.open; if (relOpen) requestAnimationFrame(drawLines); });
 }
-function rerenderForm(){ $('#pd-form').innerHTML = feedForm(); $('#pd-bar').innerHTML = saveBar(); }
+function rerenderForm(){ $('#pd-form').innerHTML = feedForm(); $('#pd-self').innerHTML = selfFold(); $('#pd-bar').innerHTML = saveBar(); }
 function renderPlugins(){ renderList(); renderDetail(); requestAnimationFrame(drawLines); }
 $('#pl-search').addEventListener('input', e => { query = e.target.value.trim(); renderList(); });
 $('#pl-related').addEventListener('click', () => { relOnly = !relOnly; renderList(); });
@@ -880,8 +938,12 @@ $('#pd').addEventListener('click', e => {
     cur[k] = Math.min(hi, Math.max(lo, cur[k] + Number(d))); justSaved = false; rerenderForm(); return; }
   const g = e.target.closest('[data-goto]');
   if (g) { picked = g.dataset.goto; renderPlugins(); $('#pd').scrollIntoView({block:'start'}); return; }
-  if (e.target.id === 'pd-save') { Object.assign(saved, cur); justSaved = true; rerenderForm(); }
-  if (e.target.id === 'pd-reset') { cur = {...saved}; justSaved = false; rerenderForm(); }
+  const sh = e.target.closest('[data-she]');
+  if (sh) { selfOpen = true; flashKey = sh.dataset.she; rerenderForm();
+    $('#self-' + flashKey).scrollIntoView({block:'center', behavior:'smooth'});
+    setTimeout(() => { flashKey = null; const r = $('.self-tbl tr.flash'); if (r) r.classList.remove('flash'); }, 1600); return; }
+  if (e.target.id === 'pd-save') { Object.assign(saved, cur); savedRules = clone(rules); justSaved = true; rerenderForm(); }
+  if (e.target.id === 'pd-reset') { cur = {...saved}; rules = clone(savedRules); justSaved = false; rerenderForm(); }
 });
 $('#pd').addEventListener('input', e => {
   if (e.target.id === 'comic-days') { cur.comic = Number(e.target.value); justSaved = false;
@@ -898,7 +960,16 @@ $('#pd').addEventListener('change', e => {
     return;
   }
   if (e.target.dataset.time) { cur[e.target.dataset.time] = e.target.value; justSaved = false; rerenderForm(); }
+  if (e.target.dataset.rule) {
+    const [k, f] = e.target.dataset.rule.split(':'); const s = SELF.find(x => x.k === k);
+    if (f === 'on') rules[k] = e.target.checked ? (s.time ? {min:'00:00', max:'23:59', ask:false} : {min:s.lo, max:s.hi, ask:false}) : undefined;
+    else if (f === 'ask') rules[k].ask = e.target.checked;
+    else { let v = s.time ? e.target.value : Math.min(s.hi, Math.max(s.lo, Number(e.target.value))); rules[k][f] = v; }
+    if (!rules[k]) delete rules[k];
+    justSaved = false; rerenderForm();
+  }
 });
+$('#pd').addEventListener('toggle', e => { if (e.target.id === 'self-fold') selfOpen = e.target.open; }, true);
 
 document.querySelectorAll('[data-tab]').forEach(t => t.addEventListener('click', () => {
   document.querySelectorAll('[data-tab]').forEach(x => x.setAttribute('aria-selected', x===t));

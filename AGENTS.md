@@ -175,7 +175,7 @@ Codex 向用户报告进度时固定为四项，每项一两句，总共不超�
 | `docs/architecture/api-spec.md` | A4.2 本机 API、登录、审计、CLI、后台运行与插件路由 |
 | `docs/architecture/supervisor-spec.md` | A4.1 守护进程：健康、重启、通知、安全停止、全部静默 |
 | `docs/design/supervisor.md` | 守护进程 |
-| `docs/architecture/self-config-spec.md` | B20 她自己调整习惯：`core_adjust_setting`、Schema 的 `x-companion`（SDK 0.35）、伴侣配置的 `self_config`、次数和间隔、修改记录和改回 |
+| `docs/architecture/self-config-spec.md` | B20 她自己调整习惯：`core_adjust_setting`、Schema 的 `x-companion`（SDK 0.35）、伴侣配置的 `self_config`、次数和间隔、修改记录和改回；B20b 在插件配置页集中设置 |
 | `docs/architecture/webui-spec.md` | U1 WebUI 精简版：页面服务、总览和告示牌、插件与配置、改配置服务、她的作品、插件面板和 `x-ui`（SDK 0.34）、视觉标准；U1c 模型页、`x-ui.model`（SDK 0.37）、轻量判断单独选模型 |
 | `docs/design/webui-mockup/index.html` | U1 界面样稿（虚构数据），WebUI 的视觉标准 |
 | `docs/design/webui.md` | WebUI |
