@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta
 from uuid import uuid4
 
+from clytie.config.permissions import missing_upload_notice, permission_notice
 from clytie.plugin_host.snapshots import identifier
 
 from .common import read, write
@@ -57,6 +58,13 @@ def _item(record, level):
         else:
             action = {"type": "cli", "command": "clytie supervisor status"}
     text = " · ".join(part for part in (cid, detail, LABELS[kind]) if part)
+    if kind == "plugin_permission_pending":
+        if record["key"].split(":")[3:] == ["undeclared"]:
+            text = missing_upload_notice(cid, detail)["message"]
+            if level == "act":
+                action = {"type": "cli", "command": "clytie status"}
+        elif record.get("audio_pending"):
+            text = permission_notice(cid, detail, "audio.upload")["message"]
     if kind == "setting_adjusted":
         text = f"{cid} · {record.get('summary', LABELS[kind])}"
     if record.get("resolved"):
@@ -143,12 +151,21 @@ class Board:
         self._sync(self._select(PROBLEMS | {"undelivered"}), keys)
 
     def permissions(self, notices):
-        keys = {
-            f"plugin_permission_pending:{n['companion_id']}:{n['plugin_id']}"
-            for n in notices
-            if n["code"] == "plugin_permission_pending"
-        }
+        keys = set()
+        audio = set()
+        for notice in notices:
+            if notice["code"] not in {"plugin_permission_pending", "audio_upload_undeclared"}:
+                continue
+            key = f"plugin_permission_pending:{notice['companion_id']}:{notice['plugin_id']}"
+            if notice["code"] == "plugin_permission_pending":
+                keys.add(key)
+                if notice["permission"] == "audio.upload":
+                    audio.add(key)
+            else:
+                keys.add(key + ":undeclared")
         self._sync(self._select({"plugin_permission_pending"}), keys)
+        for key in keys:
+            self.active[key]["audio_pending"] = key in audio
 
     def unsaved(self, companions):
         self._sync(

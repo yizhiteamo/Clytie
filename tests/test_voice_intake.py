@@ -58,6 +58,7 @@ def setup_audio(agent, channel, monkeypatch, fetch, transcribe, *, active=True):
 
     monkeypatch.setattr(agent.host, "invoke", call)
     monkeypatch.setattr(agent.host, "is_active", enabled)
+    monkeypatch.setattr(agent.host, "allows_transcription", lambda cid, pid: True)
 
 
 async def make_voice(tmp_path, **audio):

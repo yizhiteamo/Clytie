@@ -240,6 +240,25 @@
       "version": "0.2.0"
     },
     {
+      "category": "model",
+      "conflicts": [],
+      "dependencies": {},
+      "id": "openai-transcribe",
+      "name": "云端语音转写",
+      "permissions": [
+        "network",
+        "audio.upload"
+      ],
+      "release_notes": null,
+      "signature": null,
+      "source": {
+        "kind": "official",
+        "url": null
+      },
+      "summary": "把语音、她的名字和转写提示词交给转写服务商，取得文字。",
+      "version": "0.1.0"
+    },
+    {
       "category": "behavior",
       "conflicts": [],
       "dependencies": {},

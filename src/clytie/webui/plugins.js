@@ -8,6 +8,7 @@ const permissions = {
   "memory.write":"写入或修订记忆", "message.proactive":"主动发起消息", "message.react":"表情回应",
   peer:"使用伴侣通道", "model.invoke":"调用模型", network:"访问网络", "network.public":"只访问公网",
   "assets.write":"写入资产库", "appearance.read":"读取自己的形象资料", "media.inbound.read":"读取聊天中的图片",
+  "audio.upload":"把语音、她的名字和转写提示词发给转写服务商",
   subprocess:"启动子进程", gpu:"使用 GPU", "feed.submit":"提交动态",
 };
 const kinds = {required:["need","必须"], optional:["optional","可选"], proactive:["hint","可以让她用"], core:["core","经由本体"]};

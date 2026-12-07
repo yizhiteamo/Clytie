@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "id": "openai-transcribe",
+  "name": "云端语音转写",
+  "summary": "把语音、她的名字和转写提示词交给转写服务商，取得文字。",
+  "category": "model",
+  "version": "0.1.0",
+  "requires": {"sdk": ">=0.36,<1.0"},
+  "dependencies": {},
+  "conflicts": [],
+  "entry": "plugin:Plugin",
+  "priority": 100,
+  "contributes": {"transcriber": {"factory": "create_transcriber"}},
+  "permissions": ["network", "audio.upload"],
+  "config": {
+    "type": "object",
+    "properties": {
+      "base_url": {
+        "x-ui": {"label": "服务地址", "help": "填写可信转写服务商的接口根地址。语音和凭据会发往这里。"},
+        "type": "string", "minLength": 1, "default": "https://api.openai.com/v1"
+      },
+      "model": {
+        "x-ui": {"label": "转写模型", "help": "填写服务商的转写模型名，推荐 gpt-transcribe。"},
+        "type": "string", "minLength": 1, "default": "gpt-transcribe"
+      },
+      "api_key_ref": {
+        "x-ui": {"label": "转写凭据", "help": "填写实例中已授权本插件读取的凭据引用名。", "readonly": true},
+        "type": "string", "minLength": 1
+      },
+      "zh_variant": {
+        "x-ui": {"label": "中文变体", "help": "语音语言设为 zh 时使用的中文变体。"},
+        "type": "string", "enum": ["zh-cn", "zh-tw", "zh-hk"], "default": "zh-cn"
+      }
+    },
+    "required": ["api_key_ref"],
+    "additionalProperties": false
+  },
+  "data": {"version": 1, "on_uninstall": "keep"},
+  "failure_default": {}
+}

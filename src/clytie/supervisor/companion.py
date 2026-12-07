@@ -144,10 +144,10 @@ class Companion:
         )
         self.report = report
         for notice in report.dialogue_notices:
-            if (
-                notice["companion_id"] == self.cid
-                and notice["code"] == "tool_scope_role_unavailable"
-            ):
+            if notice["companion_id"] == self.cid and notice["code"] in {
+                "tool_scope_role_unavailable",
+                "audio_upload_undeclared",
+            }:
                 self.log.warning(notice["code"], **notice)
         self.config = thaw(report.instance.get("supervisor", {}))
         config = thaw(report.plugin_configs[self.cid]["config"])
