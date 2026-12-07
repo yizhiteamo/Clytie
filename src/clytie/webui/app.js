@@ -81,9 +81,9 @@ async function switchTo(cid) {
   }
   choose(cid);
 }
-async function showPlugin(cid, id) {
+async function showPlugin(cid, id, pointer) {
   await switchTo(cid);
-  target = id;
+  target = {id, pointer};
   location.hash = "plugins";
 }
 async function command(cid, op, data = {}) {

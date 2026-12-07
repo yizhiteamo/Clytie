@@ -493,7 +493,7 @@ class Tab:
         assert not small, (page, width, small)
         mode = os.getenv("CLYTIE_WEBUI_SCREENSHOTS")
         habits = mode in {"b20", "b20b"}
-        if not mode or ((habits or milestone) and milestone != mode):
+        if not mode or milestone != (mode if habits else None):
             return
         if mode == "u1b" and page not in {
             "feed",
