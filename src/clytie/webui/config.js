@@ -343,7 +343,14 @@ export function configEditor(context, plugin, data, reload, outcome) {
         if (nodes.has(key) || (key.startsWith(prefix) && nodes.get(key.slice(prefix.length))?.adjustment)) errors.set(key, reason);
         else messages.push(key + " " + reason);
       }
-      if (err.result?.path) errors.set(errorKey(err.result.path), reasons[err.result.reason] || err.message);
+      if (err.result?.path) {
+        const {path, reason} = err.result;
+        const rangeError = ranges.has(path) && (
+          (err.code === "config_invalid" && issues.some(issue => errorKey(issue.pointer) === prefix + path)) ||
+          (err.code === "config_not_editable" && !Object.hasOwn(err.result, "reason"))
+        );
+        errors.set(rangeError ? prefix + path : errorKey(path), reasons[reason] || err.message);
+      }
       feedback.textContent = [err.message, ...messages].join(" ");
       const invalidRule = [...errors].find(([key, message]) => key.startsWith(prefix) && message);
       if (invalidRule) card.reveal(invalidRule[0].slice(prefix.length));

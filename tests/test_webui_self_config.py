@@ -11,7 +11,7 @@ from clytie.api.server import Server
 from clytie.sdk.testing import MockClock
 from clytie.supervisor.common import Audit
 
-from .test_webui_browser import NOW, FictionalAPI, browser, earlier
+from .test_webui_browser import CID, NOW, FictionalAPI, browser, earlier
 
 PLUGIN = "example-writer"
 PREFIX = f"self_config.allow.{PLUGIN}."
@@ -27,7 +27,7 @@ class HabitsAPI(FictionalAPI):
         self.rule = None
         self.plan = None
         self.status_note = RESTART
-        self.invalid = False
+        self.plan_error = None
         self.values = {"days": 4, "pause": [2, 3], "mode": "随心", "quiet": True, "limit": 3}
         self.adjustable = {
             "/days": dict(kind="integer", label="每周天数", range=dict(min=0, max=7)),
@@ -125,18 +125,8 @@ class HabitsAPI(FictionalAPI):
         if route.endswith("/config/plugins/<pid>/plan"):
             assert params["actor"] == "webui" and params["pid"] == PLUGIN
             self.plan = data
-            if self.invalid:
-                raise APIError(
-                    "config_invalid",
-                    result={
-                        "errors": [
-                            dict(
-                                pointer="/self_config/allow/example-writer/~1hours~1from",
-                                code="config_invalid",
-                            )
-                        ]
-                    },
-                )
+            if self.plan_error:
+                raise self.plan_error
             changes = [
                 dict(
                     path=k,
@@ -181,6 +171,19 @@ async def jump(tab, selector, label):
     )
 
 
+async def check_range_error(tab):
+    await tab.click(".self-fold summary")
+    await tab.until("!q('.self-fold').open")
+    await tab.click(".savebar .primary")
+    await tab.until("!q('.config').inert && q('.savebar .primary')?.disabled")
+    assert await tab.script("!document.querySelector('.fld.bad, .fld .err:not(:empty)')")
+    await tab.until(
+        "q('.self-fold[open] tr.bad.flash td')?.innerText === '活跃时段 · 开始时间' && "
+        "q('tr.bad .err').innerText && q('tr.bad').getBoundingClientRect().top >= 0 && "
+        "q('tr.bad').getBoundingClientRect().bottom < q('.savebar').getBoundingClientRect().top"
+    )
+
+
 async def other_shapes(tab, backend, width):
     await tab.click(".self-fold summary")
     for label in ("写作方式", "夜间安静", "休息时长", "活跃时段 · 开始时间"):
@@ -213,11 +216,21 @@ async def other_shapes(tab, backend, width):
     await fill(tab, "活跃时段 · 开始时间最晚", "08:00")
     await tab.until("q('.savebar .primary').disabled")
     await fill(tab, "活跃时段 · 开始时间最晚", "11:00")
-    backend.invalid = True
-    await tab.click(".savebar .primary")
-    await tab.until(
-        "q('tr.bad td')?.innerText.includes('开始时间') && q('.savebar .primary').disabled"
+    path = "/hours/from"
+    backend.plan_error = APIError(
+        "config_invalid",
+        result={
+            "path": path,
+            "errors": [
+                dict(
+                    file=f"companions/{CID}/companion.yaml",
+                    pointer=f"/self_config/allow/{PLUGIN}/~1hours~1from",
+                    code="config_invalid",
+                )
+            ],
+        },
     )
+    await check_range_error(tab)
     assert backend.plan == dict(
         changes={},
         reset=[],
@@ -228,7 +241,22 @@ async def other_shapes(tab, backend, width):
             "/hours/from": dict(earliest="09:00", latest="11:00"),
         },
     )
-    backend.invalid = False
+    # The same leaf is now submitted both as a value and as a permission.
+    await fill(tab, "开始时间", "10:00")
+    backend.plan_error = APIError("config_not_editable", result={"path": path})
+    await check_range_error(tab)
+    assert backend.plan["changes"] == {path: "10:00"}
+    assert path in backend.plan["self_config"]
+
+    await fill(tab, "开始时间", "10:30")
+    backend.plan_error = APIError(
+        "config_not_editable", result={"path": path, "reason": "readonly"}
+    )
+    await tab.click(".self-fold summary")
+    await tab.click(".savebar .primary")
+    await tab.until("q('.fld.bad .lab')?.innerText.includes('开始时间') && !q('.config').inert")
+    assert await tab.script("!document.querySelector('tr.bad, .self-fold[open]')")
+    backend.plan_error = None
     await tab.click(".savebar .actions button")
     await tab.until("q('.savebar.clean') && q('.adjust-enable')?.checked")
 
@@ -278,7 +306,7 @@ async def exercise(tab, backend, width):
     await fill(tab, "休息时长第 2 项", 3.5)
     await tab.until(
         "q('.savebar').innerText.includes('有 2 项修改还没保存') && "
-        "q('.self-fold tr:nth-child(2) .cv').innerText === '[2,3.5]' && "
+        "q('.self-fold tr:nth-child(2) .cv').innerText === '2、3.5' && "
         "q('.lab .she').innerText === '她可调 1–5 · 先问'"
     )
     await tab.script("document.querySelector('.self-fold').scrollIntoView({block:'center'})")

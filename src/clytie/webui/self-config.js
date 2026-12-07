@@ -74,7 +74,10 @@ export function adjustmentCard() {
     function setValue(next) {
       if (next == null || Number.isNaN(next)) current.textContent = "—";
       else if (typeof next === "boolean") current.textContent = next ? "开" : "关";
-      else current.textContent = showValue(next) + (unit ? " " + unit : "");
+      else {
+        const text = Array.isArray(next) ? next.join("、") : showValue(next);
+        current.textContent = text + (unit ? " " + unit : "");
+      }
     }
     setValue(value);
     function mark(rule) {
