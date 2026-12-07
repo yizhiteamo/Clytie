@@ -89,10 +89,11 @@
 
 ### 6.1 哪些权限
 
-- `appearance.read`（comic-spec §8.1）和 `media.inbound.read`。以后新增的、会把伴侣或聊天内容交给第三方的权限，也加入这个清单。
+- `appearance.read`（comic-spec §8.1）、`media.inbound.read` 和 `audio.upload`（B12b，voice-spec §11.2）。以后新增的、会把伴侣或聊天内容交给第三方的权限，也加入这个清单。
 - 每项权限有一段确认说明：
   - `appearance.read`："参考图会随画图请求发给画图服务商"；
-  - `media.inbound.read`："别人发来的图片会随请求发给画图等服务商"。
+  - `media.inbound.read`："别人发来的图片会随请求发给画图等服务商"；
+  - `audio.upload`："语音、她的名字和转写提示词会发给转写服务商"。
 
 ### 6.2 确认记录
 
