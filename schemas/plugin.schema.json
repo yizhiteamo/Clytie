@@ -1003,6 +1003,7 @@
           "assets.write",
           "appearance.read",
           "media.inbound.read",
+          "audio.upload",
           "subprocess",
           "gpu"
         ]
@@ -1093,6 +1094,10 @@
     "config"
   ],
   "allOf": [
+    {
+      "if": {"properties": {"permissions": {"contains": {"const": "audio.upload"}}}},
+      "then": {"properties": {"contributes": {"required": ["transcriber"]}}}
+    },
     {
       "if": {"required": ["ability"]},
       "then": {"properties": {"category": {"enum": ["tool", "behavior"]}}}

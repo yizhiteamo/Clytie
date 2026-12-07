@@ -27,7 +27,12 @@ from clytie.kernel.feed import FEED_PREFIX
 
 from .assets import AssetDeclarationError, resolved_dependencies, validate_asset_schema
 from .audio import transcription_hints
-from .permissions import pending_permissions, permission_notice
+from .permissions import (
+    missing_upload_notice,
+    pending_permissions,
+    permission_notice,
+    requires_upload,
+)
 from .tool_parameters import parameter_nodes
 
 
@@ -1327,9 +1332,14 @@ def load_home(
 
             for pid, manifest_data in sorted(enabled_manifests.items()):
                 setting = plugin_settings.get(pid, {"enabled": pid in role_plugins})
-                for permission in sorted(
-                    pending_permissions(setting, manifest_data["permissions"])
+                declared = manifest_data["permissions"]
+                if (
+                    pid == data.get("audio", {}).get("transcriber")
+                    and requires_upload(declared)
+                    and "audio.upload" not in declared
                 ):
+                    dialogue_notices.append(missing_upload_notice(companion_id, pid))
+                for permission in sorted(pending_permissions(setting, declared)):
                     dialogue_notices.append(permission_notice(companion_id, pid, permission))
             catalog = build_ability_catalog(data, enabled_manifests)
             status["unpublished_private_abilities"] = sorted(catalog.hidden_private)

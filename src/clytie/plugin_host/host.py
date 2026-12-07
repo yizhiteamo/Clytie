@@ -18,6 +18,7 @@ from clytie.config import _default_config, _Reader, deep_merge, thaw
 from clytie.config.permissions import (
     CONSENT_DESCRIPTIONS,
     approved_permissions,
+    can_transcribe,
     pending_permissions,
     permission_notice,
 )
@@ -251,6 +252,13 @@ class PluginHost(MigrationMixin):
             {"plugins": plugins or {}, "instance": instance_plugins or {}}
         )
         self.private_scenes[companion_id] = tuple(private_scenes)
+
+    def allows_transcription(self, companion_id, plugin_id):
+        runtime = self.runtimes.get((companion_id, plugin_id))
+        manifest = runtime.manifest if runtime else self.manifests.get(plugin_id)
+        return manifest is not None and can_transcribe(
+            manifest.data["permissions"], runtime.granted_permissions if runtime else ()
+        )
 
     def is_active(self, companion_id, plugin_id, _seen=None):
         seen = set() if _seen is None else set(_seen)
@@ -1109,6 +1117,8 @@ class PluginHost(MigrationMixin):
         )
         if registration is None or registration.implementation is None:
             raise PluginFailure("not_assembled")
+        if point == "transcriber" and not self.allows_transcription(companion_id, plugin_id):
+            raise PluginFailure("permission_denied")
         if point == "channel" and method == "events":
             return self._event_feed(runtime, registration)
         task = asyncio.create_task(

@@ -599,7 +599,9 @@ class Agent:
 
     def ability_catalog(self):
         return build_ability_catalog(
-            self.config, {pid: manifest.data for pid, manifest in self.host.manifests.items()}
+            self.config,
+            {pid: manifest.data for pid, manifest in self.host.manifests.items()},
+            allows_transcription=lambda pid: self.host.allows_transcription(self.cid, pid),
         )
 
     def declarations(self):

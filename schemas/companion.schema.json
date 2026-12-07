@@ -338,7 +338,7 @@
           },
           "approved_permissions": {
             "type": "array",
-            "items": {"enum": ["appearance.read", "media.inbound.read"]},
+            "items": {"enum": ["appearance.read", "media.inbound.read", "audio.upload"]},
             "uniqueItems": true
           },
           "priority": {

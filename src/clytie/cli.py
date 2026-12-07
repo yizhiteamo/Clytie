@@ -183,7 +183,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         for notice in result["ledger_notices"]:
             print("账本快照保留提示 [warning]：" + json.dumps(notice, ensure_ascii=False))
         for notice in result["dialogue_notices"]:
-            if notice.get("code") == "plugin_permission_pending":
+            if notice.get("code") in {"plugin_permission_pending", "audio_upload_undeclared"}:
                 print(f"伴侣 {notice['companion_id']}：{notice['message']}")
             else:
                 print("对话配置提示 [warning]：" + json.dumps(notice, ensure_ascii=False))

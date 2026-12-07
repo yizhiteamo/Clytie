@@ -140,11 +140,12 @@ async def test_enable_disable_uninstall_and_stopped_companion_reinstall(tmp_path
     h = managed_host(home, api)
     try:
         requested = await plan(api, "enable")
-        assert requested["permission_requests"] == {PID: CONSENT_DESCRIPTIONS}
+        requested_images = {p: CONSENT_DESCRIPTIONS[p] for p in (APPEARANCE, INBOUND)}
+        assert requested["permission_requests"] == {PID: requested_images}
         confirm, _, detail = await api.policy(
             ROUTE + "/apply", {"cid": CID}, {"plan_id": requested["plan_id"]}
         )
-        assert confirm and all(text in detail for text in CONSENT_DESCRIPTIONS.values())
+        assert confirm and all(text in detail for text in requested_images.values())
         await apply(api, requested)
         assert yaml.safe_load(path.read_bytes())["plugins"][PID]["approved_permissions"] == [
             APPEARANCE,
@@ -168,7 +169,7 @@ async def test_enable_disable_uninstall_and_stopped_companion_reinstall(tmp_path
         assert yaml.safe_load(path.read_bytes())["plugins"][PID] == {"enabled": False, "config": {}}
         assert other_path.read_bytes() == original
         h.restore_available(PID)
-        assert (await plan(api, "enable"))["permission_requests"] == {PID: CONSENT_DESCRIPTIONS}
+        assert (await plan(api, "enable"))["permission_requests"] == {PID: requested_images}
     finally:
         await h.close()
     restarted = managed_host(home, api, other)

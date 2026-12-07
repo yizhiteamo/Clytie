@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from clytie.config.permissions import approved_permissions, can_transcribe
+
 ROLE_NAMES = {"owner": "主人", "peer": "另一位伴侣", "member": "认识的人", "stranger": "其他人"}
 SCENES = {"private": "私聊里", "group": "群里"}
 HEADING = "你会做的事（要用到能力的事，以这里和本轮的能力状态为准）："
@@ -149,7 +151,7 @@ class AbilityCatalog:
         return _fit(lines)
 
 
-def build_ability_catalog(config, manifests):
+def build_ability_catalog(config, manifests, *, allows_transcription=None):
     settings = config.get("plugins", {})
     enabled = {
         key for key, entry in settings.items() if not key.startswith("x-") and entry.get("enabled")
@@ -157,8 +159,17 @@ def build_ability_catalog(config, manifests):
     enabled.add(config.get("model", {}).get("plugin"))
     enabled.update(channel["plugin"] for channel in config.get("channels", ()))
     transcriber = config.get("audio", {}).get("transcriber")
-    hears_audio = transcriber in enabled and "transcriber" in manifests.get(transcriber, {}).get(
-        "contributes", {}
+    voice = manifests.get(transcriber, {})
+    hears_audio = (
+        transcriber in enabled
+        and "transcriber" in voice.get("contributes", {})
+        and (
+            allows_transcription(transcriber)
+            if allows_transcription
+            else can_transcribe(
+                voice.get("permissions", ()), approved_permissions(settings.get(transcriber, {}))
+            )
+        )
     )
     entries = []
     names, private_names, unusable_names = set(), set(), set()

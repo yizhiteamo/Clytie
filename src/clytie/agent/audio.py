@@ -40,7 +40,12 @@ class VoiceIntake:
         self.stopping = asyncio.Event()
 
     def supported(self, channel):
-        return self.plugin and channel is not None and channel.features().supports_audio_fetch
+        return (
+            self.plugin
+            and channel is not None
+            and channel.features().supports_audio_fetch
+            and self.host.allows_transcription(self.cid, self.plugin)
+        )
 
     def stop(self):
         self.stopping.set()
@@ -75,7 +80,11 @@ class VoiceIntake:
         try:
             if self.host.is_active(self.cid, self.plugin) and not self.stopping.is_set():
                 await slot.download.wait()
-                if not self.stopping.is_set() and self.host.is_active(self.cid, self.plugin):
+                if (
+                    not self.stopping.is_set()
+                    and self.host.is_active(self.cid, self.plugin)
+                    and self.host.allows_transcription(self.cid, self.plugin)
+                ):
                     started = self.clock.monotonic()
                     work = asyncio.create_task(self._recognize(channel, part, slot, cancel, result))
                     self.workers.add(work)
