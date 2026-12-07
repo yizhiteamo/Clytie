@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["items", "recent", "limits"],
+  "properties": {
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["plugin", "plugin_name", "path", "label", "range", "ask_first"],
+        "properties": {
+          "plugin": {"type": "string"},
+          "plugin_name": {"type": "string"},
+          "path": {"type": "string", "pattern": "^/"},
+          "label": {"type": "string"},
+          "value": {"$ref": "#/$defs/value"},
+          "status_note": {"type": "string"},
+          "ask_first": {"type": "boolean"},
+          "range": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "min": {"type": "number"},
+              "max": {"type": "number"},
+              "earliest": {"type": "string"},
+              "latest": {"type": "string"},
+              "values": {"type": "array", "items": {"type": "string"}}
+            }
+          }
+        }
+      }
+    },
+    "recent": {
+      "type": "array",
+      "maxItems": 5,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["plugin", "path", "label", "number", "at", "requested_by", "before", "after"],
+        "properties": {
+          "plugin": {"type": "string"},
+          "path": {"type": "string", "pattern": "^/"},
+          "label": {"type": "string"},
+          "number": {"type": "integer", "minimum": 1},
+          "at": {"type": "string", "format": "date-time"},
+          "requested_by": {"enum": ["owner", "companion"]},
+          "before": {"$ref": "#/$defs/value"},
+          "after": {"$ref": "#/$defs/value"}
+        }
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["own_idea_per_day", "owner_asked_per_day", "cooldown_days", "owner_lock_days"],
+      "properties": {
+        "own_idea_per_day": {"type": "integer", "minimum": 0, "maximum": 10},
+        "owner_asked_per_day": {"type": "integer", "minimum": 1, "maximum": 50},
+        "cooldown_days": {"type": "integer", "minimum": 0, "maximum": 365},
+        "owner_lock_days": {"type": "integer", "minimum": 0, "maximum": 365}
+      }
+    }
+  },
+  "$defs": {
+    "value": {"type": ["string", "number", "boolean", "null", "array"], "items": {"type": "number"}}
+  }
+}

@@ -62,7 +62,7 @@ def _opaque(node):
     )
 
 
-def _shape(node):
+def _shape(node, marked=False):
     if _COMPLEX.intersection(node):
         return "complex_field"
     kind = node.get("type")
@@ -75,6 +75,15 @@ def _shape(node):
     if kind == "array":
         item = node.get("items", {})
         if (
+            marked
+            and isinstance(node.get("minItems"), int)
+            and node["minItems"] == node.get("maxItems")
+            and isinstance(item, dict)
+            and item.get("type") in ("number", "integer")
+            and _shape(item) is None
+        ):
+            return None
+        if (
             isinstance(item, dict)
             and not _COMPLEX.intersection(item)
             and (
@@ -86,7 +95,8 @@ def _shape(node):
     return "complex_field"
 
 
-def fields_for_schema(schema, prefix=(), inherited=None):
+def fields_for_schema(schema, prefix=(), inherited=None, *, marked=False):
+    marked = marked or schema.get("x-companion") == {"adjustable": True}
     parent = inherited or _shape(schema)
     if _opaque(schema) or schema.get("x-ui", {}).get("readonly"):
         parent = parent or "readonly"
@@ -98,13 +108,14 @@ def fields_for_schema(schema, prefix=(), inherited=None):
         reason = parent
         if _private(key, node) or node.get("x-ui", {}).get("readonly"):
             reason = reason or "readonly"
-        reason = reason or _shape(node)
+        adjustable = marked or node.get("x-companion") == {"adjustable": True}
+        reason = reason or _shape(node, adjustable)
         group = node.get("type") == "object" and _shape(node) is None
         if not group and _contains_private(node):
             reason = reason or "readonly"
         yield parts, reason, group
         if group:
-            yield from fields_for_schema(node, parts, reason)
+            yield from fields_for_schema(node, parts, reason, marked=adjustable)
 
 
 def editability(config, pid, enabled, schema):

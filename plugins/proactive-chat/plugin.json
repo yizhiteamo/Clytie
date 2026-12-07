@@ -5,8 +5,8 @@
   "summary": "按作息、节日和聊天间隔，在主人的私聊里提出开口的话题。",
   "category": "behavior",
   "ability": {"name": "主动聊天", "text": "会主动找主人聊天，有值得分享的订阅新闻时也可以发简报", "audience": ["owner"]},
-  "version": "0.4.0",
-  "requires": {"sdk": ">=0.34,<1.0"},
+  "version": "0.5.0",
+  "requires": {"sdk": ">=0.35,<1.0"},
   "entry": "plugin:Plugin",
   "permissions": ["message.proactive"],
   "contributes": {
@@ -46,6 +46,7 @@
         "type": "string", "enum": ["off", "always"], "default": "off"
       },
       "silence_hours": {
+        "x-companion": {"adjustable": true},
         "x-ui": {"label": "多久没聊再开口", "help": "在这个小时范围内随机选择等待时间。", "unit": "小时"},
         "type": "array", "minItems": 2, "maxItems": 2, "default": [2, 3],
         "items": {"type": "number", "minimum": 1, "maximum": 24}
@@ -96,6 +97,7 @@
         }
       },
       "companion_rest": {
+        "x-companion": {"adjustable": true},
         "x-ui": {"label": "她的休息时间", "help": "按工作日和休息日分别设置她的作息。"},
         "type": "object", "additionalProperties": false,
         "default": {
@@ -134,6 +136,7 @@
         }
       },
       "morning_jitter_minutes": {
+        "x-companion": {"adjustable": true},
         "x-ui": {"label": "早安时间浮动", "help": "让每天的早安时间稍有变化。", "unit": "分钟"},
         "type": "integer", "minimum": 0, "maximum": 60, "default": 20
       },

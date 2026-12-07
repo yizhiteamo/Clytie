@@ -48,7 +48,13 @@
     },
     "configNode": {
       "properties": {
-        "x-ui": {"$ref": "#/$defs/uiHints"}
+        "x-ui": {"$ref": "#/$defs/uiHints"},
+        "x-companion": {
+          "type": "object",
+          "properties": {"adjustable": {"const": true}},
+          "required": ["adjustable"],
+          "additionalProperties": false
+        }
       },
       "patternProperties": {
         "^(properties|patternProperties|dependentSchemas|definitions|\\$defs)$": {

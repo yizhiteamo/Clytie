@@ -15,6 +15,7 @@ from clytie.config.plugin_fields import (
     public_schema,
 )
 from clytie.config.plugin_history import read_history
+from clytie.config.self_config import adjustable_fields, adjustable_nodes, limits, validate_rule
 from clytie.plugin_host.manifests import Manifest
 from clytie.plugin_host.snapshots import atomic_write, canonical, contained, identifier
 
@@ -24,7 +25,8 @@ from .config_write import config_error_field, proposal_source
 GET = "/companions/<cid>/config/plugins/<pid>"
 PLAN = GET + "/plan"
 APPLY = "/companions/<cid>/config/apply"
-ROUTES = {GET, PLAN, APPLY}
+SUMMARY = "/companions/<cid>/self-config"
+ROUTES = {GET, PLAN, APPLY, SUMMARY}
 
 
 def _lookup(layers, parts):
@@ -48,6 +50,13 @@ class _Document:
     fields: dict
     editable: bool
     reason: str | None
+    self_config: dict
+
+
+def digest_for(source, instance, manifest):
+    return hashlib.sha256(
+        b"\0".join((source, instance, canonical(thaw(manifest.data))))
+    ).hexdigest()
 
 
 def _document(home, cid, pid, *, expected=None):
@@ -61,9 +70,7 @@ def _document(home, cid, pid, *, expected=None):
     path = contained(home, home / "companions" / cid / "companion.yaml")
     source = path.read_bytes()
     instance = contained(home, home / "clytie.local.yaml").read_bytes()
-    digest = hashlib.sha256(
-        b"\0".join((source, instance, canonical(thaw(manifest.data))))
-    ).hexdigest()
+    digest = digest_for(source, instance, manifest)
     if expected is not None and digest != expected:
         raise APIError("plan_stale", 409)
     report = load_home(home, _companion_source=(cid, source), _instance_source=instance)
@@ -118,7 +125,17 @@ def _document(home, cid, pid, *, expected=None):
             "editable": not why and not group,
             "reason": why,
         }
-    return _Document(source, digest, manifest, layers, bound, fields, editable, reason)
+    return _Document(
+        source,
+        digest,
+        manifest,
+        layers,
+        bound,
+        fields,
+        editable,
+        reason,
+        config.get("self_config", {}),
+    )
 
 
 def _history(home, cid):
@@ -139,6 +156,22 @@ def view(home, cid, pid):
         _pointer(parts) for parts, why, group in fields_for_schema(schema) if not why and not group
     }
     _, records = _history(home, cid)
+    rules = doc.self_config.get("allow", {}).get(pid, {})
+    adjustable = {}
+    for pointer, field in adjustable_fields(schema, leaf_only=True).items():
+        if not doc.fields.get(pointer, {}).get("editable"):
+            continue
+        latest = next(
+            (
+                {k: row[k] for k in ("actor", "requested_by", "reason") if k in row}
+                for row in reversed(records)
+                if row["plugin_id"] == pid
+                and any(edit["path"] == pointer for edit in row["changes"])
+            ),
+            None,
+        )
+        adjustable[pointer] = dict(**field, allow=rules.get(pointer), last_change=latest)
+    visible.update(f"self_config.allow.{pid}.{p}" for p in adjustable)
     history = []
     for row in reversed(records):
         if row["plugin_id"] == pid and all(change["path"] in visible for change in row["changes"]):
@@ -154,6 +187,8 @@ def view(home, cid, pid):
         "editable": doc.editable,
         "reason": doc.reason,
         "history": history,
+        "adjustable": adjustable,
+        "limits": limits(doc.self_config),
     }
 
 
@@ -161,13 +196,17 @@ def _candidate(home, cid, pid, data, *, actor, check=None, expected=None):
     doc = _document(home, cid, pid, expected=expected)
     layers = doc.layers
     changes, reset = data.get("changes", {}), data.get("reset", [])
+    scopes = data.get("self_config", {})
     if (
-        actor not in ("webui", "cli")
-        or data.keys() - {"changes", "reset"}
+        actor not in ("webui", "cli", "companion")
+        or data.keys() - {"changes", "reset", "self_config"}
+        or not isinstance(scopes, dict)
+        or ("self_config" in data and actor != "webui")
+        or (actor == "companion" and (not check or reset))
         or not isinstance(changes, dict)
         or not isinstance(reset, list)
         or not all(isinstance(k, str) for k in reset)
-        or not (changes or reset)
+        or not (changes or reset or scopes)
         or changes.keys() & set(reset)
         or len(set(reset)) != len(reset)
     ):
@@ -198,10 +237,52 @@ def _candidate(home, cid, pid, data, *, actor, check=None, expected=None):
                 path=path, before_source=previous, before=before, after_source=current, after=after
             )
         )
+    if scopes:
+        nodes = adjustable_nodes(doc.manifest.data["config"])
+        allow = doc.self_config.setdefault("allow", {})
+        rules = allow.setdefault(pid, {})
+        for pointer, rule in scopes.items():
+            if pointer not in nodes or not doc.fields.get(pointer, {}).get("editable"):
+                raise APIError("config_not_editable", result={"path": pointer})
+            if rule is not None and not validate_rule(nodes[pointer], rule):
+                raise APIError(
+                    "config_invalid",
+                    result={
+                        "path": pointer,
+                        "errors": [
+                            {
+                                "file": f"companions/{cid}/companion.yaml",
+                                "code": "config_invalid",
+                                "pointer": _pointer(("self_config", "allow", pid, pointer)),
+                            }
+                        ],
+                    },
+                )
+            before = rules.get(pointer)
+            if rule is None:
+                rules.pop(pointer, None)
+            else:
+                rules[pointer] = rule
+            edits.append(
+                dict(
+                    path=f"self_config.allow.{pid}.{pointer}",
+                    before=before,
+                    after=rule,
+                    before_source="companion" if before is not None else None,
+                    after_source="companion" if rule is not None else None,
+                )
+            )
+        if not rules:
+            allow.pop(pid, None)
     if check:
         check(actor, cid, pid, edits)
     candidate = proposal_source(
-        doc.source.decode("utf8"), pid, None, layers["companion"], exact=True
+        doc.source.decode("utf8"),
+        pid,
+        None,
+        layers["companion"] if changes or reset else None,
+        exact=True,
+        self_config=doc.self_config if scopes else None,
     )
     report = load_home(home, _companion_source=(cid, candidate.encode("utf8")))
     if not report.valid or cid not in report.plugin_configs:
@@ -218,9 +299,9 @@ class PluginConfig:
         self.plans = {}
         self.expired = deque(maxlen=1024)
 
-    async def plan(self, cid, pid, data, *, actor, check=None):
+    async def plan(self, cid, pid, data, *, actor, check=None, expected=None):
         doc, _, edits = await asyncio.to_thread(
-            _candidate, self.api.home, cid, pid, data, actor=actor, check=check
+            _candidate, self.api.home, cid, pid, data, actor=actor, check=check, expected=expected
         )
         now = self.api.clock.now()
         for key, plan in list(self.plans.items()):
@@ -236,14 +317,22 @@ class PluginConfig:
             digest=doc.digest,
             expires=now + timedelta(minutes=10),
         )
+        plugin_change = bool(data.get("changes") or data.get("reset"))
         effect = (
-            ("hot" if doc.manifest.data.get("hot_reload") else "restart")
+            ("hot" if not plugin_change or doc.manifest.data.get("hot_reload") else "restart")
             if self.api.running(cid)
             else "stopped"
         )
         return dict(plan_id=plan_id, changes=edits, effect=effect)
 
-    async def apply(self, cid, data, *, actor, check=None):
+    async def apply(self, cid, data, *, actor, check=None, requested_by=None, reason=None):
+        if actor == "companion" and (
+            requested_by not in ("owner", "companion")
+            or not isinstance(reason, str)
+            or not reason.strip()
+            or len(reason) > 100
+        ):
+            raise APIError("invalid_request")
         if set(data) != {"plan_id"} or not isinstance(data["plan_id"], str):
             raise APIError("invalid_request")
         plan_id = data["plan_id"]
@@ -270,25 +359,34 @@ class PluginConfig:
                 return candidate
 
             api.writer._save(cid, prepare)
-            return path, records, candidate, edits, doc.manifest.data.get("hot_reload", False)
+            return path, records, candidate, edits, doc.manifest.data
 
-        path, records, candidate, edits, hot = await asyncio.to_thread(save)
+        path, records, candidate, edits, manifest = await asyncio.to_thread(save)
+        plugin_change = any(edit["path"].startswith("/") for edit in edits)
+        reload_plugin = plugin_change and manifest.get("hot_reload", False)
         if not api.running(cid):
-            result = "saved"
-        elif not hot:
+            result = "saved_not_applied" if actor == "companion" else "saved"
+        elif not reload_plugin and not plan["data"].get("self_config"):
             result = "restart_required"
         else:
             try:
                 response = await api.transfer(
                     cid,
                     "config/reload",
-                    {"pid": pid, "sha256": hashlib.sha256(candidate.encode("utf8")).hexdigest()},
+                    {
+                        "pid": pid,
+                        "sha256": hashlib.sha256(candidate.encode("utf8")).hexdigest(),
+                        "reload_plugin": reload_plugin,
+                    },
                 )
                 applied = response.get("outcome") == "applied"
             except Exception:
                 applied = False
             result = "applied" if applied else "saved_not_applied"
-            api.svc.board.config_result(cid, pid, result)
+            if applied and plugin_change and not reload_plugin:
+                result = "restart_required"
+            if reload_plugin or not applied:
+                api.svc.board.config_result(cid, pid, result)
         records.append(
             dict(
                 at=api.clock.now().isoformat(),
@@ -297,6 +395,7 @@ class PluginConfig:
                 plan_id=plan_id,
                 result=result,
                 changes=edits,
+                **(dict(requested_by=requested_by, reason=reason) if actor == "companion" else {}),
             )
         )
 
@@ -306,6 +405,9 @@ class PluginConfig:
                 atomic_write(path, content)
 
         await asyncio.to_thread(record)
+        if actor == "companion":
+            label = adjustable_fields(manifest["config"])[edits[0]["path"]]["label"]
+            api.svc.board.setting_adjusted(cid, manifest["name"], label, edits[0], requested_by)
         api.svc.audit.append(
             "plugin_config",
             cid,

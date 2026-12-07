@@ -1,5 +1,11 @@
 # 变更记录
 
+## SDK 0.35.0（伴侣自己调整习惯）
+
+- 插件可在配置 Schema 的对象或简单字段上标记 `x-companion: {adjustable: true}`。数字和固定长度数字数组的元素都要有上下限。
+- 主人在伴侣配置的 `self_config.allow` 中逐项开放，可以缩小范围或要求改前先问。未配置时不开放任何项。
+- `social-feed`、`proactive-chat` 0.5.0 和 `chat-timing` 标记了第一批可调整的项，要求 SDK 0.35 或更高的 0.x 版本。
+
 ## B8c 想起来就说
 
 - `proactive-chat` 0.4.0 在默认话题中加入 `whim`。每天在双方醒着时随机安排几次聊天机会，`whim_per_day` 默认为 5，设为 0 可关闭。已明确列出话题的配置需要把 `whim` 加入 `topics` 才会启用。

@@ -154,7 +154,7 @@ def config_error_field(home, error):
     return {"file": file, "pointer": error.pointer, "code": error.code or "config_invalid"}
 
 
-def proposal_source(source, pid, account, changes, *, exact=False):
+def proposal_source(source, pid, account, changes, *, exact=False, self_config=None):
     """Apply a plugin's values to exactly one existing binding."""
     root = children(_document(source))
     channels = root.get("channels")
@@ -285,14 +285,23 @@ def proposal_source(source, pid, account, changes, *, exact=False):
     if plugins.get(pid, {}).get("enabled") is False:
         raise APIError("config_binding_mismatch", 409)
     config = mapping(binding).get("config")
-    if config is None:
-        update(binding, {"config": changes})
-    else:
-        update(config, changes, target["config"] if exact else None)
-    if exact:
-        target["config"] = changes
-    else:
-        target.setdefault("config", {}).update(changes)
+    if changes is not None:
+        if config is None:
+            update(binding, {"config": changes})
+        else:
+            update(config, changes, target["config"] if exact else None)
+        if exact:
+            target["config"] = changes
+        else:
+            target.setdefault("config", {}).update(changes)
+    if self_config is not None:
+        # Only the allow map is editable. Keep implicitly defaulted limits absent.
+        self_config = {**expected.get("self_config", {}), "allow": self_config["allow"]}
+        if "self_config" in root:
+            update(root["self_config"], self_config, expected["self_config"])
+        else:
+            update(_document(source), {"self_config": self_config})
+        expected["self_config"] = self_config
     for start, end, text in sorted(edits, reverse=True):
         source = source[:start] + text + source[end:]
     try:
@@ -394,10 +403,10 @@ class ConfigWriter:
         history.mkdir(parents=True, exist_ok=True)
         suffix = self.clock.now().strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid4().hex
         backup = history / ("companion.yaml." + suffix)
-        atomic_write(backup, before)
         with self._commit():
             if path.read_bytes() != before:
-                raise APIError("config_not_writable")
+                raise APIError("plan_stale", 409)
+            atomic_write(backup, before)
             atomic_write(path, after)
         try:
             valid = self.validate()
@@ -407,6 +416,7 @@ class ConfigWriter:
             with self._commit():
                 if path.read_bytes() == after:
                     atomic_write(path, before)
+                    backup.unlink()
             raise APIError("config_invalid_after_write")
         files = sorted(
             p

@@ -4,6 +4,22 @@
   "additionalProperties": false,
   "required": ["schema", "layers", "bindings", "effective", "fields", "editable", "reason", "history"],
   "properties": {
+    "adjustable": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["kind", "range", "label", "allow", "last_change"],
+        "properties": {
+          "kind": {"enum": ["integer", "number", "array", "time", "enum", "boolean"]},
+          "range": {"type": "object"},
+          "label": {"type": "string"},
+          "allow": {"type": ["object", "null"]},
+          "last_change": {"type": ["object", "null"]}
+        },
+        "additionalProperties": false
+      }
+    },
+    "limits": {"type": "object", "additionalProperties": {"type": "integer"}},
     "schema": {
       "type": "object"
     },
@@ -84,8 +100,10 @@
             "format": "date-time"
           },
           "actor": {
-            "enum": ["webui", "cli"]
+            "enum": ["webui", "cli", "companion"]
           },
+          "requested_by": {"enum": ["owner", "companion"]},
+          "reason": {"type": "string", "maxLength": 100},
           "plugin_id": {
             "type": "string"
           },
@@ -106,7 +124,7 @@
               "properties": {
                 "path": {
                   "type": "string",
-                  "pattern": "^/"
+                  "pattern": "^(/|self_config[.]allow[.][A-Za-z0-9_-]+[.]/)"
                 },
                 "before": {},
                 "after": {},

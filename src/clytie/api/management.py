@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import re
 from collections.abc import Mapping
+from contextlib import AsyncExitStack
 from datetime import datetime, timezone
 
 from clytie.agent.proactive_pause import ProactivePause
@@ -16,7 +17,7 @@ from clytie.plugin_host.snapshots import identifier
 from clytie.plugin_host.support import finish_cleanup, timed
 from clytie.supervisor.common import read, write
 
-from . import appearance, overview, plugin_config, uploads
+from . import appearance, overview, plugin_config, self_config, uploads
 from .auth import APIError, RequestNotDelivered
 from .config_write import ConfigWriter, config_error_field
 from .management_workers import Workers
@@ -35,6 +36,7 @@ class Management:
         self.started_at = getattr(supervisor, "started_at", self.clock.monotonic())
         self.writer = ConfigWriter(self.home, self.clock)
         self.plugin_config = plugin_config.PluginConfig(self)
+        supervisor.adjust_setting = self.adjust_setting
         self.plans, self.unsaved = {}, {}
         self.serial = asyncio.Lock()
         self.api_port = None
@@ -1050,6 +1052,9 @@ class Management:
             if route in plugin_config.ROUTES:
                 if query:
                     raise APIError("invalid_request")
+                if route == plugin_config.SUMMARY:
+                    async with self.serial:
+                        return await self_config.describe(self, cid, web=True)
                 if route == plugin_config.GET:
                     async with self.serial:
                         return await asyncio.to_thread(
@@ -1072,8 +1077,62 @@ class Management:
                 raise APIError("companion_timeout", 504) from None
         raise APIError("not_found", 404)
 
+    async def adjust_setting(self, cid, args, *, owner, private, child=None):
+        target = {}
+        try:
+            if owner is not True:
+                raise APIError("not_owner")
+            if args.get("action") == "list":
+                if not self.running(cid):
+                    raise APIError("unavailable")
+                return await self_config.describe(self, cid, web=False)
+            outcome = await self.plugin_serial(
+                None, cid, args, {"private": private, "child": child, "target": target}
+            )
+            # Successful writes are audited by apply. A lock timeout must not touch disk.
+            if outcome.get("error") in {None, "busy"}:
+                return outcome
+        except APIError as exc:
+            code = exc.code
+            if code in {"plan_stale", "operation_in_progress", "plan_expired"}:
+                code = "busy"
+            elif code == "config_invalid_after_write":
+                code = "config_invalid"
+            elif code not in {
+                "not_owner",
+                "not_allowed",
+                "out_of_range",
+                "unchanged",
+                "own_idea_only_in_private",
+                "config_invalid",
+            }:
+                code = "unavailable"
+            outcome = {"error": code}
+        except (OSError, ValueError, KeyError, TypeError):
+            outcome = {"error": "unavailable"}
+        self.svc.audit.append(
+            "plugin_config", cid, result=outcome["error"], actor="companion", target=target
+        )
+        return outcome
+
     async def plugin_serial(self, route, cid, data, params=None):
-        async with self.serial:
+        async with AsyncExitStack() as stack:
+            if route is None:
+                # A wait-mode stop can hold serial while draining this very reply.
+                try:
+                    await timed(stack.enter_async_context(self.serial), self.clock, 10)
+                except TimeoutError:
+                    return {"error": "busy"}
+                child = params["child"]
+                if (
+                    not self.running(cid)
+                    or getattr(self.svc, "stopping", False)
+                    or self.svc.rows[cid].get("phase") == "stopping"
+                    or (child is not None and self.svc.children.get(cid) is not child)
+                ):
+                    raise APIError("unavailable")
+            else:
+                await stack.enter_async_context(self.serial)
             lock = file_lock(
                 self.home / "plugins/.host/operations.lock",
                 {**process_identity(), "operation": "api_plugin_operation"},
@@ -1083,6 +1142,11 @@ class Management:
             except OperationBusy:
                 raise APIError("operation_in_progress", 409) from None
             try:
+                if route is None:
+                    state = await asyncio.to_thread(
+                        self_config.Settings, self.home, cid, self.clock.now()
+                    )
+                    return await state.mutate(self, cid, data, params["private"], params["target"])
                 if route == plugin_config.PLAN:
                     return await self.plugin_config.plan(
                         cid, params["pid"], data, actor=params.get("actor", "cli")

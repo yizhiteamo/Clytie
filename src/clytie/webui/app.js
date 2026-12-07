@@ -3,6 +3,7 @@ import {overview, board} from "./overview.js";
 import {plugins, resetPlugins, hasEdits} from "./plugins.js";
 import {loadPanels} from "./panels.js";
 import {works, clearWorks} from "./works.js";
+import {habitsLink} from "./self-config.js";
 
 let active = false, generation = 0, selected, current, page, target;
 const nav = [...document.querySelectorAll("nav a")];
@@ -11,6 +12,8 @@ function login() {
   active = false;
   generation++;
   if ($("dialog").open) $("dialog").close();
+  $("#habits").close();
+  $("#habits-link").hidden = true;
   $("#app").hidden = true;
   $("#login-root").hidden = false;
   $("#password").value = "";
@@ -124,10 +127,14 @@ async function refresh(background = false) {
         return b;
       }));
     }
-    const [data, schedules] = await Promise.all([
+    const [data, schedules, habits] = await Promise.all([
       api(companionPath(selected) + "/overview"), loadPanels(context, "overview"),
+      api(companionPath(selected) + "/self-config").catch(() => null),
     ]);
-    if (valid()) overview(context, data, schedules);
+    if (valid()) {
+      overview(context, data, schedules);
+      habitsLink(context, habits, showPlugin);
+    }
   } else if (page === "works") {
     await works(context, background);
   } else if (page === "plugins" && !background) {

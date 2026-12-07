@@ -4,9 +4,9 @@
   "name": "聊天时机",
   "summary": "合并连续消息，按群内参与情况决定是否接话。",
   "category": "behavior",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "requires": {
-    "sdk": ">=0.23,<1.0"
+    "sdk": ">=0.35,<1.0"
   },
   "entry": "plugin:Plugin",
   "permissions": [],
@@ -56,6 +56,7 @@
         "default": "model"
       },
       "activity": {
+        "x-companion": {"adjustable": true},
         "x-ui": {"label": "接话积极程度", "help": "没有单独设置时，各群都用这个积极程度。"},
         "type": "string",
         "enum": [

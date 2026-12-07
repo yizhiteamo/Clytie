@@ -1,4 +1,5 @@
 import {api, ask, button, companionPath, el, span, stamp, toggle} from "./common.js";
+import {adjustment, changedBy, limitsNote, ruleText} from "./self-config.js";
 
 const origins = {default:"清单默认", instance:"实例配置", companion:"伴侣配置", bound:"账号配置"};
 const reasons = {
@@ -93,13 +94,27 @@ function arrayInput(schema, label, value, change) {
   draw();
   return el("div", "tag-editor", tags, el("div", "actions", field, button("添加", add)));
 }
-function widget(schema, label, value, change) {
+function widget(schema, label, value, change, adjustable) {
   if (schema.type === "boolean") {
     const control = toggle(label, value, field => change(field.checked));
     control.lastChild.className = "sr";
     return control;
   }
   if (["integer", "number"].includes(schema.type)) return numeric(schema, label, value, change);
+  if (adjustable?.kind === "array") {
+    const items = Array.from({length:schema.minItems}, (_, i) => value?.[i]);
+    return el("div", "habit-pair", ...items.map((v, i) => {
+      const field = input("number", label + `第 ${i + 1} 项`, v, target => {
+        items[i] = target.valueAsNumber;
+        change([...items]);
+      });
+      const {minimum, maximum, type, multipleOf} = schema.items;
+      if (minimum != null) field.min = minimum;
+      if (maximum != null) field.max = maximum;
+      field.step = multipleOf || (type === "integer" ? 1 : "any");
+      return field;
+    }));
+  }
   if (schema.type === "array") return arrayInput(schema, label, value, change);
   if (schema.enum) {
     const select = el("select", "field");
@@ -134,6 +149,12 @@ function problem(schema, required, value) {
     if ([...value].length < schema.minLength || [...value].length > schema.maxLength) return "请检查文字长度。";
   }
   if (Array.isArray(value)) {
+    if (["integer", "number"].includes(schema.items?.type)) {
+      for (const item of value) {
+        const error = problem(schema.items, true, item);
+        if (error) return error;
+      }
+    }
     if (value.length < schema.minItems || value.length > schema.maxItems) return "请检查项目数量。";
     if (schema.uniqueItems && new Set(value).size !== value.length) return "请移除重复项目。";
     if (schema["x-ui"]?.widget === "time-range" && (!value[0] || !value[1])) return "请填写开始和结束时间。";
@@ -148,24 +169,26 @@ export function configEditor(context, plugin, data, reload, outcome) {
   const path = root + "/plugins/" + encodeURIComponent(plugin.id);
   const container = el("section", "config");
   const edits = new Map(), errors = new Map(), nodes = new Map();
+  const permissions = new Map();
+  const prefix = "self_config.allow." + plugin.id + ".";
   const bar = el("div", "savebar");
   const feedback = el("p", "err");
   feedback.setAttribute("role", "alert");
-  const dirty = () => edits.size !== 0;
+  const dirty = () => edits.size + permissions.size !== 0;
   let pending = false;
   function update() {
     const invalid = [...errors.values()].some(Boolean);
     for (const [pointer, {field, error}] of nodes) {
-      field.classList.toggle("dirty", edits.has(pointer));
+      field.classList.toggle("dirty", edits.has(pointer) || permissions.has(pointer));
       field.classList.toggle("bad", !!errors.get(pointer));
       error.textContent = errors.get(pointer) || "";
     }
     bar.classList.toggle("clean", !dirty());
-    const description = dirty() ? `有 ${edits.size} 项修改还没保存` :
+    const description = dirty() ? `有 ${edits.size + permissions.size} 项修改还没保存` :
       outcomes[outcome] || (data.reason ? "当前配置只读" : "当前配置已生效");
     bar.replaceChildren(span(description, "hand"));
     if (dirty()) {
-      const save = button("校验并保存", () => submit(edits), "btn primary");
+      const save = button("校验并保存", () => submit(edits, permissions), "btn primary");
       save.disabled = invalid || pending;
       bar.append(el("div", "actions", button("恢复成保存的值", () => reload()), save));
     } else if (["restart_required", "saved_not_applied"].includes(outcome)) {
@@ -174,11 +197,12 @@ export function configEditor(context, plugin, data, reload, outcome) {
   }
   function clearServerErrors() {
     feedback.textContent = "";
-    for (const [key, field] of nodes) errors.set(key, field.local);
+    for (const [key, field] of nodes) errors.set(key, field.local || field.rangeError);
   }
   function renderField(key, schema, parent, required, values, defaults, instance, binding) {
     const pointer = parent + "/" + escapeKey(key);
     const meta = data.fields[pointer];
+    const adjustable = data.adjustable?.[pointer];
     const ui = schema["x-ui"] || {};
     const label = ui.label || schema.title || key;
     const value = values?.[key];
@@ -193,8 +217,9 @@ export function configEditor(context, plugin, data, reload, outcome) {
     const layer = binding ? binding.sources[pointer] : meta?.source;
     const source = span(binding?.role === "model" && layer === "bound" ? "模型配置" : origin(layer), "small muted");
     const controls = el("div", "value");
-    const range = schema.minimum != null && schema.maximum != null ?
-      ` · ${schema.minimum}–${schema.maximum}` : schema.enum ? " · " + schema.enum.join("、") : "";
+    const bounds = adjustable?.kind === "array" ? schema.items : schema;
+    const range = bounds.minimum != null && bounds.maximum != null ?
+      ` · ${bounds.minimum}–${bounds.maximum}` : schema.enum ? " · " + schema.enum.join("、") : "";
     const head = el("div", "lab", label, ui.unit ? span(ui.unit,"small") : "");
     const hint = el("div", "hint", ui.help || schema.description || "");
     const info = {field, error, local:""};
@@ -206,12 +231,13 @@ export function configEditor(context, plugin, data, reload, outcome) {
       source.textContent = edits.has(pointer) ? "伴侣配置" : origin(meta.source);
       if (info.reset) info.reset.hidden = false;
       info.local = problem(schema, required, next);
-      errors.set(pointer, info.local);
+      errors.set(pointer, info.local || info.rangeError);
       update();
     };
     const footer = el("div", "spread", source);
     if (!binding && meta?.editable && data.editable) {
-      controls.append(widget(schema, label, value, change));
+      if (adjustable?.last_change?.actor === "companion") head.append(changedBy(adjustable.last_change));
+      controls.append(widget(schema, label, value, change, adjustable));
       const reset = button("恢复默认", () => {
         clearServerErrors();
         const inherited = Object.hasOwn(instance || {}, key);
@@ -219,9 +245,9 @@ export function configEditor(context, plugin, data, reload, outcome) {
         edits.set(pointer, {reset:true});
         reset.hidden = true;
         source.textContent = inherited ? "实例配置" : next === undefined ? "未设置" : "清单默认";
-        controls.replaceChildren(widget(schema, label, next, change));
+        controls.replaceChildren(widget(schema, label, next, change, adjustable));
         info.local = required && next === undefined ? "这一项必填，没有可恢复的默认值。" : "";
-        errors.set(pointer, info.local);
+        errors.set(pointer, info.local || info.rangeError);
         update();
       }, "link");
       reset.setAttribute("aria-label", "恢复默认 " + label);
@@ -234,6 +260,16 @@ export function configEditor(context, plugin, data, reload, outcome) {
       if (!binding) hint.append(el("div", "", reasons[meta?.reason || data.reason] || reasons.complex_field));
     }
     field.append(head, controls, span(key + range + (required ? " · 必填" : ""), "key"), hint, error, footer);
+    if (!binding && data.editable && meta?.editable && adjustable) {
+      field.append(adjustment(adjustable, (rule, same, message) => {
+        clearServerErrors();
+        if (same) permissions.delete(pointer);
+        else permissions.set(pointer, rule);
+        info.rangeError = message;
+        errors.set(pointer, info.local || message);
+        update();
+      }));
+    }
     return field;
   }
   function group(title, keys, schema, parent, values, defaults, instance, binding) {
@@ -245,7 +281,7 @@ export function configEditor(context, plugin, data, reload, outcome) {
     }
     return grid.childElementCount ? el("fieldset", "fs", el("legend", "", title), grid) : null;
   }
-  async function submit(changes) {
+  async function submit(changes, ranges) {
     if (pending) return;
     if (changes !== edits && dirty()) {
       await ask("还有未保存的配置", "改回之前的配置会放弃这次修改。");
@@ -253,6 +289,7 @@ export function configEditor(context, plugin, data, reload, outcome) {
     pending = true;
     container.inert = bar.inert = true;
     const request = {changes:Object.create(null), reset:[]};
+    if (ranges.size) request.self_config = Object.fromEntries(ranges);
     for (const [key, item] of changes) {
       if (item.reset) request.reset.push(key);
       else request.changes[key] = item.value;
@@ -260,23 +297,33 @@ export function configEditor(context, plugin, data, reload, outcome) {
     try {
       const plan = await api(path + "/plan", request);
       if (!container.isConnected) return;
-      const summary = plan.changes.map(c =>
-        `${c.path}\n${display(c.before)}（${origin(c.before_source)}） → ${display(c.after)}（${origin(c.after_source)}）`);
+      const summary = [], allowed = [];
+      for (const c of plan.changes) {
+        if (c.path.startsWith(prefix)) {
+          const pointer = c.path.slice(prefix.length), item = data.adjustable?.[pointer];
+          const after = c.after ? ruleText(c.after, item) : "取消开放";
+          allowed.push(`${item?.label || pointer}（${pointer}）\n${ruleText(c.before, item)} → ${after}`);
+        } else {
+          summary.push(`${c.path}\n${display(c.before)}（${origin(c.before_source)}） → ${display(c.after)}（${origin(c.after_source)}）`);
+        }
+      }
+      if (allowed.length) summary.push("她能调整的范围\n" + allowed.join("\n\n"));
       await ask("核对修改 · " + effects[plan.effect], summary.join("\n\n"));
       const applied = await api(root + "/apply", {plan_id:plan.plan_id});
       edits.clear();
+      permissions.clear();
       await reload(applied.result);
     } catch (err) {
       if (err.name === "AbortError") return;
       const issues = err.result?.errors || [];
       const messages = [];
       for (const issue of issues) {
-        const key = issue.pointer.replace("/plugins/" + plugin.id + "/config", "");
+        const key = errorKey(issue.pointer);
         const reason = "请检查这项配置和相关字段（" + issue.code + "）";
         if (nodes.has(key)) errors.set(key, reason);
         else messages.push(key + " " + reason);
       }
-      if (err.result?.path) errors.set(err.result.path, reasons[err.result.reason] || err.message);
+      if (err.result?.path) errors.set(errorKey(err.result.path), reasons[err.result.reason] || err.message);
       feedback.textContent = [err.message, ...messages].join(" ");
       feedback.scrollIntoView({block:"nearest"});
     } finally {
@@ -284,6 +331,15 @@ export function configEditor(context, plugin, data, reload, outcome) {
       container.inert = bar.inert = false;
       update();
     }
+  }
+  function errorKey(key) {
+    if (key.startsWith(prefix)) return key.slice(prefix.length);
+    const base = "/self_config/allow/" + plugin.id + "/";
+    if (key.startsWith(base)) {
+      const path = key.slice(base.length);
+      return path.startsWith("/") ? path : path.split("/")[0].replaceAll("~1", "/").replaceAll("~0", "~");
+    }
+    return key.replace("/plugins/" + plugin.id + "/config", "");
   }
   if (data.reason) container.append(el("p", "note", reasons[data.reason]));
   const schema = data.schema;
@@ -307,17 +363,26 @@ export function configEditor(context, plugin, data, reload, outcome) {
     }
   }
   if (!nodes.size) container.append(el("p", "muted", "这个插件没有可显示的配置项。"));
+  if (data.limits && Object.keys(data.adjustable || {}).length) container.append(limitsNote(data.limits));
   if (data.history.length) {
     const history = el("section", "history", el("h3", "", "最近的修改"));
     for (const entry of data.history) {
-      const undo = button("改回这次之前", () => {
-        const previous = new Map(entry.changes.map(c => [c.path,
-          c.before_source === "companion" ? {value:c.before} : {reset:true}]));
-        return submit(previous);
+      const companion = entry.actor === "companion";
+      const undo = button(companion ? "改回" : "改回这次之前", () => {
+        const previous = new Map(), ranges = new Map();
+        for (const c of entry.changes) {
+          if (c.path.startsWith(prefix)) ranges.set(c.path.slice(prefix.length), c.before);
+          else if (c.before_source === "companion" || (companion && c.before != null))
+            previous.set(c.path, {value:c.before});
+          else previous.set(c.path, {reset:true});
+        }
+        return submit(previous, ranges);
       }, "link");
       undo.disabled = !data.editable;
-      history.append(el("div", "spread", span(stamp(entry.at, status.timezone) + " · 你改的 · " +
-        entry.changes.map(c => c.path).join("、"), "small"), undo));
+      const paths = entry.changes.map(c => c.path.startsWith(prefix) ?
+        "调整范围 " + c.path.slice(prefix.length) : c.path);
+      history.append(el("div", "spread", el("span", "small grow", stamp(entry.at, status.timezone),
+        " · ", changedBy(entry), " · ", paths.join("、")), undo));
     }
     container.append(history);
   }

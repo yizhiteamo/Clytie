@@ -14,7 +14,7 @@
           "id": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
           "level": {"enum": ["act", "info"]},
           "kind": {"enum": ["blocked", "restart_stopped", "auth_invalid", "quota_exhausted",
-            "stop_killed", "platform_offline", "safety_belt",
+            "stop_killed", "platform_offline", "safety_belt", "setting_adjusted",
             "plugin_permission_pending", "applied_not_saved", "saved_not_applied", "undelivered"]},
           "companion": {"type": ["string", "null"]},
           "text": {"type": "string"},

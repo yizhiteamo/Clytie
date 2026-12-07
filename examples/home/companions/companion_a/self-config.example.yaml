@@ -1,0 +1,29 @@
+# 可选示例。把插件条目合并到 companion.yaml 的 plugins 下，再加入 self_config。
+# 默认示例不开放任何配置项。
+# 启用主动私聊前，先登记主人私聊并替换 conversation。启用动态前，先配置 feed.account。
+plugins:
+  chat-timing:
+    enabled: true
+    config: {}
+  social-feed:
+    enabled: true
+    config: {}
+  proactive-chat:
+    enabled: true
+    config:
+      conversation: owner_private
+self_config:
+  own_idea_per_day: 1
+  owner_asked_per_day: 10
+  cooldown_days: 3
+  owner_lock_days: 7
+  allow:
+    social-feed:
+      /comic_days_per_week: {min: 1, max: 4}
+      /min_daily: {min: 0, max: 2}
+      /active_hours/from: {earliest: "08:00", latest: "12:00"}
+    proactive-chat:
+      /silence_hours: {min: 2, max: 6}
+      /companion_rest/workday/from: {earliest: "00:00", latest: "02:00", ask_first: true}
+    chat-timing:
+      /activity: {values: [low, medium]}

@@ -147,6 +147,20 @@ async def companion_operation(runtime, op, args):
         identifier(args["actor_id"])
         await runtime.agent.boundary.release(cid, args["actor_id"])
         return {"released": args["actor_id"]}
+    if op == "config/current":
+        from clytie.config import thaw
+        from clytie.config.self_config import adjustable_nodes
+
+        from .self_config import value_at
+
+        current = {}
+        for pid, paths in args["paths"].items():
+            unit = host.runtimes.get((cid, pid))
+            if unit and host.is_active(cid, pid):
+                nodes = adjustable_nodes(unit.manifest.data["config"])
+                values = thaw(unit.ctx.config)
+                current[pid] = {path: value_at(values, path) for path in paths if path in nodes}
+        return current
     if op == "config/reload":
         import asyncio
         import hashlib
@@ -162,6 +176,14 @@ async def companion_operation(runtime, op, args):
 
         pid = identifier(args["pid"])
         report = await asyncio.to_thread(validated)
+        if not report.valid or cid not in report.plugin_configs:
+            raise APIError("config_invalid")
+        if runtime.agent:
+            runtime.agent.config["self_config"] = thaw(
+                report.plugin_configs[cid]["config"].get("self_config", {})
+            )
+        if not args.get("reload_plugin", True):
+            return {"outcome": "applied"}
         result = await host.apply_config(cid, pid, report)
         if result["outcome"] == "applied" and runtime.agent:
             runtime.agent.config["plugins"][pid]["config"] = thaw(

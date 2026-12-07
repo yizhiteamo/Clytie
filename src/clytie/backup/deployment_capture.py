@@ -8,6 +8,7 @@ import yaml
 from clytie.config import _pointer, repository_root, thaw
 from clytie.config.plugin_fields import fields_for_schema
 from clytie.config.plugin_history import read_history
+from clytie.config.self_config import adjustable_nodes
 from clytie.plugin_host.manifests import read_manifest
 from clytie.plugin_host.snapshots import canonical, contained
 
@@ -83,6 +84,11 @@ def _checked_changes(home, root, raw):
                     for parts, reason, group in fields_for_schema(thaw(manifest.data["config"]))
                     if not group and not reason
                 }
+                fields[pid].update(
+                    f"self_config.allow.{pid}.{pointer}"
+                    for pointer in adjustable_nodes(manifest.data["config"])
+                    if pointer in fields[pid]
+                )
             except (ValueError, TypeError, OSError, KeyError):
                 # Without a unique, readable manifest no change for this plugin is safe.
                 fields[pid] = set()

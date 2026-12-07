@@ -171,6 +171,8 @@ def test_offline_page_structure():
         "board",
         "plugin-list",
         "plugin-detail",
+        "habits",
+        "habits-link",
         "rough",
         "deckle",
         "bleed",
