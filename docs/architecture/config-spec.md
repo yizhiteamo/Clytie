@@ -151,7 +151,7 @@
 | `recollect.daily_limit` | 整数 1–100（12） |
 | `recollect.window_chars` | 整数 2000–100_000（12_000） |
 | `recollect.max_items` | 整数 1–30（8） |
-| `recollect.model` | 与伴侣 `model` 同结构的模型配置，或 `null`（`null`：跟随当前聊天模型） |
+| `recollect.model` | 与伴侣 `model` 同结构的模型配置，或 `null`（`null`：跟随当前聊天模型）。插件与聊天模型相同时，`config` 只需写不同的字段（U1c，webui-spec §14.3） |
 | `recollect.retracted_similarity` | 数值 0–1（0.85）；本体内部拦截与本窗口撤销内容的余弦相似度严格大于此值的候选，真实模型选型时校准 |
 | `recollect.group_visibility` | `private` \| `relationship` \| `public`（`relationship`） |
 | `recollect.consolidator` | 插件 id（内置默认实现） |
@@ -335,6 +335,8 @@ Issue #41（用户已确认）：conversations 中 channel、kind、platform_id 
 伴侣配置可设 `appearance.self_check`（布尔值，默认 `true`）。伴侣在启动时读取此项；没有形象资料时调用次数为零。关闭时仍可在对话中使用形象资料。触发、结果和用量审计见 appearance-spec §6。
 
 轻量判断的 `attention.judge.persona_chars` 默认 1500，`messages` 默认 20，分别控制场景人设字数和最近记录条数。非负整数可以设为零。`seconds` 默认 20 秒，须为正数，判断同时受批次剩余时间限制。
+
+`attention.judge.model`（U1c，webui-spec §14.3）：与伴侣 `model` 同结构的模型配置，或 `null`（默认，跟随聊天模型）。用于 `purpose = attention` 的全部调用。插件与聊天模型相同时，`config` 只需写不同的字段，其余沿用聊天模型的生效配置。
 
 ## B12 听语音配置（2026-11-29）
 

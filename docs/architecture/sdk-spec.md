@@ -686,3 +686,14 @@ backup.snapshot 的 capture 不得重入被捕获屏障暂停的本体存储队�
 - 新增 `ctx.feed`（权限 `feed.submit`）：`submit(*, topic, reason, tools=False) -> ProactiveSubmission`、`result(trace_id) -> ProactiveOutcome`、`stats() -> FeedStats`（feed-spec §4.1）。
 - `Invocation.origin`、`task.started.origin` 和 `TaskSummary.origin` 新增 `feed`。旧插件可以忽略这个取值。写动态时的会话字段见上文 Invocation。
 - 都是新增，已有插件不用修改。决策记录见 ADR 0052。
+
+### SDK 0.36 云端转写的权限（B12b，2026-12-07）
+
+- 新权限 `audio.upload`，需要主人确认（image-input-spec §6）。只能由实现 `transcriber` 的插件声明（voice-spec §11.2）。
+- 声明了 `network` 或 `network.public` 的转写插件，获得 `audio.upload` 后本体才把语音交给它。
+- 都是新增，已有插件不用修改。决策记录见 ADR 0058。
+
+### SDK 0.37 模型页（U1c，2026-12-07）
+
+- 配置 Schema 的 `x-ui` 新增键 `model: {purpose}` 和 `suggestions`（webui-spec §14.2）。`model` 只能标在字符串叶子上，不能和 `x-companion` 同标。
+- 只影响页面，不影响校验和合并。已有插件不用修改。决策记录见 ADR 0058。
