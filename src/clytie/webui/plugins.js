@@ -180,7 +180,7 @@ async function panels(p, root, cid) {
     if (root.isConnected) root.append(el("h3", "", panel.title), simplePanel(panel));
   }
 }
-async function select(p, outcome, focus = true) {
+async function select(p, outcome, focus = true, pointer) {
   if (hasEdits() && !outcome) await ask("还有未保存的配置", "继续会放弃这一页的修改。");
   const version = ++serial;
   picked = p;
@@ -204,6 +204,7 @@ async function select(p, outcome, focus = true) {
   }
   if (outcome) editor.bar.scrollIntoView({block:"nearest"});
   await panels(p, extra, cid);
+  if (pointer && version === serial) editor.reveal(pointer);
 }
 export async function plugins(ctx, target) {
   context = ctx;
@@ -212,8 +213,8 @@ export async function plugins(ctx, target) {
   const list = await api(companionPath(ctx.cid) + "/plugins?detail=1");
   if (!ctx.valid()) return;
   items = list.map(p => Object.hasOwn(categories, p.category) ? p : {...p, category:"other"});
-  const selected = items.find(x => x.id === (target || picked?.id)) || items[0];
-  if (selected) await select(selected, null, !!target);
+  const selected = items.find(x => x.id === (target?.id || picked?.id)) || items[0];
+  if (selected) await select(selected, null, !!target, selected.id === target?.id ? target.pointer : undefined);
   else {
     picked = undefined;
     renderList();
