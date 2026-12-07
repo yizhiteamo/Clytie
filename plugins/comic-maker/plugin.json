@@ -4,7 +4,7 @@
   "name": "漫画工具",
   "summary": "用角色参考图和逐页分镜画漫画，可在页眉页脚排字。",
   "category": "tool",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "requires": {
     "sdk": ">=0.34,<1.0"
   },
@@ -32,7 +32,7 @@
           "note": "可能要等几分钟"
         },
         "factory": "create_draw",
-        "description": "按分镜绘制漫画。对方没指定内容时，换一个和最近几部不同的题材和场景，可以画日常、吃东西、出门玩、做手工或碰到的小麻烦，不要总是冒险或寻宝。对方指定了页数或格数就照做。没指定页数时按内容决定，通常 1–4 页。每页 1–10 格，通常 4–9 格。铺垫用小而多的格子，高潮、开场或反转可用大格、全宽格或整页一格。各页版式要有变化，不要都是同样的网格。每格可标 size，每页可写 layout。每页最好不超过 4 个角色，以便分配参考图。每格写清场景、动作和表情。台词要短，数字、产品名和来源写在配文里。只用角色表的 ID 和 self。不画真人长相，用文字或不露脸的剪影代替。同一场景跨页、剧情紧接上一页时标 continues。换场景或换话题时省略，例如每日一报每页讲一条新闻。大多数时候画独立短篇。有了新点子才续画已有连载；开新连载要有能撑起几话的设定。",
+        "description": "按分镜绘制漫画。对方没指定内容时，换一个和最近几部不同的题材和场景，可以画日常、吃东西、出门玩、做手工或碰到的小麻烦，不要总是冒险或寻宝。对方指定了页数或格数就照做。没指定页数时按内容决定，通常 1–4 页。每页 1–10 格，通常 4–9 格。铺垫用小而多的格子，高潮、开场或反转可用大格、全宽格或整页一格。各页版式要有变化，不要都是同样的网格。每格可标 size，每页可写 layout。每页最好不超过 4 个角色，以便分配参考图。每格写清场景、动作和表情。台词要短，数字、产品名和来源写在配文里。只用角色表的 ID 和 self。不画真人长相，用文字或不露脸的剪影代替。同一场景跨页、剧情紧接上一页时标 continues。换场景或换话题时省略，例如每日一报每页讲一条新闻。独立短篇和连载都可以画。有主线时，主线日按卷纲画下一话。本卷讲完时设 series.arc_end 为 true。其他时候想接着讲某部连载，就续画。开新连载要有能撑起几话的设定。",
         "when_not_to_use": "讨论漫画、转述画漫画的要求、明确拒绝画漫画时不用。",
         "examples": [
           {
@@ -188,6 +188,7 @@
                   "minLength": 1,
                   "maxLength": 200
                 },
+                "arc_end": {"type": "boolean", "description": "仅续画主线时可用，本话结束当前卷。"},
                 "finale": {
                   "type": "boolean"
                 }
@@ -216,7 +217,7 @@
     ],
     "context_section": {
       "handler": "contribute",
-      "budget_chars": 1600,
+      "budget_chars": 2200,
       "when_tool": "draw_comic"
     },
     "cli_commands": [
@@ -371,6 +372,34 @@
         }
       },
       {
+        "name": "series-create",
+        "handler": "series_create",
+        "help": "开一部连载，附上卷纲即为主线",
+        "args": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "companion_id": {"type": "string", "pattern": "^[a-zA-Z0-9_-]+$"},
+            "title": {"type": "string", "minLength": 1, "maxLength": 30},
+            "premise": {"type": "string", "minLength": 1, "maxLength": 300},
+            "where": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^(?!feed:)\\S+(?![\\s\\S])"},
+            "outline": {
+              "type": "array", "minItems": 1, "maxItems": 12,
+              "items": {
+                "type": "object", "additionalProperties": false,
+                "properties": {
+                  "title": {"type": "string", "minLength": 1, "maxLength": 30},
+                  "summary": {"type": "string", "minLength": 1, "maxLength": 300},
+                  "episodes": {"type": "integer", "minimum": 1, "maximum": 20}
+                },
+                "required": ["title", "summary"]
+              }
+            }
+          },
+          "required": ["companion_id", "where", "title", "premise"]
+        }
+      },
+      {
         "name": "series-list",
         "handler": "series_list",
         "help": "列出连载",
@@ -391,7 +420,7 @@
       {
         "name": "series-set",
         "handler": "series_set",
-        "help": "修改连载状态",
+        "help": "修改连载状态、卷纲、当前卷或未开画的归属",
         "args": {
           "type": "object",
           "additionalProperties": false,
@@ -404,6 +433,20 @@
               "type": "string",
               "pattern": "^s[1-9][0-9]*$"
             },
+            "where": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^(?!feed:)\\S+(?![\\s\\S])"},
+            "outline": {
+              "type": "array", "minItems": 1, "maxItems": 12,
+              "items": {
+                "type": "object", "additionalProperties": false,
+                "properties": {
+                  "title": {"type": "string", "minLength": 1, "maxLength": 30},
+                  "summary": {"type": "string", "minLength": 1, "maxLength": 300},
+                  "episodes": {"type": "integer", "minimum": 1, "maximum": 20}
+                },
+                "required": ["title", "summary"]
+              }
+            },
+            "arc": {"type": "integer", "minimum": 1, "maximum": 12},
             "status": {
               "enum": [
                 "active",
@@ -414,8 +457,7 @@
           },
           "required": [
             "companion_id",
-            "id",
-            "status"
+            "id"
           ]
         }
       }
@@ -440,6 +482,12 @@
         "path": "/plugins/comic-maker/series",
         "handler": "list_series",
         "audit": false
+      },
+      {
+        "method": "POST",
+        "path": "/plugins/comic-maker/series/create",
+        "handler": "create_series",
+        "audit": true
       },
       {
         "method": "POST",
