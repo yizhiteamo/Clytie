@@ -238,7 +238,7 @@
 - **结果**：
   - `respond` 为真，叫名字的批次 `calling_me` 也不为假：照常处理。这次判断的结果当作 `chat-timing` 的判断结果，不再判断第二次；
   - `respond` 为假，或者判断失败、超时：不回应，这一批记为 `catch_up`，只当聊天记录（用户 2026-11-28 确认：判断失败时不回）。空出的名额不补给别人。
-- 用本伴侣配置的同一个模型，超时同 `attention.judge.seconds`。审计 `model.usage`，`purpose = attention`，只记 token、耗时和结果字段。每个群每次恢复最多判断 `group_people_max`（3）次。
+- 用本伴侣配置的同一个模型（U1c 起，设置了 `attention.judge.model` 时用它），超时同 `attention.judge.seconds`。审计 `model.usage`，`purpose = attention`，只记 token、耗时和结果字段。每个群每次恢复最多判断 `group_people_max`（3）次。
 
 ### 16.4 配置
 
