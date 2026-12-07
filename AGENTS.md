@@ -167,7 +167,7 @@ Codex 向用户报告进度时固定为四项，每项一两句，总共不超�
 | `docs/architecture/task-feedback-spec.md` | B15 看不到任务表情时先说一句：按会话类型声明表情回应、本轮状态提示、接单时发出 |
 | `docs/architecture/image-input-spec.md` | V3 插件使用聊天中的图片：`media.inbound.read`、`image_input`、临时引用、需要确认的权限、改图带图；V3b 画到她自己时附上形象参考图 |
 | `docs/architecture/ability-spec.md` | B14 能力感知：清单的 `ability`、本体能力、谁能用、私人能力、"你会做的事"、SDK 版本范围 |
-| `docs/architecture/voice-spec.md` | B12 听语音：取语音文件、`transcriber` 扩展点、等转写再处理、占位、本机转写插件 `local-whisper`；B12a 提示词表 |
+| `docs/architecture/voice-spec.md` | B12 听语音：取语音文件、`transcriber` 扩展点、等转写再处理、占位、本机转写插件 `local-whisper`；B12a 提示词表；B12b 云端转写 `openai-transcribe` 和权限 `audio.upload` |
 | `docs/architecture/catch-up-spec.md` | B11 掉线期间的消息补收：什么时候补、怎样判断看过、私聊和群的规则、她怎样回应、补收不到时、平台插件的历史读取；B11b 没发出去的消息和较早的群消息 |
 | `docs/architecture/forward-spec.md` | B19 看合并转发和分享卡片：`forward` 消息段（SDK 0.33）、取出转发内容、上下文展开、转发里的图片、分享卡片 |
 | `docs/architecture/runtime-services-spec.md` | 阶段二运行时服务：插件凭据、生产 HTTP/WebSocket |
@@ -176,7 +176,7 @@ Codex 向用户报告进度时固定为四项，每项一两句，总共不超�
 | `docs/architecture/supervisor-spec.md` | A4.1 守护进程：健康、重启、通知、安全停止、全部静默 |
 | `docs/design/supervisor.md` | 守护进程 |
 | `docs/architecture/self-config-spec.md` | B20 她自己调整习惯：`core_adjust_setting`、Schema 的 `x-companion`（SDK 0.35）、伴侣配置的 `self_config`、次数和间隔、修改记录和改回 |
-| `docs/architecture/webui-spec.md` | U1 WebUI 精简版：页面服务、总览和告示牌、插件与配置、改配置服务、她的作品、插件面板和 `x-ui`（SDK 0.34）、视觉标准 |
+| `docs/architecture/webui-spec.md` | U1 WebUI 精简版：页面服务、总览和告示牌、插件与配置、改配置服务、她的作品、插件面板和 `x-ui`（SDK 0.34）、视觉标准；U1c 模型页、`x-ui.model`（SDK 0.37）、轻量判断单独选模型 |
 | `docs/design/webui-mockup/index.html` | U1 界面样稿（虚构数据），WebUI 的视觉标准 |
 | `docs/design/webui.md` | WebUI |
 | `docs/design/affect.md` | 情感模块 |

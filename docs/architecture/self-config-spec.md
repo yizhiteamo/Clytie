@@ -49,6 +49,7 @@
   - 时刻 `"HH:MM"`（`pattern` 为时刻格式，或 `x-ui.widget = time`）；
   - 固定长度的数字数组（`minItems = maxItems`，例如 `silence_hours: [2, 3]`）。
 - 标了凭据引用或 `x-ui.readonly` 的节点不能同时标 `x-companion`，清单校验报错。
+- 标了 `x-ui.model` 的节点（选模型的字段，webui-spec §14.2）也不能同时标 `x-companion`，清单校验报错。模型只有主人能改（用户 2026-12-07 确认）。
 - `x-companion` 只影响她能不能改，不影响页面和其他行为。旧插件没有这个标记，不受影响。
 
 ## 4. 主人开放哪些项：`self_config`
