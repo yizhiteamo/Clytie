@@ -292,8 +292,12 @@ class ComicTool:
             for ref in selected[len(labels) :]:
                 labels.append(" / ".join(r for r in cast if ref in portraits[r]))
             prompt = render_prompt(story, n, cast, descriptions, style, labels)
+            if row and row.get("outline"):
+                prompt += "\n当前卷名：" + row["outline"][row["arc"] - 1]["title"]
             if previous:
-                prompt += "\n上一话梗概（只用于衔接剧情，不画进本页）：" + previous["synopsis"]
+                prompt += "\n最近几话梗概（只用于衔接剧情，不画进本页）：\n" + "\n".join(
+                    f"第 {item['number']} 话：{item['synopsis']}" for item in row["episodes"][-3:]
+                )
             try:
                 result = await service.call(
                     "render",

@@ -10,7 +10,7 @@ from clytie.sdk.types import ContextSection
 
 from .imports import import_command, process
 from .media import typeset
-from .series import Series, origin
+from .series import Series, belongs_to, main_block, origin
 from .storyboard import ComicTool, visible
 
 STAGE_NOTE = (
@@ -98,8 +98,8 @@ class Plugin:
         status = "self 可用。" if request.has_appearance else "self 无形象资料。"
         rows = await self.ctx.storage.get(recent_key(conversation)) if conversation else []
         here, elsewhere = [], []
+        main = None
         if conversation:
-            owner = origin(conversation)
             actor = getattr(request, "actor", None)
             owner_private = (
                 conversation.kind == "private" and actor is not None and actor.role == "owner"
@@ -108,17 +108,19 @@ class Plugin:
                 if row["status"] != "active":
                     continue
                 count = len(row["episodes"])
-                if row["origin"] == owner:
-                    here.append(
-                        (
-                            f"{row['id']}《{row['title']}》{count} 话",
-                            row["episodes"][-1]["synopsis"][:60],
-                        )
-                    )
+                if belongs_to(row["origin"], conversation):
+                    if row.get("outline"):
+                        main = row
+                    else:
+                        synopsis = row["episodes"][-1]["synopsis"][:60] if count else ""
+                        here.append((f"{row['id']}《{row['title']}》{count} 话", synopsis))
                 elif owner_private:
-                    elsewhere.append(f"《{row['title']}》{row['origin']['kind']}，{count} 话")
+                    mark = "主线" if row.get("outline") else ""
+                    elsewhere.append(f"{mark}《{row['title']}》{row['origin']['kind']}，{count} 话")
 
-        def build(synopses, details, names_only, budget=None):
+        def build(level, budget=None):
+            # C3c first shortens the recap, then the premise and outline. C3b follows.
+            synopses, details, names_only = level < 3, level < 4, level >= 6
             lines = [status]
             for role in roles:
                 label = role["name"]
@@ -131,8 +133,11 @@ class Plugin:
                 lines.append(label)
             roster = "\n".join(lines)
             series_lines = [
-                title + ("：" + synopsis if synopses else "") for title, synopsis in here
+                title + ("：" + synopsis if synopses and synopsis else "")
+                for title, synopsis in here
             ]
+            if main:
+                series_lines.insert(0, main_block(main, level))
             series_lines.extend(elsewhere)
             listing = "\n连载中：\n" + "\n".join(series_lines) if series_lines else ""
             recent = recent_text(rows, budget)
@@ -144,29 +149,20 @@ class Plugin:
             return roster + recent + listing
 
         stage = self.ctx.config.get("stage", "")
-        if stage:
-            budget = min(1600, request.budget_chars)
-            for setting, synopses, details, names_only in [
-                (stage, True, True, False),
-                (stage, False, True, False),
-                (stage, False, False, False),
-                (stage[:150], False, False, False),
-                (stage[:150], False, False, True),
-            ]:
-                body = build(synopses, details, names_only)
-                text = f"舞台：{setting}\n{STAGE_NOTE}\n{body}"
+        if stage or main:
+            budget = min(2200, request.budget_chars)
+            for level in range(0 if main else 2, 7):
+                text = build(level)
+                if stage:
+                    setting = stage if level < 5 else stage[:150]
+                    text = f"舞台：{setting}\n{STAGE_NOTE}\n{text}"
                 if len(text) <= budget:
                     return ContextSection(title="漫画角色表", text=text, priority=100)
 
-        # An absent stage and one that cannot fit both use the original C3 section.
+        # C3 fallback omits the whole stage. Preserve the main heading before trimming.
         budget = min(1200, request.budget_chars)
-        for options in [
-            (True, True, False),
-            (False, True, False),
-            (False, False, False),
-            (False, False, True),
-        ]:
-            text = build(*options, budget=budget)
+        for level in (6,) if main else (2, 3, 4, 6):
+            text = build(level, budget=budget)
             if len(text) <= budget:
                 break
         return ContextSection(title="漫画角色表", text=text[:budget], priority=100)
@@ -199,13 +195,14 @@ class Plugin:
         statuses = {"active": "连载中", "paused": "暂停", "finished": "完结"}
         items = []
         for row in (await self.series.rows())[:100]:
-            last = row["episodes"][-1]
+            last = row["episodes"][-1] if row["episodes"] else None
+            date = last["date"] if last else "未开画"
             items.append(
                 {
                     "id": row["id"],
                     "title": row["title"],
-                    "subtitle": f"{row['id']} · {last['date']} · {row['origin']['kind']}",
-                    "text": "上一话：" + last["synopsis"],
+                    "subtitle": f"{row['id']} · {date} · {row['origin']['kind']}",
+                    "text": "上一话：" + last["synopsis"] if last else "尚未画第一话。",
                     "chips": [statuses[row["status"]]],
                     "progress": {"done": len(row["episodes"])},
                 }
@@ -238,27 +235,44 @@ class Plugin:
         return {"status": 200, "json": {"items": items}}
 
     async def list_series(self, request):
-        rows = [
-            {
-                "id": row["id"],
-                "title": row["title"],
-                "status": row["status"],
-                "origin": row["origin"]["kind"],
-                "episodes": len(row["episodes"]),
-                "updated": row["episodes"][-1]["date"],
-            }
-            for row in await self.series.rows()
-        ]
+        rows = []
+        for row in await self.series.rows():
+            owner = row["origin"]
+            label = owner["kind"]
+            if label == "未开始":
+                label = f"{owner['where']}（类型待定）"
+            rows.append(
+                {
+                    "id": row["id"],
+                    "title": row["title"],
+                    "status": row["status"],
+                    "origin": label,
+                    "episodes": len(row["episodes"]),
+                    "updated": row["episodes"][-1]["date"] if row["episodes"] else "—",
+                    "arc": row["arc"] if row.get("outline") else None,
+                    "arcs": len(row.get("outline", [])),
+                }
+            )
         return {"status": 200, "json": {"series": rows}}
 
-    async def set_series(self, request):
-        data = request["json"]
+    async def create_series(self, request):
         async with self.series_lock:
             try:
-                await self.series.set_status(data.get("id"), data.get("status"))
+                series_id = await self.series.create(request["json"])
             except ValueError as exc:
                 return {"status": 400, "json": {"description": str(exc)}}
-        return {"status": 200, "json": {"description": "已更新连载状态。"}}
+        return {
+            "status": 200,
+            "json": {"id": series_id, "description": f"已创建连载 {series_id}。"},
+        }
+
+    async def set_series(self, request):
+        async with self.series_lock:
+            try:
+                await self.series.update(request["json"])
+            except ValueError as exc:
+                return {"status": 400, "json": {"description": str(exc)}}
+        return {"status": 200, "json": {"description": "已更新连载。"}}
 
     async def series_list(self, args, api):
         path = f"/api/v1/companions/{args['companion_id']}/plugins/comic-maker/series"
@@ -266,17 +280,23 @@ class Plugin:
         if not response.json["ok"]:
             return 1
         for row in response.json["result"]["series"]:
+            progress = f" 第 {row['arc']}/{row['arcs']} 卷" if row.get("arc") else ""
             print(
                 f"{row['id']} 《{row['title']}》 {row['status']} {row['origin']} "
-                f"{row['episodes']} 话 {row['updated']}"
+                f"{row['episodes']} 话 {row['updated']}{progress}"
             )
         return 0
 
+    async def series_create(self, args, api):
+        return await self.change_series(args, api, "create")
+
     async def series_set(self, args, api):
-        path = f"/api/v1/companions/{args['companion_id']}/plugins/comic-maker/series/status"
-        response = await api.request(
-            "POST", path, json={"id": args["id"], "status": args["status"]}
-        )
+        return await self.change_series(args, api, "status")
+
+    async def change_series(self, args, api, action):
+        path = f"/api/v1/companions/{args['companion_id']}/plugins/comic-maker/series/{action}"
+        data = {k: v for k, v in args.items() if k != "companion_id"}
+        response = await api.request("POST", path, json=data)
         print((response.json.get("result") or {}).get("description", "未能更新连载。"))
         return 0 if response.json["ok"] else 1
 

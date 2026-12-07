@@ -966,6 +966,64 @@ async def test_feed_service_inherits_virtual_group_and_owner_scope(tmp_path, gro
         await finish(agent)
 
 
+async def test_owner_created_main_story_in_feed_invocation(setup_agent, monkeypatch):
+    from clytie.api.operations import plugin_route
+
+    from .host_helpers import enable
+    from .test_vision_image import encoded_image
+
+    panel = {"scene": "虚构的纸港", "characters": [], "dialogue": []}
+    agent, channel, model = await setup_agent(
+        tool(
+            "draw_comic",
+            title="钟楼",
+            pages=[{"panels": [panel]}],
+            series={"id": "s1", "arc_end": True, "synopsis": "晨雾散去"},
+        ),
+        stop("纸船进港"),
+        proactive={"tools": {"draw_comic": {"daily": 1}}},
+    )
+    host = agent.host
+    settings = {
+        "comic-maker": {},
+        "image-gen": {
+            "config": {"backends": [{"model": "fictional-image", "api_key_ref": "test_key"}]}
+        },
+    }
+    host.configure(agent.cid, plugins=settings)
+    comic = (await enable(host, "comic-maker")).plugin
+    agent.config["plugins"].update(dict.fromkeys(settings, {"enabled": True}))
+    data = {
+        "where": "feed",
+        "title": "纸船",
+        "premise": "在纸港寻找钟楼",
+        "outline": [{"title": "晨雾", "summary": "钟楼只在下雨时出现"}],
+    }
+    result = await plugin_route(
+        host,
+        agent.cid,
+        host.clock,
+        dict(pid="comic-maker", method="POST", subpath="series/create", query={}, json=data),
+    )
+    assert result["status"] == 200
+    prompts = []
+
+    async def render(prompt, images, size, cancel):
+        prompts.append(prompt)
+        return encoded_image("PNG"), "image/png", {}
+
+    backend = host.runtimes[agent.cid, "image-gen"].plugin.backends[0]
+    monkeypatch.setattr(backend, "render", render)
+    await submit(agent, tools=True)
+    await agent.drain()
+    assert "钟楼只在下雨时出现" in str(model.requests[0].messages)
+    assert len(prompts) == 1 and "晨雾" in prompts[0] and "钟楼只在下雨时出现" not in prompts[0]
+    row = await comic.ctx.storage.get("series.s1")
+    assert row["status"] == "finished" and row["origin"]["conversation_id"] == "feed:fake"
+    assert row["episodes"][0]["arc"] == 1
+    assert len(channel.posts) == 1 and len(channel.posts[0][1]) == 1
+
+
 async def test_feed_assembles_only_available_tool_sections_in_virtual_conversation(
     setup_agent, monkeypatch
 ):

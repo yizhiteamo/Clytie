@@ -229,6 +229,15 @@ async def test_config_rejects_inverted_limits(tmp_path):
         {"min_daily": 3, "max_daily": 2},
         {"comic_days_per_week": -1},
         {"comic_days_per_week": 8},
+        {"main_days_per_week": -1},
+        {"main_days_per_week": 8},
+        {"comic_genres": [""]},
+        {"comic_genres": ["花" * 31]},
+        {"comic_genres": ["纸船"] * 21},
+        {"comic_window": {"start": "14:00"}},
+        {"comic_window": {"start": "10:00", "end": "24:00"}},
+        {"topics": {"main": ""}},
+        {"topics": {"main": "花" * 301}},
         {"topics": {"comic": ""}},
         {"topics": {"comic": "花" * 301}},
         {"chances_per_day": -1},
@@ -269,6 +278,7 @@ async def test_comic_retries_once_then_declines(tmp_path, admission):
         min_daily=0,
         retry_minutes=30,
         topics={"comic": "虚构纸船剧场"},
+        comic_genres=[],
     )
     # Keep both attempts inside the active window.
     first = datetime(2000, 1, 2, 11, tzinfo=TZ)
@@ -308,3 +318,262 @@ async def test_comic_disabled(tmp_path):
     plugin, _ = await setup(tmp_path, min_daily=0)
     state = await status(plugin)
     assert state["comic_days"] == [] and state["comic_at"] is None and not state["schedule"]
+
+
+def test_main_settings_are_owner_only_and_grouped():
+    manifest = json.loads((ROOT / "plugin.json").read_text("utf-8"))
+    schema = manifest["config"]
+    assert manifest["version"] == "0.5.0"
+    assert Draft202012Validator(schema).is_valid(
+        {
+            "main_days_per_week": 7,
+            "comic_genres": ["纸船", "风筝"],
+            "comic_window": {"start": "19:00", "end": "22:00"},
+            "topics": {"main": "虚构连载"},
+        }
+    )
+    groups = {g["title"]: g["keys"] for g in schema["x-ui"]["groups"]}
+    assert "main_days_per_week" in groups["每天发几条"]
+    assert "comic_window" in groups["什么时候发"]
+    assert {"comic_genres", "topics"} <= set(groups["话题"])
+    properties = schema["properties"]
+    assert properties["main_days_per_week"]["default"] == 0
+    assert "default" not in properties["comic_window"]
+    for key in ("main_days_per_week", "comic_window", "comic_genres", "topics"):
+        assert "x-companion" not in str(properties[key])
+
+
+@pytest.mark.parametrize("comic, main", [(6, 5), (2, 5), (0, 7), (7, 0)])
+async def test_main_days_subset_capped_and_persisted(tmp_path, comic, main):
+    plugin, ctx = await setup(
+        tmp_path, comic_days_per_week=comic, main_days_per_week=main, min_daily=0
+    )
+    sunday = await status(plugin)
+    assert len(sunday["main_days"]) == min(comic, main, 1)
+    ctx.clock.set(datetime(2000, 1, 3, tzinfo=TZ))
+    monday = await status(plugin)
+    assert len(set(monday["main_days"])) == min(comic, main)
+    assert set(monday["main_days"]) <= set(monday["comic_days"])
+    restarted = type(plugin)()
+    await restarted.start(ctx)
+    assert await status(restarted) == monday
+
+
+async def test_changed_comic_count_caps_main_days_and_keeps_schedule_consistent(tmp_path):
+    plugin, ctx = await setup(tmp_path, comic_days_per_week=7, main_days_per_week=5, min_daily=0)
+    ctx.clock.set(datetime(2000, 1, 3, tzinfo=TZ))
+    await status(plugin)
+    for count in (2, 0, 7):
+        ctx.config = {**ctx.config, "comic_days_per_week": count}
+        plugin = type(plugin)()
+        await plugin.start(ctx)
+        state = await status(plugin)
+        assert len(state["comic_days"]) == count
+        assert len(state["main_days"]) == min(count, 5)
+        assert set(state["main_days"]) <= set(state["comic_days"])
+        today = "2000-01-03" in state["comic_days"]
+        assert bool(state["comic_at"]) == bool(state["next_at"]) == today
+        assert len(state["schedule"]) == int(today)
+
+
+async def test_main_day_uses_custom_topic_without_genre(tmp_path):
+    plugin, ctx = await setup(
+        tmp_path,
+        min_daily=0,
+        comic_days_per_week=7,
+        main_days_per_week=1,
+        comic_genres=["风筝"],
+        topics={"main": "画纸船的下一话。"},
+    )
+    await next_tick(plugin, ctx)
+    assert ctx.feed.calls == [{"topic": "画纸船的下一话。", "reason": "comic", "tools": True}]
+
+
+async def test_genres_do_not_repeat_across_restart_and_week_change(tmp_path):
+    plugin, ctx = await setup(
+        tmp_path,
+        min_daily=0,
+        comic_days_per_week=7,
+        comic_genres=["风筝", "风筝", "纸船"],
+        topics={"comic": "画番外。"},
+    )
+    for day in range(2, 8):
+        ctx.clock.set(datetime(2000, 1, day, tzinfo=TZ))
+        plugin = type(plugin)()
+        await plugin.start(ctx)
+        await next_tick(plugin, ctx)
+    topics = [call["topic"] for call in ctx.feed.calls]
+    assert set(topics) == {"画番外。这次可以试试：风筝", "画番外。这次可以试试：纸船"}
+    assert all(a != b for a, b in zip(topics, topics[1:]))
+    assert "纸船" not in str(await status(plugin))
+
+
+async def test_empty_genres_preserve_topic(tmp_path):
+    plugin, ctx = await setup(
+        tmp_path, min_daily=0, comic_days_per_week=7, comic_genres=[], topics={"comic": "画番外。"}
+    )
+    await next_tick(plugin, ctx)
+    assert ctx.feed.calls[0]["topic"] == "画番外。"
+
+
+@pytest.mark.parametrize("genres", [["风筝"], ["风筝", "风筝"]])
+async def test_single_distinct_genre_is_used_every_time(tmp_path, genres):
+    plugin, ctx = await setup(
+        tmp_path, min_daily=0, comic_days_per_week=7, comic_genres=genres, topics={"comic": "画。"}
+    )
+    await next_tick(plugin, ctx)
+    ctx.clock.set(datetime(2000, 1, 3, tzinfo=TZ))
+    await next_tick(plugin, ctx)
+    assert [call["topic"] for call in ctx.feed.calls] == ["画。这次可以试试：风筝"] * 2
+
+
+async def test_default_genres_preserve_legacy_schedule_and_empty_list_wording(tmp_path):
+    schema = json.loads((ROOT / "plugin.json").read_text("utf-8"))["config"]["properties"]
+    genres = ["冒险探索", "悬疑解谜", "比赛对决", "节日活动", "某个角色的单人故事", "日常小事"]
+    assert schema["comic_genres"]["default"] == genres
+    original = (
+        "你有点想画个小剧场发到动态。可以是独立的短篇，也可以接着画你的连载；没什么想画的就不画。"
+    )
+    plans = []
+    for options in ({}, {"comic_genres": []}):
+        plugin, ctx = await setup(tmp_path, min_daily=0, comic_days_per_week=3, **options)
+        first = await status(plugin)
+        assert first["main_days"] == [] and len(first["schedule"]) == 1
+        await next_tick(plugin, ctx)
+        [call] = ctx.feed.calls
+        if options:
+            assert call["topic"] == original
+        else:
+            assert call["topic"] in [original + "这次可以试试：" + genre for genre in genres]
+        ctx.clock.set(datetime(2000, 1, 3, tzinfo=TZ))
+        monday = await status(plugin)
+        plans.append((first["schedule"], monday["comic_days"], monday["schedule"]))
+    assert plans[0] == plans[1]
+
+
+async def test_upgrade_keeps_comic_slot_and_selects_main_days(tmp_path):
+    plugin, ctx = await setup(tmp_path, min_daily=0, comic_days_per_week=7)
+    old = await ctx.storage.get("schedule")
+    old.pop("main_days", None)
+    await ctx.storage.set("schedule", old)
+    ctx.config = {**ctx.config, "main_days_per_week": 1}
+    restarted = type(plugin)()
+    await restarted.start(ctx)
+    state = await status(restarted)
+    assert state["main_days"] == old["comic_days"]
+    assert state["schedule"] == old["schedule"]
+    await next_tick(restarted, ctx)
+    assert ctx.feed.calls[0]["topic"] == (
+        "今天是你的主线更新日。接着画主线的下一话，发到动态；"
+        "主线已经完结或者没有主线，就画一个番外。没想好就不画。"
+    )
+
+
+@pytest.mark.parametrize(
+    "active, window, valid",
+    [
+        (("10:00", "23:00"), ("10:00", "23:00"), True),
+        (("10:00", "23:00"), ("09:59", "17:00"), False),
+        (("10:00", "23:00"), ("15:00", "23:01"), False),
+        (("10:00", "23:00"), ("15:00", "15:00"), False),
+        (("10:00", "23:00"), ("17:00", "15:00"), False),
+        (("21:00", "02:00"), ("23:59", "00:01"), True),
+        (("21:00", "02:00"), ("00:30", "01:00"), True),
+        (("21:00", "02:00"), ("01:00", "22:00"), False),
+        (("21:00", "02:00"), ("21:00", "02:01"), False),
+    ],
+)
+async def test_comic_window_must_fit_active_hours(tmp_path, active, window, valid):
+    plugin, ctx = await setup(
+        tmp_path,
+        comic_days_per_week=7,
+        min_daily=0,
+        active_hours={"from": active[0], "to": active[1]},
+        comic_window={"start": window[0], "end": window[1]},
+    )
+    state = await status(plugin)
+    if not valid:
+        assert state["configuration_error"] == "invalid_configuration"
+        await plugin.on_tick(None)
+        assert not ctx.feed.calls
+        return
+    assert state["configuration_error"] is None
+    wall = datetime.fromisoformat(state["comic_at"]).astimezone(TZ).strftime("%H:%M")
+    start, end = window
+    assert (start <= wall < end) if start < end else (start <= wall or wall < end)
+
+
+@pytest.mark.parametrize("reason", ["gap", "busy", "paused", "late_tick"])
+async def test_comic_window_excludes_end_even_on_deferral(tmp_path, reason):
+    plugin, ctx = await setup(
+        tmp_path,
+        comic_days_per_week=7,
+        min_daily=0,
+        comic_window={"start": "19:00", "end": "19:01"},
+    )
+    instant = datetime(2000, 1, 2, 19, tzinfo=TZ)
+    assert datetime.fromisoformat((await status(plugin))["next_at"]) == instant
+    if reason == "gap":
+        ctx.feed.last_sent_at = instant - timedelta(minutes=119)
+        ctx.feed.sent_today = 1
+    elif reason in {"busy", "paused"}:
+        ctx.feed.admission = reason
+    ctx.clock.set(instant + timedelta(minutes=int(reason == "late_tick")))
+    await plugin.on_tick(None)
+    assert (await status(plugin))["next_at"] is None
+    assert len(ctx.feed.calls) == int(reason in {"busy", "paused"})
+
+
+async def test_changed_window_only_replans_unconsumed_comic_slot(tmp_path):
+    plugin, ctx = await setup(
+        tmp_path,
+        comic_days_per_week=7,
+        chances_per_day=2,
+        comic_window={"start": "18:00", "end": "18:01"},
+    )
+    daily = [s for s in (await status(plugin))["schedule"] if s["kind"] != "comic"]
+    ctx.config = {**ctx.config, "comic_window": {"start": "19:00", "end": "19:01"}}
+    restarted = type(plugin)()
+    await restarted.start(ctx)
+    state = await status(restarted)
+    assert [s for s in state["schedule"] if s["kind"] != "comic"] == daily
+    assert datetime.fromisoformat(state["comic_at"]) == datetime(2000, 1, 2, 19, tzinfo=TZ)
+    ctx.clock.set(datetime(2000, 1, 2, 19, 5, tzinfo=TZ))
+    await restarted.start(ctx)
+    ctx.config = {**ctx.config, "comic_window": {"start": "20:00", "end": "20:01"}}
+    await restarted.start(ctx)
+    assert all(slot["kind"] != "comic" for slot in restarted.state["queue"])
+
+
+async def test_default_genre_stays_same_on_retry_after_restart(tmp_path):
+    plugin, ctx = await setup(tmp_path, comic_days_per_week=7, min_daily=0, retry_minutes=30)
+    first = datetime(2000, 1, 2, 11, tzinfo=TZ)
+    plugin.state["queue"] = [{"kind": "comic", "at": first.isoformat()}]
+    ctx.feed.admission = "busy"
+    await next_tick(plugin, ctx)
+    restarted = type(plugin)()
+    await restarted.start(ctx)
+    ctx.feed.admission = "accepted"
+    assert await next_tick(restarted, ctx) == first + timedelta(minutes=30)
+    assert len(ctx.feed.calls) == 2 and ctx.feed.calls[0] == ctx.feed.calls[1]
+    assert "这次可以试试：" in ctx.feed.calls[0]["topic"]
+
+
+@pytest.mark.parametrize("late_tick", [False, True])
+async def test_overnight_comic_deferral_cannot_jump_to_next_window(tmp_path, late_tick):
+    plugin, ctx = await setup(
+        tmp_path,
+        min_daily=0,
+        comic_days_per_week=7,
+        min_gap_minutes=240,
+        active_hours={"from": "12:00", "to": "11:00"},
+        comic_window={"start": "13:00", "end": "10:00"},
+    )
+    first = datetime(2000, 1, 2, 9, 30, tzinfo=TZ)
+    plugin.state["queue"] = [{"kind": "comic", "at": first.isoformat()}]
+    ctx.feed.last_sent_at = first
+    ctx.feed.sent_today = 1
+    ctx.clock.set(first + timedelta(hours=4 if late_tick else 0))
+    await plugin.on_tick(None)
+    assert not ctx.feed.calls
+    assert (await status(plugin))["next_at"] is None
