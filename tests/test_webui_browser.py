@@ -492,7 +492,8 @@ class Tab:
           .map(el => [el.className, el.offsetWidth, el.offsetHeight])""")
         assert not small, (page, width, small)
         mode = os.getenv("CLYTIE_WEBUI_SCREENSHOTS")
-        if not mode or (milestone == "b20") != (mode == "b20"):
+        habits = mode in {"b20", "b20b"}
+        if not mode or ((habits or milestone) and milestone != mode):
             return
         if mode == "u1b" and page not in {
             "feed",
@@ -503,11 +504,11 @@ class Tab:
             "overview-panels",
         }:
             return
-        directory = Path(".cache") / (mode if mode in {"u1b", "b20"} else "u1a") / "screenshots"
+        directory = Path(".cache") / (mode if mode == "u1b" or habits else "u1a") / "screenshots"
         directory.mkdir(parents=True, exist_ok=True)
         height = (
             940
-            if page == "viewer" or mode == "b20"
+            if page == "viewer" or habits
             else await self.script("document.documentElement.scrollHeight")
         )
         await self.call(
@@ -517,7 +518,7 @@ class Tab:
             deviceScaleFactor=1,
             mobile=False,
         )
-        if mode != "b20":
+        if not habits:
             await self.script("scrollTo(0,0)")
         await self.script("document.fonts.ready.then(() => true)")
         await self.script("""Promise.all([...document.images].filter(i=>i.getClientRects().length)

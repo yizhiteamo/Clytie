@@ -1,4 +1,4 @@
-"""B20 页面冒烟。沿用 U1 的临时浏览器、回环服务和虚构插件。"""
+"""B20b 页面冒烟。沿用 U1 的临时浏览器、回环服务和虚构插件。"""
 
 import json
 import os
@@ -211,7 +211,7 @@ async def exercise(tab, backend, width):
     assert await tab.script("document.querySelector('.lab [title]').title") == REASON
     assert await tab.script("document.querySelector('.history').innerText.includes('你让她改的')")
     await tab.script("document.querySelector('.config').scrollIntoView({block:'start'})")
-    await tab.capture("before", width, milestone="b20")
+    await tab.capture("before", width, milestone="b20b")
     await tab.click(".adjust-enable")
     await tab.until("q('.adjust-options:not([hidden])')")
     assert await tab.script("document.querySelector('[aria-label=每周天数最小]').value") == "0"
@@ -225,7 +225,7 @@ async def exercise(tab, backend, width):
     await fill(tab, "休息时长第 2 项", 13)
     await tab.until("q('.savebar .primary').disabled")
     await fill(tab, "休息时长第 2 项", 3.5)
-    await tab.capture("expanded", width, milestone="b20")
+    await tab.capture("expanded", width, milestone="b20b")
     await tab.click(".savebar .primary")
     await tab.until("q('dialog[open]') && q('#message').innerText.includes('她能调整的范围')")
     assert backend.plan == dict(
@@ -237,7 +237,7 @@ async def exercise(tab, backend, width):
         "q('#message').innerText.includes('1–5') && q('#message').innerText.includes('先问')"
     )
     assert backend.rule is None
-    await tab.capture("review", width, milestone="b20")
+    await tab.capture("review", width, milestone="b20b")
     await tab.click("#answer .primary")
     await tab.until("q('.savebar.clean') && q('.config').innerText.includes('她会先问你')")
     await tab.click('[data-page="overview"]')
@@ -247,7 +247,7 @@ async def exercise(tab, backend, width):
     assert await tab.script("document.querySelector('#habits-body h3').innerText") == "日常随笔"
     for text in ("每周天数", "1–5", "她自己的想法", "你让她改的", "每天 2 次", "6 天", RESTART):
         assert await tab.script(f"document.querySelector('#habits').innerText.includes('{text}')")
-    await tab.capture("overview", width, milestone="b20")
+    await tab.capture("overview", width, milestone="b20b")
     await tab.click("#habits .link")
     await tab.until(
         "!q('#page-plugins').hidden && q('.adjust-enable')?.checked && "
@@ -312,9 +312,9 @@ async def test_self_config_browser_smoke(tmp_path):
                 await exercise(tab, backend, width)
     finally:
         await server.close()
-    if os.getenv("CLYTIE_WEBUI_SCREENSHOTS") == "b20":
+    if os.getenv("CLYTIE_WEBUI_SCREENSHOTS") == "b20b":
         head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-        directory = Path(".cache/b20/screenshots")
+        directory = Path(".cache/b20b/screenshots")
         manifest = [
             dict(file=f"{name}-{width}.png", width=width, commit=head)
             for width in (1280, 800)
