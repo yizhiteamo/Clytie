@@ -502,7 +502,7 @@ def test_manifest_tool_constraints_and_confirmation():
         "default": 2,
     }
     section = manifest["contributes"]["context_section"]
-    assert section["budget_chars"] == 1600 and section["when_tool"] == "draw_comic"
+    assert section["budget_chars"] == 2200 and section["when_tool"] == "draw_comic"
     commit_route = next(r for r in manifest["contributes"]["api_routes"] if r["method"] == "POST")
     assert commit_route["confirm"] and commit_route["admin_password"]
 
@@ -880,7 +880,7 @@ async def test_stage_budget_compression_order(comic):
         "小剧场默认在这个舞台上演；独立短篇和每日一报也可以换别的场景。"
         "舞台只是漫画里的设定，聊天时不把它当成自己真实的经历。"
     )
-    for n in range(8):
+    for n in range(12):
         role = character(character_id=f"sprout-{n}", keywords=["花" * 120])
         await ctx.storage.set("character." + role["character_id"], role)
     role.update(personality="喜欢押韵", relation="同船伙伴")
@@ -892,11 +892,14 @@ async def test_stage_budget_compression_order(comic):
     full = (await plugin.contribute(req)).text
     prefix = f"舞台：{stage}\n{note}\n"
     assert full.startswith(prefix + "self 可用。")
-    assert 1200 < len(full) <= 1600 and "纸船找到了港口" in full
-    ctx.config = {"stage": stage + "岛" * (1601 - len(full))}
+    assert 1600 < len(full) <= 2200 and "纸船找到了港口" in full
+    # Exceed the plugin budget even when the host offers more.
+    await ctx.storage.set(
+        "character.sprout-11", {**role, "keywords": ["花" * (120 + 2201 - len(full))]}
+    )
     capped = (await plugin.contribute(req)).text
-    assert len(capped) <= 1600 and "纸船找到了港口" not in capped
-    ctx.config = {"stage": stage}
+    assert len(capped) <= 2200 and "纸船找到了港口" not in capped
+    await ctx.storage.set("character.sprout-11", role)
     expected = full
     for before, after in [
         ("：纸船找到了港口", ""),
@@ -909,7 +912,7 @@ async def test_stage_budget_compression_order(comic):
         assert (await plugin.contribute(req)).text == expected
     req.budget_chars = len(expected) - 1
     names_only = (await plugin.contribute(req)).text
-    assert names_only == re.sub(r"（sprout-\d）花+", "", expected)
+    assert names_only == re.sub(r"（sprout-\d+）花+", "", expected)
     req.budget_chars = len(names_only)
     assert (await plugin.contribute(req)).text == names_only
     req.budget_chars -= 1
@@ -1211,3 +1214,323 @@ async def test_missing_persistent_reference_keeps_episode_and_next_synopsis(comi
     assert second.status == "ok" and len(second.assets) == 1
     assert renderer.requests[-1]["references"] == []
     assert saved["episodes"][0]["synopsis"] in renderer.requests[-1]["prompt"]
+
+
+OUTLINE = [
+    {"title": "纸港晨雾", "summary": "循纸鹤的影子找到钟楼", "episodes": 3},
+    {"title": "灯塔夜航", "summary": "点亮一座沉睡的灯塔"},
+]
+
+
+async def create_main(plugin, **overrides):
+    return await plugin.create_series(
+        {"json": {**NEW, "where": "test_group", "outline": OUTLINE, **overrides}}
+    )
+
+
+async def update_series(plugin, **changes):
+    return await plugin.set_series({"json": {"id": "s1", **changes}})
+
+
+def context_for(conv, *, owner=False, budget=3000):
+    return SimpleNamespace(
+        conversation=conv,
+        has_appearance=False,
+        budget_chars=budget,
+        actor=SimpleNamespace(role="owner") if owner else None,
+    )
+
+
+async def test_series_create_cli_feed_scope_and_zero_episodes(comic, capsys):
+    plugin, ctx, renderer = comic
+    manifest = json.loads((ROOT / "plugin.json").read_bytes())["contributes"]
+    commands = {cmd["name"]: cmd for cmd in manifest["cli_commands"]}
+
+    class Api:
+        async def request(self, method, path, **kwargs):
+            routes = manifest["api_routes"]
+            (route,) = [r for r in routes if r["method"] == method and path.endswith(r["path"])]
+            response = await getattr(plugin, route["handler"])(kwargs)
+            return SimpleNamespace(
+                json={"ok": response["status"] == 200, "result": response["json"]}
+            )
+
+    async def command(name, **kwargs):
+        args = {"companion_id": "companion_a", **kwargs}
+        cmd = commands[name]
+        Draft202012Validator(cmd["args"]).validate(args)
+        return await getattr(plugin, cmd["handler"])(args, Api())
+
+    assert await command("series-create", **NEW, where="feed", outline=OUTLINE) == 0
+    row = await ctx.storage.get("series.s1")
+    assert row["arc"] == 1 and row["status"] == "active" and row["episodes"] == []
+    assert (await works(plugin, "series"))[0]["progress"]["done"] == 0
+    assert await command("series-list") == 0
+    listing = capsys.readouterr().out
+    assert "第 1/2 卷" in listing and "0 话" in listing and "动态" in listing
+    assert OUTLINE[0]["summary"] not in listing
+    group = sample_conversation()
+    private = group.model_copy(update={"kind": "private", "conversation_id": "test_private"})
+    for conv in (group, private):
+        assert (await draw(plugin, episode(id="s1"), conversation=conv)).status == "error"
+        assert NEW["title"] not in (await plugin.contribute(context_for(conv))).text
+    assert not renderer.requests
+    elsewhere = (await plugin.contribute(context_for(private, owner=True))).text
+    assert elsewhere.splitlines()[-1] == "主线《纸船游记》动态，0 话"
+    assert all(
+        v not in elsewhere
+        for v in ("s1", NEW["premise"], OUTLINE[0]["summary"], OUTLINE[1]["title"])
+    )
+    feed = group.model_copy(update={"channel_id": "fake", "conversation_id": "feed:fake"})
+    assert "本卷已画 0 话" in (await plugin.contribute(context_for(feed))).text
+    assert (await draw(plugin, episode(id="s1"), conversation=feed)).status == "ok"
+    assert await command("series-set", id="s1", arc=2, outline=OUTLINE) == 0
+    assert await command("series-list") == 0
+    assert "第 2/2 卷" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"where": None},
+        {"where": " "},
+        {"where": "feed:fake"},
+        {"where": {}},
+        {"title": "灯" * 31},
+        {"premise": "灯" * 301},
+        {"outline": []},
+        {"outline": None},
+        {"outline": OUTLINE * 7},
+        {"outline": [{}]},
+        *[
+            {"outline": [{**OUTLINE[0], **item}]}
+            for item in (
+                {"title": "卷" * 31},
+                {"summary": "文" * 301},
+                {"title": " "},
+                {"episodes": 0},
+                {"episodes": 21},
+                {"episodes": True},
+                {"episodes": 1.5},
+                {"unexpected": "x"},
+            )
+        ],
+    ],
+)
+async def test_main_story_validation(comic, changes):
+    plugin, ctx, _ = comic
+    assert (await create_main(plugin, **changes))["status"] == 400
+    assert not await ctx.storage.keys("series.")
+
+
+async def test_main_story_exclusivity_capacity_and_reactivation(comic):
+    plugin, ctx, _ = comic
+    ctx.config = {"max_active_series": 1}
+    assert (await create_main(plugin))["status"] == 200
+    full = await create_main(plugin, where="feed")
+    assert full["status"] == 400 and "暂停" in full["json"]["description"]
+    assert (await update_series(plugin, status="paused"))["status"] == 200
+    assert (await create_main(plugin))["status"] == 400
+    assert (await update_series(plugin, status="finished"))["status"] == 200
+    assert (await create_main(plugin))["status"] == 200
+    assert (await update_series(plugin, status="paused"))["status"] == 400
+    assert (await plugin.set_series({"json": {"id": "s2", "status": "paused"}}))["status"] == 200
+    assert (await update_series(plugin, status="active"))["status"] == 400
+    assert (await ctx.storage.get("series.s1"))["status"] == "finished"
+
+
+async def test_arc_end_success_failure_finale_and_ordinary_series(comic):
+    plugin, ctx, renderer = comic
+    assert (await create_main(plugin))["status"] == 200
+    renderer.fail_on = 2
+    story = episode(id="s1", arc_end=True)
+    story["pages"].append({"panels": [panel()]})
+    assert (await draw(plugin, story)).status == "error"
+    saved = await ctx.storage.get("series.s1")
+    assert saved["arc"] == 1 and not saved["episodes"]
+    for n in (1, 2):
+        assert (await draw(plugin, episode(id="s1", arc_end=True))).status == "ok"
+        saved = await ctx.storage.get("series.s1")
+        assert saved["episodes"][-1]["arc"] == n
+        assert saved["status"] == ("active" if n == 1 else "finished")
+        assert saved["arc"] == 2
+    assert (await draw(plugin, episode(new=NEW))).status == "ok"
+    count = len(renderer.requests)
+    assert (await draw(plugin, episode(id="s2", arc_end=True))).status == "error"
+    assert isinstance(await draw(plugin, episode(new=NEW, arc_end=True)), Denial)
+    assert isinstance(await draw(plugin, episode(id="s2", arc_end="yes")), Denial)
+    assert len(renderer.requests) == count
+
+
+async def test_replace_outline_jump_and_concurrent_edit(comic):
+    plugin, ctx, _ = comic
+    await create_main(plugin)
+    assert (await update_series(plugin, arc=2))["status"] == 200
+    for changes in (
+        {"outline": OUTLINE[:1]},
+        {"arc": 0},
+        {"arc": True},
+        {"arc": 3},
+        {"outline": []},
+        {},
+    ):
+        assert (await update_series(plugin, **changes))["status"] == 400
+    replacement = [*OUTLINE, {"title": "港口重逢", "summary": "旧友带着纸鹤归来"}]
+    assert (await update_series(plugin, outline=replacement, arc=3))["status"] == 200
+    async with blocked_render(comic) as (started, release, start):
+        task = start(episode(id="s1"))
+        await settle_until(lambda: bool(started))
+        assert (await update_series(plugin, arc=1))["status"] == 400
+        assert (await update_series(plugin, outline=OUTLINE))["status"] == 400
+        release.set()
+        assert (await task).status == "ok"
+    row = await ctx.storage.get("series.s1")
+    assert row["arc"] == row["episodes"][0]["arc"] == 3 and row["outline"] == replacement
+
+
+@pytest.mark.parametrize("main", [True, False])
+async def test_three_synopses_and_only_arc_title_in_prompt(comic, main):
+    plugin, _, renderer = comic
+    if main:
+        await create_main(plugin)
+    else:
+        assert (await plugin.create_series({"json": {**NEW, "where": "test_group"}}))[
+            "status"
+        ] == 200
+    for n in range(5):
+        assert (await draw(plugin, episode(id="s1", synopsis=f"回忆{n}"))).status == "ok"
+        prompt = renderer.requests[-1]["prompt"]
+        assert re.findall(r"回忆\d", prompt) == [f"回忆{i}" for i in range(max(0, n - 3), n)]
+        assert ("只用于衔接剧情，不画进本页" in prompt) == bool(n)
+        assert (OUTLINE[0]["title"] in prompt) == main
+        assert all(arc["summary"] not in prompt for arc in OUTLINE)
+        assert OUTLINE[1]["title"] not in prompt
+
+
+@pytest.mark.parametrize("kind, label", [("group", "群"), ("private", "私聊")])
+async def test_correct_where_and_bind_only_after_success(comic, kind, label, capsys):
+    plugin, ctx, renderer = comic
+    await create_main(plugin, where="typo_chat")
+    api = SimpleNamespace()
+
+    async def request(method, path):
+        return SimpleNamespace(json={"ok": True, "result": (await plugin.list_series({}))["json"]})
+
+    api.request = request
+    await plugin.series_list({"companion_id": "companion_a"}, api)
+    listing = capsys.readouterr().out
+    assert "typo_chat" in listing and "类型待定" in listing
+    owner = sample_conversation().model_copy(
+        update={"kind": "private", "conversation_id": "owner_dm"}
+    )
+    other = (await plugin.contribute(context_for(owner, owner=True))).text
+    assert "未开始" in other and "typo_chat" not in other
+    assert (await update_series(plugin, where="test_group"))["status"] == 200
+    old = sample_conversation().model_copy(update={"conversation_id": "typo_chat"})
+    assert (await draw(plugin, episode(id="s1"), conversation=old)).status == "error"
+    conv = sample_conversation().model_copy(update={"kind": kind})
+    renderer.fail_on = 1
+    before = await ctx.storage.get("series.s1")
+    assert (await draw(plugin, episode(id="s1"), conversation=conv)).status == "error"
+    assert await ctx.storage.get("series.s1") == before
+    assert (await draw(plugin, episode(id="s1"), conversation=conv)).status == "ok"
+    await plugin.series_list({"companion_id": "companion_a"}, api)
+    listing = capsys.readouterr().out
+    assert label in listing and "类型待定" not in listing and "test_group" not in listing
+    assert (await ctx.storage.get("series.s1"))["origin"]["kind"] == label
+    rejected = await update_series(plugin, where="feed")
+    assert rejected["status"] == 400 and "已画过的连载不能改归属" in rejected["json"]["description"]
+    channel = conv.model_copy(update={"channel_id": "another_channel"})
+    assert (await draw(plugin, episode(id="s1"), conversation=channel)).status == "error"
+
+
+async def test_create_while_drawing_and_duplicate_main_on_update(comic):
+    plugin, ctx, _ = comic
+    ctx.config = {"max_active_series": 2}
+    async with blocked_render(comic) as (started, release, start):
+        drawing = start(episode(new=NEW))
+        await settle_until(lambda: bool(started))
+        assert (await create_main(plugin, where="feed"))["status"] == 200
+        assert (await create_main(plugin))["status"] == 400
+        release.set()
+        assert (await drawing).status == "ok"
+    assert (await update_series(plugin, outline=OUTLINE))["status"] == 200
+    assert (await plugin.set_series({"json": {"id": "s2", "where": "test_group"}}))["status"] == 400
+    assert (await draw(plugin, episode(id="s1", arc_end=True))).status == "ok"
+    assert (await ctx.storage.get("series.s1"))["arc"] == 2
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        "feed",
+        "test_group",
+        "remote:fictional",
+        "灯" * 128,
+        "",
+        "test room",
+        "room\n",
+        "灯" * 129,
+        "feed:any",
+    ],
+)
+async def test_where_format_for_create_and_set(comic, where):
+    plugin, _, _ = comic
+    valid = where in {"feed", "test_group", "remote:fictional", "灯" * 128}
+    result = await create_main(plugin, where=where)
+    assert result["status"] == (200 if valid else 400)
+    if not valid:
+        await create_main(plugin)
+    assert (await update_series(plugin, where=where))["status"] == (200 if valid else 400)
+
+
+async def test_main_block_progress_order_and_all_compression_levels(comic):
+    plugin, ctx, _ = comic
+    stage = "风" * 260
+    ctx.config = {"stage": stage}
+    premise = "海" * 220
+    summary = "灯" * 210
+    await create_main(
+        plugin, premise=premise, outline=[{**OUTLINE[0], "summary": summary}, OUTLINE[1]]
+    )
+    await ctx.storage.set(
+        "character.sprout", character(personality="喜欢押韵", relation="同船伙伴")
+    )
+    await draw(plugin, episode(new={"title": "普通纸船", "premise": "港口练习"}))
+    for i in range(1, 4):
+        await draw(plugin, episode(id="s1", synopsis=f"启程{i}" + "星" * 65))
+    req = context_for(sample_conversation())
+    full = (await plugin.contribute(req)).text
+    first = "主线《纸船游记》（s1）：第 1/2 卷「纸港晨雾」，本卷已画 3 话（计划约 3 话）。共 3 话。"
+    regular = "s2《普通纸船》1 话：纸船找到了港口"
+    assert (
+        first + "\n基本设定：" + premise + "\n本卷大纲：" + summary + "\n下一卷：「灯塔夜航」"
+        in full
+    )
+    assert full.index(first) < full.index(regular)
+    assert all(f"启程{i}" + "星" * 57 in full for i in range(1, 4)) and "星" * 58 not in full
+    expected = full
+    for missing, kept in [
+        (["启程1", "启程2"], ["启程3", premise, summary]),
+        ([premise, summary], [premise[:120], summary[:120], regular]),
+        (["纸船找到了港口", "启程3"], ["喜欢押韵", "本卷大纲"]),
+        (["喜欢押韵", "同船伙伴"], [stage, "花店"]),
+        ([stage], [stage[:150], "花店", "本卷大纲"]),
+        (
+            ["花店", "本卷大纲", "基本设定", "下一卷", "最近几话", "arc_end"],
+            [first, "嫩芽", stage[:150]],
+        ),
+    ]:
+        req.budget_chars = len(expected) - 1
+        expected = (await plugin.contribute(req)).text
+        assert all(s not in expected for s in missing) and all(s in expected for s in kept)
+        assert len(expected) <= req.budget_chars
+    req.budget_chars = len(expected) - 1
+    short = (await plugin.contribute(req)).text
+    assert first in short and "舞台" not in short
+    assert (await update_series(plugin, arc=2))["status"] == 200
+    ctx.config = {}
+    req.budget_chars = 2200
+    last = (await plugin.contribute(req)).text
+    assert "第 2/2 卷「灯塔夜航」，本卷已画 0 话。共 3 话。" in last
+    assert "计划约" not in last and "下一卷" not in last and regular in last

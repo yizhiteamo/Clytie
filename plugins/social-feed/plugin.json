@@ -4,7 +4,7 @@
   "name": "她的动态",
   "summary": "在活跃时间内提醒伴侣写动态。",
   "category": "behavior",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "requires": {"sdk": ">=0.35,<1.0"},
   "entry": "plugin:Plugin",
   "permissions": ["feed.submit"],
@@ -21,9 +21,9 @@
   },
   "config": {
     "x-ui": {"groups": [
-      {"title": "每天发几条", "keys": ["min_daily", "max_daily", "chances_per_day", "comic_days_per_week"]},
-      {"title": "什么时候发", "keys": ["active_hours", "min_gap_minutes", "retry_minutes"]},
-      {"title": "话题", "keys": ["topics"]}
+      {"title": "每天发几条", "keys": ["min_daily", "max_daily", "chances_per_day", "comic_days_per_week", "main_days_per_week"]},
+      {"title": "什么时候发", "keys": ["active_hours", "comic_window", "min_gap_minutes", "retry_minutes"]},
+      {"title": "话题", "keys": ["topics", "comic_genres"]}
     ]},
     "type": "object",
     "additionalProperties": false,
@@ -38,6 +38,16 @@
         "x-companion": {"adjustable": true},
         "x-ui": {"label": "每周小剧场", "help": "每周选几天提醒她画小剧场，设为零就不提醒。", "widget": "week-dots", "unit": "天"},
         "type": "integer", "minimum": 0, "maximum": 7, "default": 3
+      },
+      "main_days_per_week": {
+        "x-ui": {"label": "每周主线日", "help": "从每周的小剧场日里选几天提醒她续画主线。最多选到当周的小剧场天数。", "widget": "week-dots", "unit": "天"},
+        "type": "integer", "minimum": 0, "maximum": 7, "default": 0
+      },
+      "comic_genres": {
+        "x-ui": {"label": "番外题材", "help": "番外日随机给一个题材。有多种题材时避免连续重复，留空就只用番外话题。"},
+        "type": "array", "maxItems": 20,
+        "items": {"type": "string", "minLength": 1, "maxLength": 30},
+        "default": ["冒险探索", "悬疑解谜", "比赛对决", "节日活动", "某个角色的单人故事", "日常小事"]
       },
       "min_daily": {
         "x-companion": {"adjustable": true},
@@ -76,6 +86,20 @@
           }
         }
       },
+      "comic_window": {
+        "x-ui": {"label": "小剧场时段", "help": "须完整落在活跃时段内。不设置时使用整个活跃时段。"},
+        "type": "object", "additionalProperties": false, "required": ["start", "end"],
+        "properties": {
+          "start": {
+            "x-ui": {"label": "开始时间", "widget": "time"},
+            "type": "string", "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"
+          },
+          "end": {
+            "x-ui": {"label": "结束时间", "widget": "time"},
+            "type": "string", "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"
+          }
+        }
+      },
       "topics": {
         "x-ui": {"label": "话题提示", "help": "她收到这些提示后，自己决定写什么。"},
         "type": "object", "additionalProperties": false,
@@ -85,8 +109,12 @@
             "type": "string", "minLength": 1, "maxLength": 300, "default": "今天可以发一条动态，写写在做的事、想到的事或看到的东西，也可以配张自己画的图。"
           },
           "comic": {
-            "x-ui": {"label": "小剧场话题", "help": "轮到小剧场日时，给她这句提示。", "widget": "textarea"},
+            "x-ui": {"label": "番外话题", "help": "轮到番外日时，给她这句提示。", "widget": "textarea"},
             "type": "string", "minLength": 1, "maxLength": 300, "default": "你有点想画个小剧场发到动态。可以是独立的短篇，也可以接着画你的连载；没什么想画的就不画。"
+          },
+          "main": {
+            "x-ui": {"label": "主线话题", "help": "轮到主线日时，提醒她续画主线。", "widget": "textarea"},
+            "type": "string", "minLength": 1, "maxLength": 300, "default": "今天是你的主线更新日。接着画主线的下一话，发到动态；主线已经完结或者没有主线，就画一个番外。没想好就不画。"
           },
           "chance": {
             "x-ui": {"label": "自由发挥的话题", "help": "让她自由决定要不要发动态时，给她这句提示。", "widget": "textarea"},
