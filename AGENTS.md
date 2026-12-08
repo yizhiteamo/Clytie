@@ -165,7 +165,7 @@ Codex 向用户报告进度时固定为四项，每项一两句，总共不超�
 | `docs/architecture/feed-spec.md` | D1 她的动态：平台的发动态能力（SDK 0.32）、在对外场景中写动态、主人让她发和删、最近的动态、`social-feed` 插件；D1b 分享到群、D1c 分享时先说一句 |
 | `docs/architecture/speech-style-spec.md` | B16 说话风格：本体的说话规则和开关、主人纠正说法时记下、上线前后的统计 |
 | `docs/architecture/task-feedback-spec.md` | B15 看不到任务表情时先说一句：按会话类型声明表情回应、本轮状态提示、接单时发出 |
-| `docs/architecture/image-input-spec.md` | V3 插件使用聊天中的图片：`media.inbound.read`、`image_input`、临时引用、需要确认的权限、改图带图；V3b 画到她自己时附上形象参考图 |
+| `docs/architecture/image-input-spec.md` | V3 插件使用聊天中的图片：`media.inbound.read`、`image_input`、临时引用、需要确认的权限、改图带图；V3b 画到她自己时附上形象参考图；V3c 画形象时的自然遮挡 |
 | `docs/architecture/ability-spec.md` | B14 能力感知：清单的 `ability`、本体能力、谁能用、私人能力、"你会做的事"、SDK 版本范围 |
 | `docs/architecture/voice-spec.md` | B12 听语音：取语音文件、`transcriber` 扩展点、等转写再处理、占位、本机转写插件 `local-whisper`；B12a 提示词表；B12b 云端转写 `openai-transcribe` 和权限 `audio.upload` |
 | `docs/architecture/catch-up-spec.md` | B11 掉线期间的消息补收：什么时候补、怎样判断看过、私聊和群的规则、她怎样回应、补收不到时、平台插件的历史读取；B11b 没发出去的消息和较早的群消息 |
