@@ -8,6 +8,10 @@ REFERENCE_USE = (
     "形象参考只用来确定这个角色的样子：脸、发型发色、眼睛、耳朵、角、翅膀、尾巴。"
     "不要把参考图的构图、背景、文字或其他人物画进结果；多视角设定图只取一个人物。"
 )
+OCCLUSION = (
+    "参考图展示的是这个角色没有遮挡时的样子。在新画面里按服装、姿势和视角自然遮挡，"
+    "遵循透视和物理：穿在外面的衣服会盖住身上的特征，被盖住的地方把衣服撑起，有开口才露出来。"
+)
 EDIT_GUIDANCE = "没有另外要求时，保留原图的构图、姿势、背景和画风，只把指定的人物换成这个角色。"
 CLOTHING = "服装按描述；没有说明时，改图保留原图的服装，新画用形象参考中的服装。"
 DESCRIPTION = "这个角色的外貌描述：{description}"
@@ -36,7 +40,7 @@ def compose(prompt, description, sources, references, edit):
         if sources:
             lines.append(SOURCE_RANGE.format(span=span(1, sources)))
         lines.append(REFERENCE_RANGE.format(span=span(sources + 1, sources + references)))
-        lines.append(REFERENCE_USE)
+        lines.extend((REFERENCE_USE, OCCLUSION))
         if edit:
             lines.append(EDIT_GUIDANCE)
         lines.append(CLOTHING)

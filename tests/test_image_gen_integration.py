@@ -176,7 +176,7 @@ def test_with_self_definition_is_stable_across_appearance_approval():
     from .host_helpers import ROOT
 
     manifest = json.loads((ROOT / "plugins/image-gen/plugin.json").read_bytes())
-    assert manifest["version"] == "0.3.0" and "appearance.read" in manifest["permissions"]
+    assert manifest["version"] == "0.3.1" and "appearance.read" in manifest["permissions"]
     for tool in manifest["contributes"]["tools"]:
         for grants in (set(), {"media.inbound.read"}):
             before = plugin_tool(tool, grants)
@@ -188,3 +188,34 @@ def test_with_self_definition_is_stable_across_appearance_approval():
                 "type": "boolean",
                 "default": False,
             }
+
+
+@pytest.mark.parametrize("plugin", ["image-gen", "comic-maker"])
+def test_occlusion_tool_descriptions_and_stable_definitions(plugin):
+    from .host_helpers import ROOT
+
+    path = ROOT / "plugins" / plugin / "plugin.json"
+    expected = {
+        "image-gen": {"draw_image", "edit_image"},
+        "comic-maker": {"draw_comic"},
+    }
+
+    def definitions():
+        manifest = json.loads(path.read_bytes())
+        grants = set(manifest["permissions"])
+        return {
+            item["name"]: plugin_tool(item, grants) for item in manifest["contributes"]["tools"]
+        }
+
+    first, second = definitions(), definitions()
+    assert first.keys() == second.keys() == expected[plugin]
+    for name, tool in first.items():
+        assert tool.model_dump_json() == second[name].model_dump_json()
+        if name == "draw_comic":
+            anchor = "每格写清场景、动作和表情。"
+            guidance = "服装或姿势会遮住角色的某些特征时，在那一格写清楚。"
+        else:
+            anchor = "画面里有你自己时，把 with_self 设为 true，会附上你的形象参考；只画其他事物时不用设。"
+            guidance = "画到你自己时，在描述里写清服装和姿势会怎样遮住或带动你身上的特征，比如兜帽、斗篷和角、翅膀、尾巴的关系。"
+        assert anchor + guidance in tool.description
+        assert tool.description.count(guidance) == 1
