@@ -68,6 +68,7 @@
 | `task_reactions` | 否 | 任务状态回应设置（kernel-spec §13.5），子字段见下 |
 | `speech` | 否 | 说话设置（speech-style-spec §3.3，B16），子字段见下 |
 | `feed` | 否 | 她的动态（feed-spec §8，D1），子字段见下；不写时没有动态 |
+| `model_outage` | 否 | 模型连不上时的重试和补回（model-outage-spec §8，B21），子字段见该节 |
 
 **A3.2 新配置**（按 `agent-spec.md` 第 14 节同步）：
 
@@ -76,7 +77,9 @@
 | `names.internal_scenes` | 场景名列表 | `[owner_private]` | 见下方校验规则 |
 | `agent.max_tool_rounds` | 整数 | 4 | 1–8 |
 | `agent.model_call_seconds` | 整数 | 120 | 10–600 |
-| `replies.fallback_private` | 字符串 | `"刚刚没接上，可以再说一次吗？"` | 0–200 字；空字符串表示不发 |
+| `replies.fallback_private` | 字符串 | `"刚刚卡住了，这条没能回上。"`（B21 起；原默认为"刚刚没接上，可以再说一次吗？"） | 0–200 字；空字符串表示不发 |
+| `replies.network_wait_private` | 字符串 | `"网络有点卡，我缓一下就回你。"` | 0–200 字；空字符串表示不发（B21，model-outage-spec §5） |
+| `replies.source` | 字符串 | `custom` | `custom` 或 `generated`（B21，model-outage-spec §6） |
 | `tasks.cancel_words` | 字符串列表 | `["取消", "停", "停止", "停下", "别做了"]` | 1–20 项，每项 1–10 字 |
 | `boundary.pause_hours` | 整数 | 24 | 1–168 |
 | `boundary.input_filter.words` | 字符串列表 | 空 | 每项 1–100 字 |
