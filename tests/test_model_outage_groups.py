@@ -1,6 +1,7 @@
 """用已封口的断网记录，验证启动恢复、群聊挑选和正常发送。"""
 
 import asyncio
+import sqlite3
 from uuid import uuid4
 
 import pytest
@@ -70,13 +71,42 @@ async def test_three_recent_senders_and_ten_addressed_messages(runtime):
     assert len(channel.sent) == 3
     for trace in omitted:
         assert agent.ledger.get("record", trace)["retry_handled_by"] is None
-    assert "retry_handled_by" not in agent.ledger.get("record", unaddressed)
+    assert agent.ledger.get("record", unaddressed)["retry_handled_by"] is None
     for actor, originals in chosen.items():
         replacements = {agent.ledger.get("record", t)["retry_handled_by"] for t in originals}
         assert len(replacements) == 1
         record = agent.ledger.get("record", replacements.pop())
         assert record["requester"]["actor_id"] == actor
         assert record["retry_of_trace_ids"] == originals
+
+
+async def test_unaddressed_group_records_are_skipped_once_with_audit(runtime):
+    agent, _, _ = runtime
+    ledger = agent.ledger
+    traces = [missed(agent, mention=False) for _ in range(2)]
+    ledger.db.execute("""
+        CREATE TRIGGER stop_skip BEFORE INSERT ON audit
+        WHEN json_extract(NEW.data,'$.result')='skipped'
+        BEGIN SELECT RAISE(ABORT,'skip audit failed'); END
+    """)
+    with pytest.raises(sqlite3.IntegrityError, match="skip audit failed"):
+        await agent.model_outage.refresh()
+    assert all("retry_handled_by" not in ledger.get("record", trace) for trace in traces)
+    ledger.db.execute("DROP TRIGGER stop_skip")
+
+    assert await agent.model_outage.refresh() == []
+    assert all(ledger.get("record", trace)["retry_handled_by"] is None for trace in traces)
+    assert ledger.outage_reply_inputs(agent.clock.now(), 1, 1) == []
+    assert await agent.model_outage.refresh() == []
+    skipped = [a for a in ledger.rows("audit") if a["kind"] == "model_outage.re_reply"]
+    assert len(skipped) == 1
+    assert skipped[0] == {
+        "kind": "model_outage.re_reply",
+        "at": agent.clock.now().isoformat(),
+        "trace_id": None,
+        "result": "skipped",
+        "count": len(traces),
+    }
 
 
 @pytest.mark.parametrize("respond", [False, True])

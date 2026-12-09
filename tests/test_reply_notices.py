@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import jsonschema
+import pytest
 import yaml
 
 from clytie.agent.reply_notices import DEFAULT_TEXT, INSTRUCTION, read_state
@@ -43,6 +44,27 @@ async def test_generated_notices_in_instance_backup(tmp_path):
 
 def response(**groups):
     return {"finish": "stop", "text": json.dumps(groups, ensure_ascii=False)}
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    ["```json\n{}\n```", "以下是候选。\n{}\n以上是全部候选。", "没有返回任何候选对象。"],
+    ids=["code_block", "explanation", "no_json"],
+)
+async def test_reply_notices_parse_model_text(tmp_path, wrapper):
+    groups = {"network_wait": ["稍等"], "fallback": ["这条没回上"]}
+    turn = response(**groups)
+    turn["text"] = wrapper.format(turn["text"])
+    agent, _, _ = await make_agent(tmp_path, turn)
+    try:
+        saved = await agent.reply_notices.generate(force=True)
+        if "{}" in wrapper:
+            assert saved["last_result"]["status"] == "ok"
+            assert saved["candidates"] == groups
+        else:
+            assert saved["last_result"] == {"status": "failed", "reason": "invalid_response"}
+    finally:
+        await finish(agent)
 
 
 async def test_reply_notices_filter_private_projection_metadata_and_usage(tmp_path):

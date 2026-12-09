@@ -11,6 +11,7 @@ from clytie.plugin_host.support import finish_cleanup
 from clytie.sdk.types import ChatMessage, TextPart
 
 from .background_model import generate
+from .judgment import first_object
 from .persona import Persona
 
 DEFAULT_TEXT = {
@@ -54,7 +55,7 @@ def read_state(root):
 
 
 async def filter_candidates(text, outbound):
-    values = json.loads(text)
+    values = first_object(text)
     if (
         not isinstance(values, dict)
         or values.keys() != DEFAULT_TEXT.keys()

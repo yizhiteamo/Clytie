@@ -615,6 +615,7 @@ class Ledger:
         expired = set()
         expired_messages = 0
         exhausted = set()
+        skipped = set()
         with self.transaction():
             for (trace,) in self.db.execute(eligible + " ORDER BY rowid", params).fetchall():
                 sources = self.db.execute(
@@ -632,12 +633,15 @@ class Ledger:
                          ORDER BY i.rowid""",
                     (encode([trace]),),
                 )
-                has_expired = has_current = False
+                has_expired = has_current = has_excluded = False
                 for origin, created, raw, notice in sources:
                     inbound = json.loads(raw)
                     cutoff = cutoffs.get(inbound["conversation"]["kind"])
                     event = project(inbound) if project else inbound
-                    if event is None or cutoff is None:
+                    if event is None:
+                        has_excluded = True
+                        continue
+                    if cutoff is None:
                         continue
                     if datetime.fromisoformat(created) <= cutoff:
                         expired.add(origin)
@@ -646,14 +650,20 @@ class Ledger:
                     else:
                         has_current = True
                         result.append((trace, event, created, bool(notice)))
-                if has_expired and not has_current:
+                if has_current:
+                    continue
+                if has_expired:
                     exhausted.add(trace)
-            for trace in expired | exhausted:
+                elif has_excluded:
+                    skipped.add(trace)
+            for trace in expired | exhausted | skipped:
                 record = self.get("record", trace)
                 record["retry_handled_by"] = None
                 self.put("record", trace, record)
             if expired:
                 self.audit("model_outage.re_reply", result="expired", count=expired_messages)
+            if skipped:
+                self.audit("model_outage.re_reply", result="skipped", count=len(skipped))
         return result
 
     def source_inbound(self, record):
