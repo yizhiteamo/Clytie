@@ -214,6 +214,64 @@ async def test_new_outage_can_send_another_notice(runtime):
     assert len(audits(agent, "model_outage.started")) == 2
 
 
+@pytest.mark.parametrize("ending", ["model_unreachable", "model_error", "cancelled"])
+async def test_scheduled_failure_after_restart_sends_no_private_notice(runtime, ending):
+    agent, channel, model = runtime
+    agent.config["replies"] = {
+        "network_wait_private": "虚构的等待提示",
+        "fallback_private": "虚构的普通提示",
+    }
+    model.turns.extend(
+        [
+            failure(),
+            {
+                "model_unreachable": failure("rate_limited"),
+                "model_error": failure("invalid_response"),
+                "cancelled": {"finish": "cancelled"},
+            }[ending],
+        ]
+    )
+    original = await reply(agent)
+    old = agent.model_outage
+    old.stop()
+    await old.worker
+    agent.model_outage = ModelOutage(agent)
+    await agent.model_outage.restore()
+    await agent.clock.advance_and_drain(60)
+    await agent.clock.drain(500)
+    await agent.drain()
+    child = agent.ledger.get("record", original["trace_id"])["retry_handled_by"]
+    assert agent.ledger.get("record", child)["error"]["code"] == ending
+    assert [text_parts(i.parts) for i in channel.sent] == ["虚构的等待提示"]
+
+
+@pytest.mark.parametrize("ending", ["model_unreachable", "model_error", "cancelled"])
+async def test_owner_merge_uses_configured_fallback_only_for_non_network_failure(runtime, ending):
+    agent, channel, model = runtime
+    agent.config["replies"] = {
+        "network_wait_private": "虚构的等待提示",
+        "fallback_private": "虚构的普通提示",
+    }
+    model.turns.extend(
+        [
+            failure(),
+            {
+                "model_unreachable": failure("rate_limited"),
+                "model_error": failure("invalid_request"),
+                "cancelled": {"finish": "cancelled"},
+            }[ending],
+        ]
+    )
+    original = await reply(agent)
+    child = await reply(agent, "fictional follow-up")
+    assert child["retry_of_trace_ids"] == [original["trace_id"]]
+    assert child["error"]["code"] == ending
+    expected = ["虚构的等待提示"]
+    if ending == "model_error":
+        expected.append("虚构的普通提示")
+    assert [text_parts(i.parts) for i in channel.sent] == expected
+
+
 async def test_restart_restores_pending_and_restarts_backoff(runtime):
     agent, _, model = runtime
     model.turns.extend([failure(), failure()])
