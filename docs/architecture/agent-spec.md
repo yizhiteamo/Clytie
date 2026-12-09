@@ -369,10 +369,11 @@ B13 起改为：固定开头 → 聊天记录 → 本次消息 → 本轮状态�
 
 适用于：模型返回 `error` / `deadline`、改写后隐私类仍命中、工具循环中出现本体异常。
 
-- **私聊**：发一条兜底回复，文字取 `replies.fallback_private`（默认"刚刚没接上，可以再说一次吗？"；设为空字符串时不发）。兜底回复同样经过出站检查，命中就不发。
+- **私聊**：发一条兜底回复，文字取 `replies.fallback_private`（B21 起默认"刚刚卡住了，这条没能回上。"；设为空字符串时不发）。兜底回复同样经过出站检查，命中就不发。
 - **群聊**：不发任何文字。
 - task 记录照常按 kernel-spec §13.5 显示 ❌ 状态回应。私聊发出兜底回复时附上任务单。
 - 用户取消（`cancelled`）不发兜底回复。
+- **B21 起**（model-outage-spec）：模型返回 `transient`、`rate_limited` 时先在同一条记录内重试；仍失败记为 `model_unreachable`，私聊改发 `replies.network_wait_private`（同一次断网、同一会话只发一次），恢复后补回。提示可以按人设预先生成（`replies.source`）。
 
 ## 11. 日志与账本
 
@@ -383,9 +384,9 @@ B13 起改为：固定开头 → 聊天记录 → 本次消息 → 本轮状态�
 
 对话主干每拿到一个模型结果，就写一条 `model.usage` 审计。复用现有 audit，不迁移账本，不新增查询接口；用量的读取和提醒放到「额度感知」里程碑。
 
-普通回复、工具循环的每一轮和出站改写都在 `_generate` 中记用量。轻量判断和发送前复核以 `purpose=attention` 记录 token、耗时与结构化结果，状态按会话汇总当天调用数和 token。未按时拿到结果的判断记为 `attention.failed`，计入次数，不含 token。后台形象自检另写 `purpose=appearance_check` 的同类审计，只记用量和调用元数据。回想模型和记忆整理插件的 `ctx.model` 走 `RecollectionModel`，已经写 `memory.recollect_model`（含 usage），这里不再重复记录。其他插件的 `ctx.model` 按 runtime-services-spec §6 记 `model.usage`（`purpose = plugin`，B9b）。动态分享到群时的开场白记 `purpose = feed_share_lead`（feed-spec §15.3，D1c），记在这条分享记录下，不计入主回复和轻量判断的统计。总用量 = `model.usage` + `memory.recollect_model`。
+普通回复、工具循环的每一轮和出站改写都在 `_generate` 中记用量。轻量判断和发送前复核以 `purpose=attention` 记录 token、耗时与结构化结果，状态按会话汇总当天调用数和 token。未按时拿到结果的判断记为 `attention.failed`，计入次数，不含 token。后台形象自检另写 `purpose=appearance_check` 的同类审计，只记用量和调用元数据。回想模型和记忆整理插件的 `ctx.model` 走 `RecollectionModel`，已经写 `memory.recollect_model`（含 usage），这里不再重复记录。其他插件的 `ctx.model` 按 runtime-services-spec §6 记 `model.usage`（`purpose = plugin`，B9b）。动态分享到群时的开场白记 `purpose = feed_share_lead`（feed-spec §15.3，D1c），记在这条分享记录下，不计入主回复和轻量判断的统计。按人设生成回复提示记 `purpose = reply_notice`（model-outage-spec §6.2，B21）。总用量 = `model.usage` + `memory.recollect_model`。
 
-**字段**：`trace_id`、`purpose`（`reply`、`rewrite`、`attention`、`appearance_check` 或 `feed_share_lead`；插件调用为 `plugin`）、`plugin`（模型插件 id）、`input_tokens`、`output_tokens`、`finish`、`timing`（`on_time` 或 `late`）。不记录消息、回复、工具参数和凭据。
+**字段**：`trace_id`、`purpose`（`reply`、`rewrite`、`attention`、`appearance_check`、`feed_share_lead` 或 `reply_notice`；插件调用为 `plugin`）、`plugin`（模型插件 id）、`input_tokens`、`output_tokens`、`finish`、`timing`（`on_time` 或 `late`）。不记录消息、回复、工具参数和凭据。
 
 **补充字段**（B7 补测后追加，用户 2026-11-22 确认）：
 - `duration_ms`：从发出模型请求到拿到结果的毫秒数，只算模型调用本身，不含组装上下文。迟到的结果记到它到达为止。轻量判断原来就记这一项。
@@ -467,7 +468,7 @@ B13 起改为：固定开头 → 聊天记录 → 本次消息 → 本轮状态�
 | `names.internal_scenes` | 场景名列表 | `[owner_private]` | 见第 9.1 节 |
 | `agent.max_tool_rounds` | 整数 | 4 | 1–8 |
 | `agent.model_call_seconds` | 整数 | 120 | 10–600 |
-| `replies.fallback_private` | 字符串 | `"刚刚没接上，可以再说一次吗？"` | 0–200 字；空字符串表示不发 |
+| `replies.fallback_private` | 字符串 | `"刚刚卡住了，这条没能回上。"`（B21 起；原默认为"刚刚没接上，可以再说一次吗？"） | 0–200 字；空字符串表示不发 |
 | `tasks.cancel_words` | 字符串列表 | `["取消", "停", "停止", "停下", "别做了"]` | 1–20 项，每项 1–10 字 |
 | `boundary.pause_hours` | 整数 | 24 | 1–168 |
 | `boundary.input_filter.words` | 字符串列表 | 空 | 每项 1–100 字 |
