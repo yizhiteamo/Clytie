@@ -309,6 +309,7 @@ async def capture_online(companion, work, epoch, *, scope="instance", check=None
     from .providers import NamespaceSink, ProviderCapture
     from .source import (
         SourceError,
+        _companion_state,
         _configuration,
         _copy,
         _entry,
@@ -327,7 +328,7 @@ async def capture_online(companion, work, epoch, *, scope="instance", check=None
 
     asset_store = AssetStore(home, companion.clock)
     fixed_assets = {}
-    boundary_raw = None
+    companion_state = {}
     work = Path(work)
     base = home / "companions" / cid
     resources = host.memory_resources.get(cid)
@@ -476,7 +477,7 @@ async def capture_online(companion, work, epoch, *, scope="instance", check=None
                         await monitored(run.prepare())
 
                 async def capture_providers(checkpoint):
-                    nonlocal fixed_assets, boundary_raw
+                    nonlocal fixed_assets, companion_state
                     for run in providers.values():
                         checkpoint()
                         await run.capture(epoch)
@@ -486,11 +487,9 @@ async def capture_online(companion, work, epoch, *, scope="instance", check=None
                         def read_boundary():
                             appearance.verify_versions(home, cid, appearance_versions)
                             _, assets = boundary(asset_store, cid)
-                            state_path = contained(home, base / "boundary/state.json")
-                            raw = _small(state_path) if state_path.exists() else None
-                            return assets, raw
+                            return assets, _companion_state(home, cid)
 
-                        fixed_assets, boundary_raw = await files.run(read_boundary)
+                        fixed_assets, companion_state = await files.run(read_boundary)
                         checkpoint()
 
                 view = await capture_group(
@@ -503,12 +502,8 @@ async def capture_online(companion, work, epoch, *, scope="instance", check=None
                 # 元数据和插件生命周期锁仍持有，业务提交门闩已经释放。
                 paths = await monitored(view.materialize(work / ".core", check=check))
                 view = None
-                if boundary_raw is not None:
-                    entries.append(
-                        await files.run(
-                            _put, work, f"companions/{cid}/boundary/state.json", boundary_raw
-                        )
-                    )
+                for name, raw in companion_state.items():
+                    entries.append(await files.run(_put, work, name, raw))
                 for pid, run in providers.items():
                     await monitored(run.materialize())
                     await run.release()

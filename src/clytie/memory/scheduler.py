@@ -69,6 +69,8 @@ class RecollectionModel:
             result = await agent.host.invoke(
                 agent.cid, reg.plugin_id, "model", reg.key, request, cancel, method="generate"
             )
+            if result.finish in {"stop", "tool_calls"}:
+                agent.model_outage.model_succeeded()
 
         def audit():
             with agent.ledger.transaction():

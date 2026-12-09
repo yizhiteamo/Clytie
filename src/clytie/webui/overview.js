@@ -34,7 +34,8 @@ export function board(items, zone, openPlugin, command, refresh) {
     }, "btn quiet");
     else if (action.type === "plugin") control = button("去确认", () => openPlugin(item.companion, action.plugin), "btn primary");
     else if (action.type === "restart") control = button("重启伴侣", () => command(item.companion, "restart"));
-    else control = button("去看看", () => ask("在命令行查看", action.command, "info"));
+    else control = button(item.kind === "model_outage" ? "查看状态" : "去看看",
+      () => ask("在命令行查看", action.command, "info"));
     const head = el("div", "slip-head", icon(act ? "model" : "behavior"), act ? "要你处理" : "告诉你一声");
     root.append(el("article", act ? "slip act tilt-r" : "slip tilt-l",
       head, span(stamp(item.since, zone), "muted small"), el("p", "", item.text), control));

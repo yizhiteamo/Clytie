@@ -147,6 +147,18 @@ class FictionalAPI:
                         action=None,
                     )
                 )
+            else:
+                items.append(
+                    dict(
+                        id="c",
+                        level="act",
+                        kind="model_outage",
+                        companion=CID,
+                        text="示例模型连接中断",
+                        since=earlier(660),
+                        action=dict(type="cli", command="clytie status"),
+                    )
+                )
             return {"items": items}
         if route == "/board/dismiss":
             assert data == {"id": "b"}
@@ -640,6 +652,12 @@ async def test_browser_smoke(tmp_path):
                 await tab.click("#board .quiet")
                 await tab.until("!q('#board .quiet')")
                 assert backend.dismissed
+                await tab.script("""[...document.querySelectorAll('#board button')]
+                    .find(b => b.textContent === '查看状态').click()""")
+                await tab.until(
+                    "q('dialog[open]') && q('#message').textContent === 'clytie status'"
+                )
+                await tab.click("#answer .primary")
                 await tab.click("#silence-btn")
                 await tab.until("q('dialog[open]')")
                 await tab.click("#answer .primary")

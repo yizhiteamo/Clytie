@@ -2,6 +2,7 @@
 
 import errno
 import json
+from datetime import datetime
 from pathlib import Path
 from sys import platform
 from threading import Event
@@ -50,6 +51,21 @@ def write(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write(path, canonical(value))
+
+
+def model_outage_status(value):
+    if not isinstance(value, dict):
+        return None
+    pending = value.get("pending")
+    if type(pending) is not int or pending < 0:
+        return None
+    try:
+        start = datetime.fromisoformat(value["started_at"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if start.tzinfo is None:
+        return None
+    return {"started_at": start.isoformat(), "pending": pending}
 
 
 class Audit:

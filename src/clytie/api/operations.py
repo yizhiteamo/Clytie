@@ -122,6 +122,11 @@ async def companion_operation(runtime, op, args):
         from .recent_feed import recent_feed
 
         return await recent_feed(runtime.agent, args["limit"])
+    if op == "replies/notices/generate":
+        saved = await runtime.agent.reply_notices.generate(force=True)
+        if saved["last_result"]["status"] != "ok":
+            raise APIError("reply_notice_generation_failed", 503)
+        return {key: saved[key] for key in ("candidates", "generated_at", "last_result")}
     if op == "overview":
         from .overview import live_overview
 

@@ -10,7 +10,20 @@ from clytie import cli
 from clytie.api import local_status
 from clytie.config import load_home
 
-from .test_config import make_home
+from .test_config import make_home, write_yaml
+
+
+def test_status_shows_model_outage_in_instance_timezone(tmp_path, monkeypatch, capsys):
+    from clytie.supervisor.common import write
+
+    home, repo, instance, _ = make_home(tmp_path)
+    instance["timezone"] = "Asia/Shanghai"
+    write_yaml(home / "clytie.local.yaml", instance)
+    status = {"started_at": "2025-01-01T22:34:00+00:00", "pending": 2}
+    write(home / "run/health.json", {"companions": {"companion_a": {"model_outage": status}}})
+    monkeypatch.setattr(cli, "local_status", lambda _: local_status(home, repo_root=repo))
+    assert cli.main(["status", "--home", str(home)]) == 0
+    assert "模型连不上，从 06:34 开始，待补回 2 条" in capsys.readouterr().out
 
 
 def test_status_reads_no_secrets_and_starts_no_runtime(tmp_path, monkeypatch):

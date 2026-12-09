@@ -198,6 +198,29 @@ async def test_health_auth_quota_unknown_protocol(tmp_path):
     await svc.stop()
 
 
+async def test_outage_heartbeat_projects_only_safe_fields_and_clears_on_exit(tmp_path):
+    svc, launcher, clock = await make(tmp_path)
+    cid, child = launcher.children[0]
+    outage = {"started_at": clock.now().isoformat(), "pending": 0}
+    try:
+        await child.heartbeat(model_outage={**outage, "text": "fictional"})
+        await spin()
+        clock.advance(5)
+        await spin()
+        await svc.flush_health()
+        assert read(tmp_path / "run/health.json")["companions"][cid]["model_outage"] == outage
+        await child.heartbeat(model_outage={**outage, "pending": True})
+        await spin()
+        assert not svc.rows[cid].get("model_outage")
+        await child.heartbeat(model_outage=outage)
+        await spin()
+        await child.exit(0)
+        await spin()
+        assert not svc.rows[cid].get("model_outage")
+    finally:
+        await svc.stop()
+
+
 async def test_shutdown_cancel_preserves_all_results(tmp_path):
     svc, launcher, clock = await make(tmp_path, count=2, stop=False)
     task = asyncio.create_task(svc.stop())

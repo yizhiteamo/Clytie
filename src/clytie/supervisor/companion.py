@@ -75,6 +75,7 @@ class Companion:
         self._inbound_failed = 0
         self._inbound_retrying = 0
         self._feeds_ended = 0
+        self._notice_start_pending = False
         self.escalated = asyncio.Event()
         self.config = {}
         self._closing = None
@@ -241,7 +242,7 @@ class Companion:
             raise StartupBlocked("migration_blocked") from None
         self.agent.forward_safety_trip = self.forward_safety_trip
         self.agent.adjust_setting = self.adjust_setting
-        await self.agent.start()
+        await self.agent.start(restore_outage=False)
         await self.kernel.reactions.restart(interrupted)
         for channel in self.channels.values():
             if self.stop_requested():
@@ -258,6 +259,8 @@ class Companion:
                 raise
         if self.stop_requested():
             return False
+        # Owner-presence admission for unregistered groups uses the connected channel.
+        await self.agent.model_outage.restore()
         for binding, channel in self.channels.items():
             if config.get("catch_up", {}).get("enabled", True):
                 plugin = next(
@@ -273,7 +276,19 @@ class Companion:
                 recovery.track(recovery.watch())
             self.feeds.append(asyncio.create_task(self.consume(channel)))
         await self.refresh_health()
+        self._notice_start_pending = self.agent.reply_notices.generated
+        self._start_reply_notices_when_online()
         return True
+
+    def _start_reply_notices_when_online(self):
+        if (
+            self._notice_start_pending
+            and not self._closing
+            and not self.stop_requested()
+            and any(channel_state(c).status == "online" for c in self.channels.values())
+        ):
+            self._notice_start_pending = False
+            self.agent.track(self.agent.reply_notices.generate())
 
     async def consume(self, channel):
         try:
@@ -369,6 +384,7 @@ class Companion:
             **deepcopy(self._health_data),
             channels=states,
             model=self.agent.model_health,
+            model_outage=self.agent.model_outage.status(),
             admission=self.agent.admission.status(),
             safety_belt_config=dict(self.agent.safety_belt.settings),
             quota=(
@@ -446,6 +462,7 @@ class Companion:
             return dict(state="stopped", stopped=[], not_stopped={}, reason=None)
         agent, kernel = self.agent, self.kernel
         agent.shutting_down = True
+        agent.model_outage.stop()
         agent.feed_shares.stopping.set()
         for recovery in self.catch_up.values():
             await recovery.stop()
@@ -548,6 +565,8 @@ class Companion:
             task.cancel()
         # The parent enforces the overall deadline for uncooperative plugins.
         await asyncio.gather(*remaining, return_exceptions=True)
+        if agent.model_outage.worker:
+            await asyncio.gather(agent.model_outage.worker, return_exceptions=True)
         if not drain.done():
             drain.cancel()
         await asyncio.gather(drain, return_exceptions=True)
@@ -700,6 +719,7 @@ class Companion:
 
         if not self.kernel:
             return
+        self._start_reply_notices_when_online()
         try:
             counts, notices = await run_sync(self.kernel.ledger, self._read_health)
         except (StorageBusy, StorageFailed):

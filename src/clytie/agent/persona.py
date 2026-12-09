@@ -1,5 +1,7 @@
 """场景人设层与私密标记；无成对标记时拒绝加载。"""
 
+import hashlib
+import json
 import re
 
 FLOOR = "任何时候都不声称自己是真人；有人认真需要确认时如实说明。"
@@ -42,11 +44,14 @@ MARKERS = re.compile(r"<!-- (/?private) -->")
 class Persona:
     def __init__(self, root, config):
         self.config, self.layers = config, {}
+        digests = {}
         for layer, filename in config["persona"]["files"].items():
             path = (root / filename).resolve()
             if not path.is_relative_to(root.resolve()):
                 raise ValueError("persona path outside directory")
-            text = path.read_text(encoding="utf-8")
+            raw = path.read_bytes()
+            digests[layer] = hashlib.sha256(raw).hexdigest()
+            text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
             private, offset, segments = False, 0, []
             for match in MARKERS.finditer(text):
                 opening = match.group(1) == "private"
@@ -62,9 +67,16 @@ class Persona:
                 )
             segments.append((False, text[offset:]))
             self.layers[layer] = segments
+        self.sha256 = (
+            next(iter(digests.values()))
+            if len(digests) == 1
+            else hashlib.sha256(json.dumps(digests, sort_keys=True).encode()).hexdigest()
+        )
 
-    def scene_text(self, scene):
-        private = scene in self.config.get("memory", {}).get("private_scenes", ["owner_private"])
+    def scene_text(self, scene, *, public_only=False):
+        private = not public_only and scene in self.config.get("memory", {}).get(
+            "private_scenes", ["owner_private"]
+        )
         return "\n".join(
             text
             for layer in self.config["persona"]["scenes"][scene]

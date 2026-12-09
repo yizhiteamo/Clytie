@@ -4,6 +4,8 @@ import argparse
 import json
 import sys
 from collections.abc import Sequence
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from clytie.api import local_status, local_task, task_exit_code
 
@@ -155,9 +157,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             if observed := companion.get("storage_observed_at"):
                 print(f"  状态采样时间：{observed}")
+            if outage := companion.get("model_outage"):
+                zone = ZoneInfo((report.instance or {}).get("timezone", "UTC"))
+                start = datetime.fromisoformat(outage["started_at"]).astimezone(zone)
+                print(f"  模型连不上，从 {start:%H:%M} 开始，待补回 {outage['pending']} 条")
             for group, value in companion.get("safety_belt", {}).items():
-                from zoneinfo import ZoneInfo
-
                 from clytie.agent.safety_belt import recovery_time
                 from clytie.clock import SystemClock
 

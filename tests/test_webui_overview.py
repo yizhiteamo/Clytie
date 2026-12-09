@@ -130,6 +130,31 @@ async def test_board_sent_notifications_trip_dismiss_restart_and_expiry(tmp_path
     assert await board(management(tmp_path, clock)) == []
 
 
+async def test_model_outage_board_threshold_duration_and_recovery(tmp_path):
+    clock = MockClock()
+    api = management(tmp_path, clock)
+    row = api.svc.rows[CID]
+    row.update(state="running", model_outage={"started_at": clock.now().isoformat(), "pending": 1})
+    clock.advance(600)
+    assert await board(api) == []
+    clock.advance(1)
+    (item,) = await board(api)
+    assert item["kind"] == "model_outage" and item["level"] == "act"
+    assert (
+        item["text"]
+        == "她连不上模型服务已 10 分钟，请检查这台机器的网络；恢复后她会补回没回上的消息"
+    )
+    assert item["action"] == {"type": "cli", "command": "clytie status"}
+    clock.advance(60)
+    (longer,) = await board(api)
+    assert longer["id"] == item["id"] and "已 11 分钟" in longer["text"]
+    row.pop("model_outage")
+    (ended,) = await board(api)
+    assert ended["kind"] == "model_outage" and ended["level"] == "info"
+    assert ended["action"] is None and "已解决" in ended["text"]
+    assert await board(management(tmp_path, clock)) == [ended]
+
+
 async def test_board_caps_persisted_info_at_fifty(tmp_path):
     api = management(tmp_path, MockClock())
     n = api.svc.notifications

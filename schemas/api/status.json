@@ -21,6 +21,13 @@
         "properties": {
           "name": {"type": "string"},
           "state": {"type": "string"},
+          "model_outage": {
+            "type": "object", "required": ["started_at", "pending"], "additionalProperties": false,
+            "properties": {
+              "started_at": {"type": "string", "format": "date-time"},
+              "pending": {"type": "integer", "minimum": 0}
+            }
+          },
           "uptime": {"type": "number", "minimum": 0},
           "proactive": {"type": "object", "required": ["paused"], "properties": {"paused": {"type": "boolean"}}},
           "channel_online_since": {"type": "object", "additionalProperties": {"type": "string", "format": "date-time"}},
