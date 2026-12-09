@@ -137,16 +137,28 @@ select.field { max-width:100% }
 #habits-body .spread { padding:6px 0 }
 #habits-body h3 { margin:0 0 6px }
 .habit-status { color:var(--ochre) }
-.adjustment { padding:0 10px;background:rgba(110,154,98,.08);border-radius:3px 8px 5px 10px }
-.adjustment:has(.adjust-enable:checked) { background:rgba(110,154,98,.14) }
-.fld:has(.adjustment) .spread { margin-top:0 }
-.habit-summary { color:#314f2c }
-.habit-summary:not(:empty) { padding:0 0 10px }
+.she { background:none;border:0;padding:0;vertical-align:middle;font:500 12px/20px var(--sans) }
+legend .she { margin-left:8px }
+.she span { display:inline-block;padding:0 9px;border-radius:9px;background:var(--leaf-wash);color:#2c4d28 }
+.she:hover span { background:rgba(110,154,98,.42) }
+.self-fold summary b { font-size:18px }
+.self-intro { margin:2px 0 10px;font-size:13.5px;color:var(--ink-2) }
+.self-wrap { overflow-x:auto }
+.self-tbl { width:100%;border-collapse:collapse;font-size:14.5px;white-space:nowrap }
+.self-tbl th { text-align:left;font-weight:500;font-size:12.5px;color:var(--muted);padding:4px 8px;
+  border-bottom:1.5px dashed rgba(86,64,45,.3) }
+.self-tbl td { padding:2px 8px;height:48px;vertical-align:middle;border-bottom:1px dashed rgba(86,64,45,.16) }
+.self-tbl .nm { font-weight:500 }
+.self-tbl .cv { color:var(--ink-2) }
+.self-tbl .on .nm { color:#2c4d28 }
+.self-tbl .flash td { background:rgba(215,166,74,.28) }
+.self-tbl .changed td:first-child { box-shadow:inset 3px 0 0 var(--ochre) }
+.self-tbl .bad td:first-child { box-shadow:inset 3px 0 0 #8e3b3d }
+.adjust-options { display:flex;align-items:center;gap:6px }
+.adjust-options .field { padding:4px 8px;width:5.2em }
+.adjust-options .field[type=time] { width:8.5em }
 .habit-pair { display:grid;grid-template-columns:repeat(auto-fit,minmax(min(105px,100%),1fr));gap:8px }
 .habit-pair .field { min-width:0 }
-.habit-pair label { min-width:0 }
-.habit-pair label input { display:block;font-size:15px;margin-top:2px }
-.habit-choices { display:flex;gap:0 14px;flex-wrap:wrap }
 .habit-check { display:inline-flex;align-items:center;min-height:44px;min-width:44px;position:relative;
   gap:8px;cursor:pointer;font-size:14px }
 .habit-check input { position:absolute;inset:0;width:100%;height:100%;opacity:0;margin:0;cursor:pointer }

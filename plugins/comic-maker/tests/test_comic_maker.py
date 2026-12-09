@@ -264,6 +264,35 @@ async def controlled_draw(comic, flags, cancel=None):
         await asyncio.gather(task, return_exceptions=True)
 
 
+async def test_occlusion_only_on_pages_with_references(comic):
+    plugin, _, renderer = comic
+    assert (await draw(plugin, arguments(panel(), panel()))).status == "ok"
+    first, second = renderer.requests
+    assert not first["references"]
+    # 0.5.0 的无图提示词，连空的参考图行也要保留。
+    assert first["prompt"] == (
+        "画出一整页漫画。\n"
+        "竖版约 2:3。按本页实际格数分格，每页 1–10 格，通常 4–9 格，格子大小随情节变化，高潮可用全宽格或特写。"
+        "日常小剧场，由铺垫发展到反转或吐槽。同场景保持背景一致，角色标志保持一致。"
+        "画出指定分格、对话框和准确台词，短句一般不超过两行，每行约六至八字。拟声词画在画面里。"
+        "不画真人长相，新闻中的真人由角色转述，必要时画不露脸的剪影。\n"
+        "本页 1 格，从上到下、从左到右排列。按本页格数分格，格子大小随情节变化，不要排成整齐的网格。\n"
+        "画风：Q 版二次元，浅色、干净线稿、平涂，搭配表情符号和效果线。\n"
+        "漫画标题：蓝花（第 1 页）\n角色资料：{}\n所附参考图依次为：\n"
+        '逐格分镜（含说话人及台词原文）：[{"characters": [], "scene": "虚构花园里开出一朵蓝花", '
+        '"dialogue": [], "sfx": "叮"}]'
+    )
+    assert len(second["references"]) == 1
+    assert_occlusion_after_references(second["prompt"])
+
+
+def assert_occlusion_after_references(prompt):
+    guidance = "参考图展示的是角色没有遮挡时的样子。在每一格里按服装、姿势和视角自然遮挡，遵循透视和物理：穿在外面的衣服会盖住身上的特征，被盖住的地方把衣服撑起，有开口才露出来。"
+    lines = prompt.splitlines()
+    assert lines.count(guidance) == 1
+    assert lines[lines.index(guidance) - 1].startswith("所附参考图依次为：")
+
+
 async def test_independent_pages_and_continuation_chain_return_in_page_order(comic):
     async with controlled_draw(comic, [True, None, True, True, False, None]) as (render, task):
         await render.expect_started(1)
@@ -540,6 +569,7 @@ async def test_self_uses_current_order_and_result_names_missing_picture(comic):
     assert result.status == "ok"
     assert renderer.requests[0]["references"] == [ref.model_dump(mode="json") for ref in refs]
     assert "月牙形花冠" in renderer.requests[0]["prompt"]
+    assert_occlusion_after_references(renderer.requests[0]["prompt"])
     assert "未附参考图：sprout" in result.content
 
 

@@ -493,6 +493,8 @@ config-spec §4 已经预留了 `x-ui`，这里规定它的键：
 - 轻量判断可以单独选一个模型，不选时跟随聊天模型；
 - 模型只有主人能改，她自己不能改（self-config-spec §3）。
 
+用户 2026-12-09 补充：B21 的回复提示（model-outage-spec 第 5、6 节）也在这里设置，见第 14.6 节。
+
 现在的情况：
 
 - 聊天、回想、搜索、画图、转写各自已经能在配置里选模型；
@@ -605,7 +607,31 @@ config-spec §4 已经预留了 `x-ui`，这里规定它的键：
    - 和 `x-companion` 同时标时报错；
    - 官方插件按第 14.2 节标好。
 7. SDK 升到 0.37。config-spec、self-config-spec、sdk-spec 同步更新。双平台 CI 通过，真实平台连接和模型调用为 0。
+8. 回复提示（第 14.6 节）：
+   - 显示 `source`、两句文字及其来源层、候选和生成时间，人设或模型改过时的说明；
+   - 计划只接受第 14.6 节的三个位置，其他 `replies.*` 返回 `config_not_editable`；超长或类型错误返回带字段的错误；返回 `restart_required`；
+   - "用这句"生成的计划同时改文字和 `source`；
+   - "重新生成"先弹出确认，确认后才调用 API；伴侣没运行时按钮不可用；
+   - 审计和修改记录不含文字。
 
 部署后，用户在页面上看一遍，确认各行的当前值。要不要给轻量判断单独选模型、选哪个，由用户另行决定。
 
-规模预估：约 2–3 天。在 B12b 之后做。
+规模预估：约 2–3 天，回复提示另加约半天。在 B21 之后做（用户 2026-12-09 确认）。
+
+### 14.6 回复提示（用户 2026-12-09 确认）
+
+- 左栏"模型"下面加一行"回复提示"。点开后右侧显示：
+  - **来源**：二选一，"我来写"（`custom`）或"按她的人设生成"（`generated`）。选后者时写明"人设或聊天模型改过、或者你点重新生成时，会调用一次聊天模型"。
+  - **两句文字**："断网时（会补回）"对应 `replies.network_wait_private`，"其他失败时"对应 `replies.fallback_private`。文本框带字数，0–200 字，留空表示不发；旁边标来源层，可以"恢复默认"。
+  - **候选**：按两种情况列出生成的候选和生成时间。人设或聊天模型在生成后改过时，写明"下次重启会重新生成"。每句旁边有"用这句"。
+  - **重新生成**：点后弹出确认"会调用一次聊天模型"，确认后调用 `POST /companions/<cid>/replies/notices/generate`，完成后刷新候选。伴侣没运行时按钮不可用，写明原因。
+- 数据来自 `GET /companions/<cid>/replies/notices`（model-outage-spec §6.4）。
+- 保存走改配置服务：
+
+| 方法与路径 | 说明 |
+|---|---|
+| `POST /companions/<cid>/config/replies/plan` | `{changes, reset}`，只接受 `/replies/source`、`/replies/network_wait_private`、`/replies/fallback_private`；其余同第 8.2 节 |
+
+- "用这句"生成一个计划：把这句写进对应的文字，同时把 `source` 改为 `custom`。核对弹窗中写明"之后固定用你选的这句"。
+- 应用沿用 `POST /companions/<cid>/config/apply`，返回 `restart_required`。修改记录的插件 id 记为 `core`；审计只记路径，不记文字。
+- 她不能改：`core_adjust_setting` 拒绝这些位置（model-outage-spec §6.5）。

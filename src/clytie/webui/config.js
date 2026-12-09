@@ -1,5 +1,5 @@
 import {api, ask, button, companionPath, el, span, stamp, toggle} from "./common.js";
-import {adjustment, changedBy, limitsNote, ruleText} from "./self-config.js";
+import {adjustmentCard, changedBy, ruleText} from "./self-config.js";
 
 const origins = {default:"清单默认", instance:"实例配置", companion:"伴侣配置", bound:"账号配置"};
 const reasons = {
@@ -170,6 +170,7 @@ export function configEditor(context, plugin, data, reload, outcome) {
   const container = el("section", "config");
   const edits = new Map(), errors = new Map(), nodes = new Map();
   const permissions = new Map();
+  const card = adjustmentCard();
   const prefix = "self_config.allow." + plugin.id + ".";
   const bar = el("div", "savebar");
   const feedback = el("p", "err");
@@ -178,8 +179,15 @@ export function configEditor(context, plugin, data, reload, outcome) {
   let pending = false;
   function update() {
     const invalid = [...errors.values()].some(Boolean);
-    for (const [pointer, {field, error}] of nodes) {
-      field.classList.toggle("dirty", edits.has(pointer) || permissions.has(pointer));
+    for (const [pointer, {field, error, adjustment}] of nodes) {
+      if (adjustment) {
+        const {row} = adjustment;
+        const message = errors.get(prefix + pointer);
+        row.classList.toggle("changed", permissions.has(pointer));
+        row.classList.toggle("bad", !!message);
+        row.querySelector(".err").textContent = message || "";
+      }
+      field.classList.toggle("dirty", edits.has(pointer));
       field.classList.toggle("bad", !!errors.get(pointer));
       error.textContent = errors.get(pointer) || "";
     }
@@ -197,9 +205,13 @@ export function configEditor(context, plugin, data, reload, outcome) {
   }
   function clearServerErrors() {
     feedback.textContent = "";
-    for (const [key, field] of nodes) errors.set(key, field.local || field.rangeError);
+    errors.clear();
+    for (const [key, field] of nodes) {
+      if (field.local) errors.set(key, field.local);
+      if (field.rangeError) errors.set(prefix + key, field.rangeError);
+    }
   }
-  function renderField(key, schema, parent, required, values, defaults, instance, binding) {
+  function renderField(key, schema, parent, required, values, defaults, instance, binding, groupInfo) {
     const pointer = parent + "/" + escapeKey(key);
     const meta = data.fields[pointer];
     const adjustable = data.adjustable?.[pointer];
@@ -209,7 +221,7 @@ export function configEditor(context, plugin, data, reload, outcome) {
     if (ui.hidden) return null;
     if (schema.type === "object" && schema.properties && (binding || !meta?.reason) &&
         !["oneOf","anyOf","allOf","patternProperties"].some(k => k in schema)) {
-      return group(label, Object.keys(schema.properties), schema, pointer, value, defaults?.[key], instance?.[key], binding);
+      return group(label, Object.keys(schema.properties), schema, pointer, value, defaults?.[key], instance?.[key], binding, [...groupInfo.names, label]);
     }
     const field = el("div", "fld");
     const error = el("div", "err");
@@ -231,7 +243,8 @@ export function configEditor(context, plugin, data, reload, outcome) {
       source.textContent = edits.has(pointer) ? "伴侣配置" : origin(meta.source);
       if (info.reset) info.reset.hidden = false;
       info.local = problem(schema, required, next);
-      errors.set(pointer, info.local || info.rangeError);
+      errors.set(pointer, info.local);
+      info.adjustment?.setValue(next);
       update();
     };
     const footer = el("div", "spread", source);
@@ -247,7 +260,8 @@ export function configEditor(context, plugin, data, reload, outcome) {
         source.textContent = inherited ? "实例配置" : next === undefined ? "未设置" : "清单默认";
         controls.replaceChildren(widget(schema, label, next, change, adjustable));
         info.local = required && next === undefined ? "这一项必填，没有可恢复的默认值。" : "";
-        errors.set(pointer, info.local || info.rangeError);
+        errors.set(pointer, info.local);
+        info.adjustment?.setValue(next);
         update();
       }, "link");
       reset.setAttribute("aria-label", "恢复默认 " + label);
@@ -261,25 +275,31 @@ export function configEditor(context, plugin, data, reload, outcome) {
     }
     field.append(head, controls, span(key + range + (required ? " · 必填" : ""), "key"), hint, error, footer);
     if (!binding && data.editable && meta?.editable && adjustable) {
-      field.append(adjustment(adjustable, (rule, same, message) => {
-        clearServerErrors();
-        if (same) permissions.delete(pointer);
-        else permissions.set(pointer, rule);
-        info.rangeError = message;
-        errors.set(pointer, info.local || message);
-        update();
-      }));
+      const item = {...adjustable, label:[...groupInfo.names, label].join(" · ")};
+      const {shared} = groupInfo;
+      info.adjustment = card.add(pointer, item, shared ? groupInfo.legend : head,
+        shared ? label + "：" : "", ui.unit, value, (rule, same, message) => {
+          if (same) permissions.delete(pointer);
+          else permissions.set(pointer, rule);
+          info.rangeError = message;
+          clearServerErrors();
+          update();
+        });
     }
     return field;
   }
-  function group(title, keys, schema, parent, values, defaults, instance, binding) {
+  function group(title, keys, schema, parent, values, defaults, instance, binding, names = []) {
+    const legend = el("legend", "", title);
+    const shared = names.length > 0 &&
+      keys.filter(key => data.adjustable?.[parent + "/" + escapeKey(key)]).length > 1;
+    const groupInfo = {names, legend, shared};
     const grid = el("div", "fs-grid");
     for (const key of keys) {
       const spec = schema.properties[key];
-      const field = renderField(key, spec, parent, schema.required?.includes(key), values, defaults, instance, binding);
+      const field = renderField(key, spec, parent, schema.required?.includes(key), values, defaults, instance, binding, groupInfo);
       if (field) grid.append(field);
     }
-    return grid.childElementCount ? el("fieldset", "fs", el("legend", "", title), grid) : null;
+    return grid.childElementCount ? el("fieldset", "fs", legend, grid) : null;
   }
   async function submit(changes, ranges) {
     if (pending) return;
@@ -302,7 +322,7 @@ export function configEditor(context, plugin, data, reload, outcome) {
         if (c.path.startsWith(prefix)) {
           const pointer = c.path.slice(prefix.length), item = data.adjustable?.[pointer];
           const after = c.after ? ruleText(c.after, item) : "取消开放";
-          allowed.push(`${item?.label || pointer}（${pointer}）\n${ruleText(c.before, item)} → ${after}`);
+          allowed.push(`${nodes.get(pointer)?.adjustment?.label || item?.label || pointer}（${pointer}）\n${ruleText(c.before, item)} → ${after}`);
         } else {
           summary.push(`${c.path}\n${display(c.before)}（${origin(c.before_source)}） → ${display(c.after)}（${origin(c.after_source)}）`);
         }
@@ -320,12 +340,21 @@ export function configEditor(context, plugin, data, reload, outcome) {
       for (const issue of issues) {
         const key = errorKey(issue.pointer);
         const reason = "请检查这项配置和相关字段（" + issue.code + "）";
-        if (nodes.has(key)) errors.set(key, reason);
+        if (nodes.has(key) || (key.startsWith(prefix) && nodes.get(key.slice(prefix.length))?.adjustment)) errors.set(key, reason);
         else messages.push(key + " " + reason);
       }
-      if (err.result?.path) errors.set(errorKey(err.result.path), reasons[err.result.reason] || err.message);
+      if (err.result?.path) {
+        const {path, reason} = err.result;
+        const rangeError = ranges.has(path) && (
+          (err.code === "config_invalid" && issues.some(issue => errorKey(issue.pointer) === prefix + path)) ||
+          (err.code === "config_not_editable" && !Object.hasOwn(err.result, "reason"))
+        );
+        errors.set(rangeError ? prefix + path : errorKey(path), reasons[reason] || err.message);
+      }
       feedback.textContent = [err.message, ...messages].join(" ");
-      feedback.scrollIntoView({block:"nearest"});
+      const invalidRule = [...errors].find(([key, message]) => key.startsWith(prefix) && message);
+      if (invalidRule) card.reveal(invalidRule[0].slice(prefix.length));
+      else feedback.scrollIntoView({block:"nearest"});
     } finally {
       pending = false;
       container.inert = bar.inert = false;
@@ -333,11 +362,11 @@ export function configEditor(context, plugin, data, reload, outcome) {
     }
   }
   function errorKey(key) {
-    if (key.startsWith(prefix)) return key.slice(prefix.length);
+    if (key.startsWith(prefix)) return key;
     const base = "/self_config/allow/" + plugin.id + "/";
     if (key.startsWith(base)) {
       const path = key.slice(base.length);
-      return path.startsWith("/") ? path : path.split("/")[0].replaceAll("~1", "/").replaceAll("~0", "~");
+      return prefix + (path.startsWith("/") ? path : path.split("/")[0].replaceAll("~1", "/").replaceAll("~0", "~"));
     }
     return key.replace("/plugins/" + plugin.id + "/config", "");
   }
@@ -363,7 +392,7 @@ export function configEditor(context, plugin, data, reload, outcome) {
     }
   }
   if (!nodes.size) container.append(el("p", "muted", "这个插件没有可显示的配置项。"));
-  if (data.limits && Object.keys(data.adjustable || {}).length) container.append(limitsNote(data.limits));
+  if (card.size) container.append(card.fold);
   if (data.history.length) {
     const history = el("section", "history", el("h3", "", "最近的修改"));
     for (const entry of data.history) {
@@ -388,5 +417,5 @@ export function configEditor(context, plugin, data, reload, outcome) {
   }
   container.append(feedback);
   update();
-  return {container, bar, dirty};
+  return {container, bar, dirty, reveal:card.reveal};
 }

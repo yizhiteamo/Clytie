@@ -14,6 +14,10 @@ from .references import page_references
 from .series import check_options
 
 DEFAULT_STYLE = "Q 版二次元，浅色、干净线稿、平涂，搭配表情符号和效果线。"
+OCCLUSION = (
+    "参考图展示的是角色没有遮挡时的样子。在每一格里按服装、姿势和视角自然遮挡，"
+    "遵循透视和物理：穿在外面的衣服会盖住身上的特征，被盖住的地方把衣服撑起，有开口才露出来。"
+)
 LAYOUT = (
     "竖版约 2:3。按本页实际格数分格，每页 1–10 格，通常 4–9 格，格子大小随情节变化，高潮可用全宽格或特写。"
     "日常小剧场，由铺垫发展到反转或吐槽。同场景保持背景一致，角色标志保持一致。"
@@ -119,6 +123,8 @@ def render_prompt(story, n, cast, descriptions, style, labels):
         "角色资料：" + json.dumps({r: descriptions[r] for r in cast}, ensure_ascii=False),
         "所附参考图依次为：" + "、".join(labels),
     ]
+    if labels:
+        lines.append(OCCLUSION)
     if n > 1:
         last_panel = story["pages"][n - 2]["panels"][-1]
         continuity = {key: last_panel[key] for key in ("scene", "dialogue")}

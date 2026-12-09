@@ -520,6 +520,9 @@ async def test_self_order_prompt_history_and_audit(tmp_path, limit, available, e
             module.self_reference.CLOTHING in prompt
             and module.self_reference.REFERENCE_USE in prompt
         )
+        guidance = "参考图展示的是这个角色没有遮挡时的样子。在新画面里按服装、姿势和视角自然遮挡，遵循透视和物理：穿在外面的衣服会盖住身上的特征，被盖住的地方把衣服撑起，有开口才露出来。"
+        assert prompt.count(guidance) == 1
+        assert f"{module.self_reference.REFERENCE_USE}\n{guidance}\n" in prompt
         assert prompt.endswith("这个角色的外貌描述：fictional portrait\nfictional task")
         return b"result", "image/png"
 
