@@ -505,7 +505,7 @@ class Tab:
         assert not small, (page, width, small)
         mode = os.getenv("CLYTIE_WEBUI_SCREENSHOTS")
         habits = mode in {"b20", "b20b"}
-        if not mode or milestone != (mode if habits else None):
+        if not mode or milestone != (mode if habits or mode == "u1c" else None):
             return
         if mode == "u1b" and page not in {
             "feed",
@@ -516,7 +516,9 @@ class Tab:
             "overview-panels",
         }:
             return
-        directory = Path(".cache") / (mode if mode == "u1b" or habits else "u1a") / "screenshots"
+        directory = (
+            Path(".cache") / (mode if mode in {"u1b", "u1c"} or habits else "u1a") / "screenshots"
+        )
         directory.mkdir(parents=True, exist_ok=True)
         height = (
             940

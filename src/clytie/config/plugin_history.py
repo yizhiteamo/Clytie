@@ -3,10 +3,10 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 Value = str | bool | int | float | list[str] | list[int | float] | None
-Source = Literal["default", "instance", "companion"] | None
+Source = Literal["default", "instance", "companion", "bound"] | None
 
 
 class _Rule(BaseModel):
@@ -28,6 +28,9 @@ class _Change(BaseModel):
     after_source: Source
 
 
+Outcome = Literal["applied", "saved_not_applied", "saved", "restart_required"]
+
+
 class _Entry(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     at: str
@@ -36,7 +39,7 @@ class _Entry(BaseModel):
     reason: str | None = Field(default=None, max_length=100)
     plugin_id: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_-]*$")
     plan_id: str = Field(pattern=r"^[a-f0-9]{32}$")
-    result: Literal["applied", "saved_not_applied", "saved", "restart_required"]
+    result: Outcome
     changes: list[_Change] = Field(min_length=1)
 
     @model_validator(mode="after")
@@ -57,10 +60,74 @@ class _Entry(BaseModel):
         return self
 
 
+class _PageChange(_Change):
+    before: str | None
+    after: str | None
+
+
+class _PageItem(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    target: Literal["core", "plugin"]
+    id: str | None = Field(pattern=r"^[A-Za-z][A-Za-z0-9_-]*$")
+    result: Outcome
+    changes: list[_PageChange] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def check_target(self):
+        if (self.target == "core") != (self.id is None):
+            raise ValueError("invalid_configuration_target")
+        for change in self.changes:
+            if self.target == "plugin":
+                if not change.path.startswith(f"/plugins/{self.id}/config/"):
+                    raise ValueError("invalid_configuration_path")
+            elif not change.path.startswith("/") or change.path.startswith("/plugins/"):
+                raise ValueError("invalid_configuration_path")
+            if change.path in ("/replies/network_wait_private", "/replies/fallback_private"):
+                if change.before is not None or change.after is not None:
+                    raise ValueError("private_reply_in_history")
+        return self
+
+
+class _PageEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    at: str
+    actor: Literal["webui", "cli"]
+    plan_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    result: Outcome
+    items: list[_PageItem] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def unique_targets(self):
+        if len({(item.target, item.id) for item in self.items}) != len(self.items):
+            raise ValueError("duplicate_configuration_target")
+        return self
+
+
+_ENTRIES = TypeAdapter(_Entry | _PageEntry)
+
+
+def plugin_entry(row, pid):
+    """Project one history entry to the plugin detail API's relative pointers."""
+    if "items" not in row:
+        return row if row["plugin_id"] == pid else None
+    item = next(
+        (item for item in row["items"] if item["target"] == "plugin" and item["id"] == pid), None
+    )
+    if item is None:
+        return None
+    prefix = f"/plugins/{pid}/config"
+    return {
+        **{key: row[key] for key in ("at", "actor", "plan_id")},
+        "plugin_id": pid,
+        "result": item["result"],
+        "changes": [{**edit, "path": edit["path"][len(prefix) :]} for edit in item["changes"]],
+    }
+
+
 def read_history(raw):
     rows = []
     for line in raw.splitlines():
-        entry = _Entry.model_validate_json(line)
+        entry = _ENTRIES.validate_json(line)
         if datetime.fromisoformat(entry.at).tzinfo is None or len(rows) >= 200:
             raise ValueError("invalid_configuration_history")
         rows.append(entry.model_dump(exclude_unset=True))

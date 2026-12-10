@@ -5,7 +5,7 @@
   "summary": "把语音、她的名字和转写提示词交给转写服务商，取得文字。",
   "category": "model",
   "version": "0.1.0",
-  "requires": {"sdk": ">=0.36,<1.0"},
+  "requires": {"sdk": ">=0.37,<1.0"},
   "dependencies": {},
   "conflicts": [],
   "entry": "plugin:Plugin",
@@ -20,7 +20,7 @@
         "type": "string", "minLength": 1, "default": "https://api.openai.com/v1"
       },
       "model": {
-        "x-ui": {"label": "转写模型", "help": "填写服务商的转写模型名，推荐 gpt-transcribe。"},
+        "x-ui": {"model": {"purpose": "转写"}, "suggestions": ["gpt-transcribe"], "label": "转写模型", "help": "填写服务商的转写模型名，推荐 gpt-transcribe。"},
         "type": "string", "minLength": 1, "default": "gpt-transcribe"
       },
       "api_key_ref": {

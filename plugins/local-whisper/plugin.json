@@ -5,7 +5,7 @@
   "summary": "使用本地模型将语音转成文字。",
   "category": "model",
   "version": "0.2.0",
-  "requires": {"sdk": ">=0.26,<1.0"},
+  "requires": {"sdk": ">=0.37,<1.0"},
   "dependencies": {},
   "conflicts": [],
   "entry": "plugin:Plugin",
@@ -16,7 +16,7 @@
     "type": "object",
     "properties": {
       "model": {
-        "x-ui": {"label": "转写模型", "help": "填写本机安装的语音识别模型名。"},
+        "x-ui": {"model": {"purpose": "转写"}, "suggestions": ["large-v3-turbo", "large-v3", "distil-large-v3"], "label": "转写模型", "help": "填写本机安装的语音识别模型名。"},
         "type": "string",
         "minLength": 1,
         "pattern": "^(?!\\.{1,2}(?![\\s\\S]))[^/\\\\:\\u0000-\\u001f]+(?![\\s\\S])",

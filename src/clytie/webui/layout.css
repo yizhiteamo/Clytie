@@ -94,7 +94,11 @@ button.task { width:100%;border:0;border-bottom:1.5px dashed #56402d40;backgroun
 .inventory { padding:22px 14px 16px;position:sticky;top:18px }
 .inventory h1 { font-size:30px;margin:0 10px 2px }
 .inventory p { margin:0 10px }
-#plugin-list { overflow:auto;max-height:calc(100vh - 310px);min-height:120px;scrollbar-width:thin;padding:6px }
+#companion-settings { margin:10px 0;border-block:1px dashed #56402d45 }
+.model-settings-row { clear:both }
+.model-settings-row > select { max-width:26em }
+.model-settings-row .fs-grid { margin-top:10px }
+#plugin-list { overflow:auto;max-height:calc(100vh - 450px);min-height:120px;scrollbar-width:thin;padding:6px }
 .plugin .stamp { margin-left:5px }
 .plugin .summary { display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis }
 .plugin.related .hand { padding-right:58px;display:block }

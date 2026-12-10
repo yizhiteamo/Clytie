@@ -1,0 +1,150 @@
+"""模型页的本地投影。只沿清单明确标注的公开字段读取值。"""
+
+import yaml
+
+from clytie.config import _default_config, _pointer, load_home, thaw
+from clytie.config.model_fields import _MISSING, _at, model_fields
+from clytie.config.permissions import approved_permissions, can_transcribe, pending_permissions
+from clytie.plugin_host.snapshots import atomic_read, contained, identifier
+
+from .auth import APIError
+from .plugin_details import configured, installed
+
+GET = "/companions/<cid>/models"
+MODELS_PLAN = "/companions/<cid>/config/models/plan"
+REPLIES_PLAN = "/companions/<cid>/config/replies/plan"
+_BINDINGS = (
+    ("chat", "聊天", ("model",), "model"),
+    ("attention", "轻量判断", ("attention", "judge", "model"), "attention_model"),
+    ("recollect", "回想", ("memory", "recollect", "model"), "recollect_model"),
+)
+
+
+def models_view(home, cid, *, source=None, running=True, report=None, manifests=None):
+    identifier(cid)
+    if source is None:
+        source = atomic_read(contained(home, home / "companions" / cid / "companion.yaml"))
+    if report is None:
+        report = load_home(home, _companion_source=(cid, source))
+    if not report.valid or cid not in report.plugin_configs:
+        raise APIError("config_invalid", 409)
+    raw = yaml.safe_load(source)
+    settings = thaw(report.plugin_configs[cid])
+    config = settings["config"]
+    if manifests is None:
+        manifests = installed(home)
+    instance_plugins = thaw(report.instance.get("plugins", {}))
+    chat = config["model"]
+    audio = config.get("audio", {}).get("transcriber")
+    rows = []
+    transcribers = []
+
+    def layers_for(pid, schema):
+        defaults, _ = _default_config(schema, manifests[pid].path)
+        return [
+            ("default", defaults),
+            ("instance", instance_plugins.get(pid, {}).get("config", {})),
+            ("companion", config.get("plugins", {}).get(pid, {}).get("config", {})),
+        ]
+
+    for kind, purpose, path, key in _BINDINGS:
+        selection = _at(config, path)
+        binding = selection or chat
+        pid = binding["plugin"]
+        fields = []
+        if manifest := manifests.get(pid):
+            schema = thaw(manifest.data["config"])
+            layers = layers_for(pid, schema)
+            if kind != "chat" and pid == chat["plugin"]:
+                layers.append(("bound", chat.get("config", {})))
+            layers.append(("bound", binding.get("config", {})))
+            fields = model_fields(
+                schema,
+                settings[key if selection else "model"] or {},
+                prefix=(*path, "config"),
+                layers=layers,
+                overrides=_at(raw, (*path, "config")),
+            )
+        rows.append(
+            dict(
+                kind=kind,
+                purpose=purpose,
+                path=_pointer(path),
+                plugin_id=pid,
+                fields=fields,
+                follow_chat=kind != "chat" and selection is None,
+                effect="restart_required" if running else "stopped",
+                source="companion" if _at(raw, path, _MISSING) is not _MISSING else "default",
+            )
+        )
+
+    for pid, manifest in sorted(manifests.items()):
+        data = manifest.data
+        enabled = configured(config, pid)
+        is_transcriber = bool(data["contributes"].get("transcriber"))
+        if not enabled and not is_transcriber:
+            continue
+        schema = thaw(data["config"])
+        prefix = ("plugins", pid, "config")
+        fields = (
+            model_fields(
+                schema,
+                settings["plugins"].get(pid, {}),
+                prefix=prefix,
+                layers=layers_for(pid, schema),
+                overrides=_at(raw, prefix),
+            )
+            if enabled
+            else []
+        )
+        effect = ("hot" if data.get("hot_reload") else "restart_required") if running else "stopped"
+        if is_transcriber:
+            setting = config.get("plugins", {}).get(pid, {})
+            declared = set(data.get("permissions", ()))
+            reason = None
+            if not enabled:
+                reason = "not_enabled"
+            elif pending_permissions(setting, declared):
+                reason = "permission_pending"
+            elif not can_transcribe(declared, approved_permissions(setting)):
+                reason = "audio_upload_undeclared"
+            transcribers.append(
+                dict(
+                    id=pid,
+                    name=data["name"],
+                    enabled=enabled,
+                    reason=reason,
+                    fields=fields,
+                    effect=effect,
+                )
+            )
+        elif enabled and not data["contributes"].get("model"):
+            grouped = {}
+            for field in fields:
+                grouped.setdefault(field["purpose"], []).append(field)
+            for purpose, group in grouped.items():
+                rows.append(
+                    dict(
+                        kind="plugin",
+                        purpose=purpose,
+                        plugin_id=pid,
+                        path=_pointer(prefix),
+                        fields=group,
+                        follow_chat=False,
+                        effect=effect,
+                    )
+                )
+    active = next((choice for choice in transcribers if choice["id"] == audio), None)
+    rows.append(
+        dict(
+            kind="transcriber",
+            purpose="转写",
+            path="/audio/transcriber",
+            plugin_id=audio,
+            follow_chat=False,
+            effect="restart_required" if running else "stopped",
+            fields=active["fields"] if active else [],
+            source="companion" if "transcriber" in raw.get("audio", {}) else "default",
+        )
+    )
+    return {"rows": rows, "transcribers": transcribers, "chat_plugin": chat["plugin"]}

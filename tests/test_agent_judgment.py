@@ -520,3 +520,135 @@ async def test_unregistered_judgment_usage_combines_groups(tmp_path):
         }
     finally:
         await finish(agent)
+
+
+@pytest.mark.parametrize("binding", ["follow", "same_plugin", "other_plugin"])
+async def test_attention_binding_routes_all_judgments_and_audits_plugin(tmp_path, binding):
+    from clytie.plugin_host.memory import current_conversation, current_scene
+
+    from .host_helpers import enable
+
+    selected = None if binding == "follow" else {"plugin": "fake-model"}
+    chat_plugin = "fake-chat" if binding == "other_plugin" else "fake-model"
+    answer = {"finish": "stop", "text": '{"join":true,"send":false,"respond":true}'}
+    agent, _, chat = await make_agent(
+        tmp_path,
+        *([answer] * 3 if selected is None else []),
+        changes={
+            "model": {"plugin": chat_plugin},
+            "attention": {"judge": {"model": selected, "seconds": 13}},
+        },
+    )
+    try:
+        calls = []
+        if selected:
+            agent.host.unit_configs[agent.cid, "fake-model"] = [
+                {"role": "model", "account": "attention_model", "config": {}}
+            ]
+            await enable(agent.host, "fake-model")
+            (reg,) = agent.host.registrations(agent.cid, "model")
+
+            async def generate(request, cancel):
+                calls.append(request)
+                assert (current_scene(), current_conversation()) == ("public_group", "test_group")
+                return ModelTurn(usage={}, **answer)
+
+            reg.implementation.generate = generate
+        item = group(agent, "fictional group message").model_copy(update={"addressed": Addressed()})
+        agent.model_outage.failed()
+        assert (await agent.judgments.decide(item.conversation, [item], FACTS)).join
+        assert agent.model_outage.current is None
+        assert not await agent.judgments.recheck(item.conversation, [item], "fictional draft")
+        assert (
+            await agent.judgments.stale(item.conversation, [item], timedelta(hours=1), None)
+        ).join
+        assert len(chat.requests) == (0 if selected else 3)
+        requests = calls if selected else chat.requests
+        assert len(requests) == 3
+        assert all(
+            req.budget.deadline == agent.clock.now() + timedelta(seconds=13) for req in requests
+        )
+        rows = [r for r in agent.ledger.rows("audit") if r.get("purpose") == "attention"]
+        assert [(r["kind"], r["plugin"], r["status"]) for r in rows] == [
+            ("model.usage", "fake-model", "ok")
+        ] * 3
+        trace = await agent.receive(event(agent))
+        await agent.drain()
+        assert agent.ledger.get("record", trace)["exec_status"] == "ok"
+        assert len(chat.requests) == (1 if selected else 4)
+    finally:
+        await finish(agent)
+
+
+async def test_missing_attention_unit_fails_without_falling_back_to_chat(tmp_path):
+    agent, _, chat = await make_agent(
+        tmp_path, changes={"attention": {"judge": {"model": {"plugin": "missing-model"}}}}
+    )
+    try:
+        item = group(agent, "fictional group message")
+        assert (await agent.judgments.decide(item.conversation, [item], FACTS)).status == "failed"
+        assert not chat.requests
+        (row,) = [r for r in agent.ledger.rows("audit") if r.get("purpose") == "attention"]
+        assert (row["kind"], row["plugin"], row["failure"]) == (
+            "attention.failed",
+            "missing-model",
+            "model_error",
+        )
+        assert agent.model_outage.current is None
+    finally:
+        await finish(agent)
+
+
+@pytest.mark.parametrize("separate", [False, True])
+async def test_attention_auth_and_quota_report_the_responsible_plugin(tmp_path, separate):
+    from clytie.supervisor.companion import Companion
+
+    from .host_helpers import enable
+
+    selected = {"plugin": "fake-model"} if separate else None
+    agent, _, chat = await make_agent(
+        tmp_path,
+        changes={
+            "model": {"plugin": "fake-chat"},
+            "attention": {"judge": {"model": selected}},
+        },
+    )
+    try:
+        calls = []
+
+        async def denied(request, cancel):
+            calls.append(request)
+            return ModelTurn(
+                finish="error",
+                usage={},
+                error={"code": "auth_invalid", "message": ""},
+                quota={
+                    "windows": [{"name": "fictional", "remaining_ratio": 0.1}],
+                    "source": "fixture",
+                    "observed_at": agent.clock.now(),
+                },
+            )
+
+        if separate:
+            agent.host.unit_configs[agent.cid, "fake-model"] = [
+                {"role": "model", "account": "attention_model", "config": {}}
+            ]
+            await enable(agent.host, "fake-model")
+            (reg,) = agent.host.registrations(agent.cid, "model")
+            reg.implementation.generate = denied
+        else:
+            chat.turns.append(denied)
+        item = group(agent, "fictional group message")
+        assert (await agent.judgments.decide(item.conversation, [item], FACTS)).status == "failed"
+        runtime = Companion(agent.host.home, agent.cid, agent.clock, host=agent.host)
+        runtime.agent, runtime.kernel = agent, agent.kernel
+        expected = "fake-model" if separate else "fake-chat"
+        health = runtime.health()
+        assert (health["model"], health["model_plugin"]) == ("auth_invalid", expected)
+        (change,) = [e for e in agent.kernel.events if e.name == "quota.changed"]
+        assert change.payload["model_plugin"] == expected and agent.protection.active
+        assert await agent.receive(event(agent)) is None
+        assert len(calls) == 1 and len(chat.requests) == int(not separate)
+        assert agent.model_outage.current is None
+    finally:
+        await finish(agent)

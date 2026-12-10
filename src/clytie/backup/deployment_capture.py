@@ -2,15 +2,17 @@
 
 import re
 import stat
+from functools import cache
 
 import yaml
 
-from clytie.config import _pointer, repository_root, thaw
+from clytie.config import _pointer, load_home, repository_root, thaw
+from clytie.config.model_fields import _at, model_fields
 from clytie.config.plugin_fields import fields_for_schema
 from clytie.config.plugin_history import read_history
 from clytie.config.self_config import adjustable_nodes
 from clytie.plugin_host.manifests import read_manifest
-from clytie.plugin_host.snapshots import canonical, contained
+from clytie.plugin_host.snapshots import canonical, contained, identifier
 
 from .container import _name
 from .credentials import document_exclusions, redact_document
@@ -57,8 +59,8 @@ def _tree(home, directory, check):
     return result
 
 
-def _checked_changes(home, root, raw):
-    """Only back up known, editable fields. Never treat an opaque log as a document."""
+def _checked_changes(home, root, cid, raw):
+    """Copy whole records only when each saved value has a known public destination."""
     from .source import SourceError
 
     try:
@@ -66,35 +68,124 @@ def _checked_changes(home, root, raw):
     except (ValueError, TypeError):
         raise SourceError("opaque_configuration_history") from None
 
-    fields = {}
-    kept = []
-    for row in rows:
-        pid = row["plugin_id"]
-        if pid not in fields:
-            try:
-                paths = [
-                    base / "plugins" / pid / "plugin.json"
-                    for base in (home, root)
-                    if base is not None
-                ]
-                (path,) = [p for p in paths if p.is_file()]
-                manifest = read_manifest(contained(path.parent, path), repo_root=root)
-                fields[pid] = {
-                    _pointer(parts)
-                    for parts, reason, group in fields_for_schema(thaw(manifest.data["config"]))
-                    if not group and not reason
-                }
-                fields[pid].update(
-                    f"self_config.allow.{pid}.{pointer}"
-                    for pointer in adjustable_nodes(manifest.data["config"])
-                    if pointer in fields[pid]
+    @cache
+    def manifest(pid):
+        try:
+            identifier(pid)
+            paths = [base / "plugins" / pid / "plugin.json" for base in (home, root) if base]
+            (path,) = [p for p in paths if p.is_file()]
+            return read_manifest(contained(path.parent, path), repo_root=root).data
+        except (ValueError, TypeError, OSError, KeyError):
+            return {}
+
+    @cache
+    def legacy_fields(pid):
+        schema = manifest(pid).get("config", {})
+        fields = {
+            _pointer(parts)
+            for parts, reason, group in fields_for_schema(thaw(schema))
+            if not group and not reason
+        }
+        return fields | {
+            f"self_config.allow.{pid}.{pointer}"
+            for pointer in adjustable_nodes(schema)
+            if pointer in fields
+        }
+
+    @cache
+    def settings():
+        report = load_home(home, repo_root=root)
+        return thaw(report.plugin_configs.get(cid, {}))
+
+    bindings = {
+        "/model": "model",
+        "/attention/judge/model": "attention_model",
+        "/memory/recollect/model": "recollect_model",
+    }
+
+    @cache
+    def current_binding(prefix):
+        selected = _at(settings().get("config", {}), prefix[1:].split("/")) or {}
+        return selected.get("plugin")
+
+    @cache
+    def public_fields(pid, prefix):
+        schema = manifest(pid).get("config", {})
+        effective = settings().get("plugins", {}).get(pid, {})
+        if prefix in bindings:
+            chat = current_binding("/model")
+            if pid == (current_binding(prefix) or chat):
+                effective = settings().get(bindings[prefix]) or (
+                    settings().get("model") if pid == chat else effective
                 )
-            except (ValueError, TypeError, OSError, KeyError):
-                # Without a unique, readable manifest no change for this plugin is safe.
-                fields[pid] = set()
-        if all(change["path"] in fields[pid] for change in row["changes"]):
+        return {
+            field["path"]
+            for field in model_fields(
+                thaw(schema), effective or {}, prefix=(*prefix[1:].split("/"), "config")
+            )
+            if field["editable"]
+        }
+
+    def contributes(pid, point):
+        return pid is None or (
+            isinstance(pid, str) and point in manifest(pid).get("contributes", {})
+        )
+
+    def public_edit(item, edit, selected, previous):
+        path = edit["path"]
+        values = (edit["before"], edit["after"])
+        if not all(value is None or isinstance(value, str) for value in values):
+            return False
+        if item["target"] == "plugin":
+            pid = item["id"]
+            return path in public_fields(pid, "/plugins/" + pid)
+        if path in {"/replies/network_wait_private", "/replies/fallback_private"}:
+            return values == (None, None)
+        if path == "/replies/source":
+            return all(value in {"custom", "generated"} for value in values)
+        if path == "/audio/transcriber":
+            return all(contributes(value, "transcriber") for value in values)
+        for prefix in bindings:
+            if prefix != "/model" and path in {prefix, prefix + "/plugin"}:
+                expected = selected.get(prefix, current_binding(prefix))
+                return edit["after"] == expected and all(
+                    contributes(value, "model") for value in values
+                )
+            if path.startswith(prefix + "/config/"):
+                chat = current_binding("/model")
+                after = selected.get(prefix, current_binding(prefix)) or chat
+                before = previous.get(prefix, after) or chat
+                # A newly selected provider may expose a different set of public fields.
+                if not after or path not in public_fields(after, prefix):
+                    return False
+                return values[0] is None or (
+                    isinstance(before, str) and path in public_fields(before, prefix)
+                )
+        return False
+
+    kept, selected = [], {}
+    # Walk back from the current bindings so earlier edits use their own provider's schema.
+    for row in reversed(rows):
+        if "items" not in row:
+            fields = legacy_fields(row["plugin_id"])
+            if all(edit["path"] in fields for edit in row["changes"]):
+                kept.append(canonical(row) + b"\n")
+            continue
+        previous = {}
+        for item in row["items"]:
+            if item["target"] == "core":
+                for edit in item["changes"]:
+                    prefix = edit["path"].removesuffix("/plugin")
+                    if prefix in bindings and prefix != "/model":
+                        previous[prefix] = edit["before"]
+        if all(
+            public_edit(item, edit, selected, previous)
+            for item in row["items"]
+            for edit in item["changes"]
+        ):
             kept.append(canonical(row) + b"\n")
-    return b"".join(kept)
+            selected.update(previous)
+    return b"".join(reversed(kept))
 
 
 def capture_deployment(home, work, companions, repo_root, check):
@@ -127,7 +218,9 @@ def capture_deployment(home, work, companions, repo_root, check):
                 entries.append(_copy(home, path, work, name, check))
                 continue
             if kind == "companion" and path == directory / "changes.jsonl":
-                content = _checked_changes(home, repo_root or repository_root(), _small(path))
+                content = _checked_changes(
+                    home, repo_root or repository_root(), directory.parent.name, _small(path)
+                )
                 entries.append(_put(work, name, content))
                 continue
             filename = "clytie.local.yaml" if kind == "instance" else "companion.yaml"

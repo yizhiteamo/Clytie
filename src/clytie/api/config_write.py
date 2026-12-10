@@ -12,7 +12,7 @@ from ruamel.yaml import YAML
 from ruamel.yaml.nodes import MappingNode, ScalarNode, SequenceNode
 from ruamel.yaml.tokens import AliasToken, AnchorToken
 
-from clytie.config import load_home, repository_root
+from clytie.config import _UniqueLoader, load_home, repository_root
 from clytie.config.permissions import CONSENT_DESCRIPTIONS
 from clytie.plugin_host.manifests import ManifestError, read_manifest
 from clytie.plugin_host.snapshots import atomic_write, contained, identifier
@@ -179,6 +179,40 @@ def proposal_source(source, pid, account, changes, *, exact=False, self_config=N
     if not isinstance(binding, MappingNode):
         raise APIError("config_binding_mismatch", 409)
 
+    update, finish = _yaml_edits(source, exact=exact)
+    expected = pyyaml.safe_load(source)
+    plugins = expected.get("plugins", {})
+    if not isinstance(plugins, dict) or not isinstance(plugins.get(pid, {}), dict):
+        raise APIError("config_not_writable")
+    target = (
+        plugins[pid]
+        if account is None
+        else next(entry for entry in expected["channels"] if entry["plugin"] == pid)
+    )
+    if plugins.get(pid, {}).get("enabled") is False:
+        raise APIError("config_binding_mismatch", 409)
+    config = mapping(binding).get("config")
+    if changes is not None:
+        if config is None:
+            update(binding, {"config": changes})
+        else:
+            update(config, changes, target["config"] if exact else None)
+        if exact:
+            target["config"] = changes
+        else:
+            target.setdefault("config", {}).update(changes)
+    if self_config is not None:
+        # Only the allow map is editable. Keep implicitly defaulted limits absent.
+        self_config = {**expected.get("self_config", {}), "allow": self_config["allow"]}
+        if "self_config" in root:
+            update(root["self_config"], self_config, expected["self_config"])
+        else:
+            update(_document(source), {"self_config": self_config})
+        expected["self_config"] = self_config
+    return finish(expected)
+
+
+def _yaml_edits(source, *, exact, array_items=False):
     newline = "\r\n" if "\r\n" in source else "\n"
     edits = []
 
@@ -200,7 +234,7 @@ def proposal_source(source, pid, account, changes, *, exact=False, self_config=N
             )
             if child.start_mark.column <= key.start_mark.column:
                 replacement = " " + replacement
-        if exact and isinstance(child, SequenceNode) and "#" in source[start:end]:
+        if exact and isinstance(child, (SequenceNode, MappingNode)) and "#" in source[start:end]:
             raise APIError("config_not_writable")
         edits.append((start, end, replacement))
 
@@ -236,6 +270,7 @@ def proposal_source(source, pid, account, changes, *, exact=False, self_config=N
                 end = node.end_mark.index
                 if not node.flow_style:
                     end = max(child.end_mark.index for _, child in node.value)
+                    end = len(source[:end].rstrip("\r\n "))
                 if "#" in source[start:end]:
                     raise APIError("config_not_writable")
                 edits.append((start, end, encode(values)))
@@ -255,6 +290,13 @@ def proposal_source(source, pid, account, changes, *, exact=False, self_config=N
                 and (previous is not None or mapping(child).keys() <= value.keys())
             ):
                 update(child, value, previous[key] if previous is not None else None)
+            elif (
+                array_items
+                and isinstance(child, SequenceNode)
+                and isinstance(value, list)
+                and len(child.value) == len(value)
+            ):
+                update_array(child, previous[key], value)
             else:
                 replace(child, key_nodes[key], value)
         if not added:
@@ -273,45 +315,53 @@ def proposal_source(source, pid, account, changes, *, exact=False, self_config=N
             text = "".join(" " * first_key.column + line + newline for line in added)
             edits.append((start, start, text))
 
-    expected = pyyaml.safe_load(source)
-    plugins = expected.get("plugins", {})
-    if not isinstance(plugins, dict) or not isinstance(plugins.get(pid, {}), dict):
-        raise APIError("config_not_writable")
-    target = (
-        plugins[pid]
-        if account is None
-        else next(entry for entry in expected["channels"] if entry["plugin"] == pid)
-    )
-    if plugins.get(pid, {}).get("enabled") is False:
-        raise APIError("config_binding_mismatch", 409)
-    config = mapping(binding).get("config")
-    if changes is not None:
-        if config is None:
-            update(binding, {"config": changes})
-        else:
-            update(config, changes, target["config"] if exact else None)
-        if exact:
-            target["config"] = changes
-        else:
-            target.setdefault("config", {}).update(changes)
-    if self_config is not None:
-        # Only the allow map is editable. Keep implicitly defaulted limits absent.
-        self_config = {**expected.get("self_config", {}), "allow": self_config["allow"]}
-        if "self_config" in root:
-            update(root["self_config"], self_config, expected["self_config"])
-        else:
-            update(_document(source), {"self_config": self_config})
-        expected["self_config"] = self_config
-    for start, end, text in sorted(edits, reverse=True):
-        source = source[:start] + text + source[end:]
-    try:
-        if json.dumps(pyyaml.safe_load(source), sort_keys=True) != json.dumps(
-            expected, sort_keys=True
-        ):
+    def update_array(node, old, values):
+        if len(node.value) != len(values):
             raise APIError("config_not_writable")
-    except pyyaml.YAMLError:
+        for item, previous, value in zip(node.value, old, values):
+            if previous == value:
+                continue
+            if isinstance(item, MappingNode) and isinstance(value, dict):
+                update(item, value, previous)
+            elif isinstance(item, SequenceNode) and isinstance(value, list):
+                update_array(item, previous, value)
+            elif isinstance(item, ScalarNode) and isinstance(value, str):
+                replace(item, item, value)
+            else:
+                raise APIError("config_not_writable")
+
+    def finish(expected):
+        nonlocal source
+        for start, end, text in sorted(edits, reverse=True):
+            source = source[:start] + text + source[end:]
+        try:
+            if json.dumps(pyyaml.safe_load(source), sort_keys=True) != json.dumps(
+                expected, sort_keys=True
+            ):
+                raise APIError("config_not_writable")
+        except pyyaml.YAMLError:
+            raise APIError("config_not_writable") from None
+        return source
+
+    return update, finish
+
+
+def model_document(source):
+    root = _document(source)
+    children(root)
+    try:
+        previous = pyyaml.load(source, Loader=_UniqueLoader)
+        json.dumps(previous, allow_nan=False)
+    except (ValueError, TypeError, RecursionError, pyyaml.YAMLError):
         raise APIError("config_not_writable") from None
-    return source
+    return root, previous
+
+
+def model_source(source, root, previous, expected):
+    """Update selected leaves without re-serializing their YAML siblings."""
+    update, finish = _yaml_edits(source, exact=True, array_items=True)
+    update(root, expected, previous)
+    return finish(expected)
 
 
 class ConfigWriter:
