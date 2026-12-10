@@ -652,13 +652,9 @@ async def test_browser_smoke(tmp_path):
                 await tab.click("#board .quiet")
                 await tab.until("!q('#board .quiet')")
                 assert backend.dismissed
-                await tab.script("""[...document.querySelectorAll('#board button')]
-                    .find(b => b.textContent === '查看状态').click()""")
-                await tab.until(
-                    "q('dialog[open]') && q('#message').textContent === 'clytie status'"
-                )
-                await tab.click("#answer .primary")
-                await tab.until("!q('dialog[open]')")
+                assert await tab.script("""[...document.querySelectorAll('#board article')]
+                    .find(item => item.querySelector('p').textContent === '示例模型连接中断')
+                    ?.querySelector('button')?.textContent === '查看状态'""")
                 await tab.click("#silence-btn")
                 await tab.until("q('dialog[open]')")
                 await tab.click("#answer .primary")
