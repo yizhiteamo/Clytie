@@ -17,7 +17,7 @@ from clytie.plugin_host.snapshots import identifier
 from clytie.plugin_host.support import finish_cleanup, timed
 from clytie.supervisor.common import read, write
 
-from . import appearance, overview, plugin_config, reply_notices, self_config, uploads
+from . import appearance, model_page, overview, plugin_config, reply_notices, self_config, uploads
 from .auth import APIError, RequestNotDelivered
 from .config_write import ConfigWriter, config_error_field
 from .management_workers import Workers
@@ -1056,9 +1056,18 @@ class Management:
                 return await asyncio.to_thread(
                     lambda: plugin_details(self.home, cid, self.configuration(), live)
                 )
-        if route in plugin_config.ROUTES or "/plugins" in route:
+        if route == model_page.GET:
             self.check_cid(cid)
-            if route in plugin_config.ROUTES:
+            if data or query:
+                raise APIError("invalid_request")
+            async with self.serial:
+                return await asyncio.to_thread(
+                    model_page.models_view, self.home, cid, running=self.running(cid)
+                )
+        config_routes = plugin_config.ROUTES | {model_page.MODELS_PLAN, model_page.REPLIES_PLAN}
+        if route in config_routes or "/plugins" in route:
+            self.check_cid(cid)
+            if route in config_routes:
                 if query:
                     raise APIError("invalid_request")
                 if route == plugin_config.SUMMARY:
@@ -1156,6 +1165,11 @@ class Management:
                         self_config.Settings, self.home, cid, self.clock.now()
                     )
                     return await state.mutate(self, cid, data, params["private"], params["target"])
+                if route in (model_page.MODELS_PLAN, model_page.REPLIES_PLAN):
+                    page = "models" if route == model_page.MODELS_PLAN else "replies"
+                    return await self.plugin_config.plan_page(
+                        cid, page, data, actor=params.get("actor", "cli")
+                    )
                 if route == plugin_config.PLAN:
                     return await self.plugin_config.plan(
                         cid, params["pid"], data, actor=params.get("actor", "cli")

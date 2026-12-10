@@ -8,14 +8,14 @@ const reasons = {
   complex_field:"这一项较复杂，请在配置文件中修改。",
   readonly:"这项配置只读，请在文件中修改。",
 };
-const effects = {hot:"立即加载", restart:"重启后生效", stopped:"下次启动时生效"};
-const outcomes = {
+export const effects = {restart_required:"重启后生效", hot:"立即加载", restart:"重启后生效", stopped:"下次启动时生效"};
+export const outcomes = {
   applied:"已保存并生效 · 旧配置已留副本", saved:"已保存，下次启动时生效",
   restart_required:"已保存，重启伴侣后生效", saved_not_applied:"已保存，但加载失败，仍在使用旧配置。",
 };
 const escapeKey = key => key.replaceAll("~", "~0").replaceAll("/", "~1");
-const display = value => value === undefined ? "未设置" : JSON.stringify(value);
-const origin = layer => origins[layer] || "未设置";
+export const display = value => value === undefined ? "未设置" : JSON.stringify(value);
+export const origin = layer => origins[layer] || "未设置";
 
 function input(type, label, value, change) {
   const field = el("input", "field");

@@ -68,6 +68,34 @@
         "judge": {
           "type": "object",
           "properties": {
+            "model": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "plugin": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "config": {
+                      "type": "object"
+                    }
+                  },
+                  "patternProperties": {
+                    "^x-": {}
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "plugin",
+                    "config"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "persona_chars": {"type": "integer", "minimum": 0, "default": 1500},
             "messages": {"type": "integer", "minimum": 0, "default": 20},
             "seconds": {"type": "number", "exclusiveMinimum": 0, "default": 20}

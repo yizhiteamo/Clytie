@@ -267,6 +267,11 @@ def companion_dependencies(report, companion_id, manifests) -> list[dict[str, st
     for selected, key, prefix in (
         (config.get("model"), "model", "/model/config"),
         (
+            config.get("attention", {}).get("judge", {}).get("model"),
+            "attention_model",
+            "/attention/judge/model/config",
+        ),
+        (
             config.get("memory", {}).get("recollect", {}).get("model"),
             "recollect_model",
             "/memory/recollect/model/config",

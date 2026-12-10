@@ -1,6 +1,6 @@
 import {$, api, ask, button, companionPath, credentials, notice, run, stamp} from "./common.js";
 import {overview, board} from "./overview.js";
-import {plugins, resetPlugins, hasEdits} from "./plugins.js";
+import {plugins, resetPlugins, hasEdits, updatePluginStatus} from "./plugins.js";
 import {loadPanels} from "./panels.js";
 import {works, clearWorks} from "./works.js";
 import {habitsLink} from "./self-config.js";
@@ -137,7 +137,9 @@ async function refresh(background = false) {
     }
   } else if (page === "works") {
     await works(context, background);
-  } else if (page === "plugins" && !background) {
+  } else if (page === "plugins" && background) {
+    updatePluginStatus(row);
+  } else if (page === "plugins") {
     const requested = target;
     target = undefined;
     await plugins(context, requested);

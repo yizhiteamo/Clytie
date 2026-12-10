@@ -1084,18 +1084,15 @@ def load_home(
         model = data.get("model")
         if isinstance(model, dict):
             references.append((model.get("plugin"), ("model",), model.get("config"), "model"))
-        recollect_model = (
-            memory.get("recollect", {}).get("model") if isinstance(memory, dict) else None
-        )
-        if isinstance(recollect_model, dict):
-            references.append(
-                (
-                    recollect_model.get("plugin"),
-                    ("memory", "recollect", "model"),
-                    recollect_model.get("config"),
-                    "recollect_model",
-                )
-            )
+        for position, kind in (
+            (("attention", "judge", "model"), "attention_model"),
+            (("memory", "recollect", "model"), "recollect_model"),
+        ):
+            selected = data
+            for component in position:
+                selected = _entries(selected).get(component)
+            if isinstance(selected, dict):
+                references.append((selected.get("plugin"), position, selected.get("config"), kind))
         channels = data.get("channels")
         feed = data.get("feed")
         if isinstance(feed, dict):
@@ -1211,7 +1208,14 @@ def load_home(
         tool_audiences = {}
         enabled_manifests = {}
         merged_for_companion: dict[str, Any] = {}
-        model_config = recollect_model_config = None
+        # The supervisor starts chat/platform bindings even without a plugins entry.
+        startup_bindings = {
+            ref[0]
+            for ref in references
+            if ref[3] in {"model", "channels"} and isinstance(ref[0], str)
+        }
+        model_config = None
+        separate_models = {"attention_model": None, "recollect_model": None}
         channel_configs: dict[int, Any] = {}
         for plugin_id, position, inline, kind in references:
             setting = plugin_settings.get(plugin_id, {}) if isinstance(plugin_id, str) else {}
@@ -1228,7 +1232,7 @@ def load_home(
             item = {"id": plugin_id, "status": state}
             if plugin and isinstance(plugin.get("backup", {}), dict):
                 item["backup_mode"] = plugin.get("backup", {}).get("mode", "unsupported")
-            if kind == "recollect_model":
+            if kind in separate_models:
                 status["plugins"].append(item)
             elif kind == "model":
                 status[kind] = item
@@ -1262,6 +1266,17 @@ def load_home(
                 overrides.append((companion_config, file, ("plugins", plugin_id, "config")))
             base_merged = deep_merge(defaults, *(layer for layer, _, _ in overrides))
             merged_for_companion[plugin_id] = base_merged
+            if kind in separate_models:
+                if plugin_id not in startup_bindings and _entries(setting).get("enabled") is None:
+                    reader.issue(file, position + ("plugin",), "enabled model plugin", plugin_id)
+                if not plugin.get("contributes", {}).get("model"):
+                    reader.issue(file, position + ("plugin",), "plugin implements model", plugin_id)
+                if (
+                    isinstance(model, dict)
+                    and model.get("plugin") == plugin_id
+                    and isinstance(model.get("config"), dict)
+                ):
+                    overrides.append((model["config"], file, ("model", "config")))
             if kind != "plugins" and isinstance(inline, dict):
                 overrides.append((inline, file, position + ("config",)))
             global_origins = []
@@ -1284,8 +1299,8 @@ def load_home(
                 global_origins=global_origins,
                 global_errors=global_errors,
             )
-            if kind == "recollect_model":
-                recollect_model_config = merged
+            if kind in separate_models:
+                separate_models[kind] = merged
             elif kind == "model":
                 model_config = merged
             elif kind == "channels":
@@ -1314,7 +1329,7 @@ def load_home(
                 "config": data,
                 "plugins": merged_for_companion,
                 "model": model_config,
-                "recollect_model": recollect_model_config,
+                **separate_models,
                 "channels": channel_configs,
             }
         )

@@ -53,13 +53,17 @@ def confirmation(home, cid, clock, action, data, config):
     attached = min(max(0, count), config.get("vision", {}).get("max_images", 30))
     if not attached:
         return description + "保存后没有参考图，自检预计用量为 0 token。"
+    estimate = estimate_check(files, attached)
+    return description + f"重启后会自动调用一次模型检查形象资料，预计用量约 {estimate} token。"
+
+
+def estimate_check(files, attached):
     try:
         text_bytes = files.path("appearance.md").stat().st_size
     except FileNotFoundError:
         text_bytes = 0
-    # A planning estimate only. Actual image token accounting depends on the provider.
-    estimate = 256 + (text_bytes + 2) // 3 + 2000 * attached
-    return description + f"重启后会自动调用一次模型检查形象资料，预计用量约 {estimate} token。"
+    # Actual image token accounting depends on the provider.
+    return 256 + (text_bytes + 2) // 3 + 2000 * attached
 
 
 def execute(home, cid, clock, route, data):

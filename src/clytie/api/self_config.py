@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from clytie.config import load_home, thaw
+from clytie.config.plugin_history import plugin_entry
 from clytie.config.self_config import adjustable_fields, adjustable_nodes, in_range, limits
 from clytie.plugin_host.snapshots import contained
 
@@ -25,8 +26,8 @@ def latest(rows, pid, path, *, actor=None):
     return next(
         (
             row
-            for row in reversed(rows)
-            if row["plugin_id"] == pid
+            for entry in reversed(rows)
+            if (row := plugin_entry(entry, pid))
             and (actor is None or row["actor"] == actor)
             and any(edit["path"] == path for edit in row["changes"])
         ),
