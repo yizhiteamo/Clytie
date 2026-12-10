@@ -8,13 +8,14 @@ from datetime import timedelta
 from uuid import uuid4
 
 from clytie.config import _default_config, _pointer, deep_merge, load_home, thaw
+from clytie.config.model_fields import model_fields
 from clytie.config.plugin_fields import (
     editability,
     fields_for_schema,
     project,
     public_schema,
 )
-from clytie.config.plugin_history import read_history
+from clytie.config.plugin_history import plugin_entry, read_history
 from clytie.config.self_config import adjustable_fields, adjustable_nodes, limits, validate_rule
 from clytie.plugin_host.manifests import Manifest
 from clytie.plugin_host.snapshots import atomic_write, canonical, contained, identifier
@@ -99,10 +100,15 @@ def _document(home, cid, pid, *, expected=None):
         else:
             role = "model"
             primary = config.get("model", {})
-            if primary.get("plugin") == pid:
-                units = [(primary, settings["model"])]
-            else:
-                units = [(config["memory"]["recollect"]["model"], settings["recollect_model"])]
+            choices = (
+                (primary, "model"),
+                (config.get("attention", {}).get("judge", {}).get("model"), "attention_model"),
+                (config.get("memory", {}).get("recollect", {}).get("model"), "recollect_model"),
+            )
+            item, unit = next(
+                (item, unit) for item, unit in choices if item and item["plugin"] == pid
+            )
+            units = [(item, settings[unit])]
         for index, (item, effective) in enumerate(units, start=1):
             unit_layers = {**layers, "bound": item.get("config", {})}
             bound.append(
@@ -164,8 +170,8 @@ def view(home, cid, pid):
         latest = next(
             (
                 {k: row[k] for k in ("actor", "requested_by", "reason") if k in row}
-                for row in reversed(records)
-                if row["plugin_id"] == pid
+                for entry in reversed(records)
+                if (row := plugin_entry(entry, pid))
                 and any(edit["path"] == pointer for edit in row["changes"])
             ),
             None,
@@ -173,11 +179,27 @@ def view(home, cid, pid):
         adjustable[pointer] = dict(**field, allow=rules.get(pointer), last_change=latest)
     visible.update(f"self_config.allow.{pid}.{p}" for p in adjustable)
     history = []
-    for row in reversed(records):
-        if row["plugin_id"] == pid and all(change["path"] in visible for change in row["changes"]):
+    model_paths = None
+    for entry in reversed(records):
+        row = plugin_entry(entry, pid)
+        if row is None:
+            continue
+        if "items" in entry:
+            if model_paths is None:
+                model_paths = {
+                    field["path"]
+                    for field in model_fields(
+                        schema, thaw(deep_merge(*doc.layers.values())), prefix=()
+                    )
+                    if field["editable"]
+                }
+            allowed = model_paths
+        else:
+            allowed = visible
+        if all(change["path"] in allowed for change in row["changes"]):
             history.append(row)
-            if len(history) == 5:
-                break
+        if len(history) == 5:
+            break
     return {
         "schema": public_schema(schema),
         "layers": public,
@@ -293,6 +315,29 @@ def _candidate(home, cid, pid, data, *, actor, check=None, expected=None):
     return doc, candidate, edits
 
 
+async def reload_saved(api, cid, pid, candidate, *, reload_plugin):
+    try:
+        response = await api.transfer(
+            cid,
+            "config/reload",
+            {
+                "pid": pid,
+                "sha256": hashlib.sha256(candidate.encode("utf8")).hexdigest(),
+                "reload_plugin": reload_plugin,
+            },
+        )
+        return response.get("outcome") == "applied"
+    except Exception:
+        return False
+
+
+def append_history(api, cid, entries):
+    with api.writer._commit():
+        path, records = _history(api.home, cid)
+        records.extend(entries)
+        atomic_write(path, b"".join(canonical(row) + b"\n" for row in records[-200:]))
+
+
 class PluginConfig:
     def __init__(self, management):
         self.api = management
@@ -303,6 +348,29 @@ class PluginConfig:
         doc, _, edits = await asyncio.to_thread(
             _candidate, self.api.home, cid, pid, data, actor=actor, check=check, expected=expected
         )
+        plan_id = self._remember(cid, pid, data, actor, doc.digest)
+        plugin_change = bool(data.get("changes") or data.get("reset"))
+        effect = (
+            ("hot" if not plugin_change or doc.manifest.data.get("hot_reload") else "restart")
+            if self.api.running(cid)
+            else "stopped"
+        )
+        return dict(plan_id=plan_id, changes=edits, effect=effect)
+
+    async def plan_page(self, cid, page, data, *, actor):
+        from .model_plans import candidate
+
+        preview = await asyncio.to_thread(candidate, self.api, cid, page, data, actor=actor)
+        plan_id = self._remember(cid, None, data, actor, preview.digest, page=page)
+        return dict(
+            plan_id=plan_id,
+            changes=preview.edits,
+            effect=preview.effect,
+            items=preview.items,
+            messages=preview.messages,
+        )
+
+    def _remember(self, cid, pid, data, actor, digest, *, page=None):
         now = self.api.clock.now()
         for key, plan in list(self.plans.items()):
             if plan["expires"] <= now:
@@ -314,16 +382,11 @@ class PluginConfig:
             pid=pid,
             data=thaw(data),
             actor=actor,
-            digest=doc.digest,
+            digest=digest,
+            page=page,
             expires=now + timedelta(minutes=10),
         )
-        plugin_change = bool(data.get("changes") or data.get("reset"))
-        effect = (
-            ("hot" if not plugin_change or doc.manifest.data.get("hot_reload") else "restart")
-            if self.api.running(cid)
-            else "stopped"
-        )
-        return dict(plan_id=plan_id, changes=edits, effect=effect)
+        return plan_id
 
     async def apply(self, cid, data, *, actor, check=None, requested_by=None, reason=None):
         if actor == "companion" and (
@@ -345,10 +408,14 @@ class PluginConfig:
         api = self.api
         if api.clock.now() >= plan["expires"]:
             raise APIError("plan_expired", 409)
+        if plan["page"]:
+            from .model_plans import apply_page
+
+            return await apply_page(api, cid, plan_id, plan)
         pid = plan["pid"]
 
         def save():
-            path, records = _history(api.home, cid)
+            _history(api.home, cid)
             doc, candidate, edits = _candidate(
                 api.home, cid, pid, plan["data"], actor=actor, check=check, expected=plan["digest"]
             )
@@ -359,9 +426,9 @@ class PluginConfig:
                 return candidate
 
             api.writer._save(cid, prepare)
-            return path, records, candidate, edits, doc.manifest.data
+            return candidate, edits, doc.manifest.data
 
-        path, records, candidate, edits, manifest = await asyncio.to_thread(save)
+        candidate, edits, manifest = await asyncio.to_thread(save)
         plugin_change = any(edit["path"].startswith("/") for edit in edits)
         reload_plugin = plugin_change and manifest.get("hot_reload", False)
         if not api.running(cid):
@@ -369,42 +436,22 @@ class PluginConfig:
         elif not reload_plugin and not plan["data"].get("self_config"):
             result = "restart_required"
         else:
-            try:
-                response = await api.transfer(
-                    cid,
-                    "config/reload",
-                    {
-                        "pid": pid,
-                        "sha256": hashlib.sha256(candidate.encode("utf8")).hexdigest(),
-                        "reload_plugin": reload_plugin,
-                    },
-                )
-                applied = response.get("outcome") == "applied"
-            except Exception:
-                applied = False
+            applied = await reload_saved(api, cid, pid, candidate, reload_plugin=reload_plugin)
             result = "applied" if applied else "saved_not_applied"
             if applied and plugin_change and not reload_plugin:
                 result = "restart_required"
             if reload_plugin or not applied:
                 api.svc.board.config_result(cid, pid, result)
-        records.append(
-            dict(
-                at=api.clock.now().isoformat(),
-                actor=actor,
-                plugin_id=pid,
-                plan_id=plan_id,
-                result=result,
-                changes=edits,
-                **(dict(requested_by=requested_by, reason=reason) if actor == "companion" else {}),
-            )
+        entry = dict(
+            at=api.clock.now().isoformat(),
+            actor=actor,
+            plugin_id=pid,
+            plan_id=plan_id,
+            result=result,
+            changes=edits,
+            **(dict(requested_by=requested_by, reason=reason) if actor == "companion" else {}),
         )
-
-        def record():
-            content = b"".join(canonical(row) + b"\n" for row in records[-200:])
-            with api.writer._commit():
-                atomic_write(path, content)
-
-        await asyncio.to_thread(record)
+        await asyncio.to_thread(append_history, api, cid, [entry])
         if actor == "companion":
             label = adjustable_fields(manifest["config"])[edits[0]["path"]]["label"]
             api.svc.board.setting_adjusted(cid, manifest["name"], label, edits[0], requested_by)

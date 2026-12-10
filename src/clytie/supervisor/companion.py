@@ -398,7 +398,7 @@ class Companion:
                 if self.agent.protection.snapshot
                 else "unknown"
             ),
-            model_plugin=self.agent.config["model"]["plugin"],
+            model_plugin=self.agent.model_health_plugin,
             silenced=self.kernel.delivery.silenced,
             warnings=sorted(
                 notices

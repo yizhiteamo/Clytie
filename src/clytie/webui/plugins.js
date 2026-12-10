@@ -2,6 +2,8 @@ import {loadPanels, simplePanel} from "./panels.js";
 import {$, api, ask, button, companionPath, el, icon, run, span, svg, toggle} from "./common.js";
 import {configEditor} from "./config.js";
 
+import {settingsEditor} from "./model-settings.js";
+
 const categories = {behavior:"行为", tool:"能力", channel:"平台", model:"模型", transcriber:"转写", memory:"记忆", notifier:"通知", other:"其他"};
 const permissions = {
   "memory.read.public":"读取当前场景可见的非私密记忆", "memory.read.private":"私聊中读取私密记忆",
@@ -15,6 +17,14 @@ const kinds = {required:["need","必须"], optional:["optional","可选"], proac
 const pending = p => p.permissions.filter(x => x.status === "pending");
 const detail = $("#plugin-detail"), search = $("#pl-search"), related = $("#pl-related");
 let items = [], picked, context, editor, serial = 0, expanded = false, filtered = false;
+const settingPages = [
+  {page:"models", name:"模型", category:"model"},
+  {page:"replies", name:"回复提示", category:"behavior"},
+];
+export function updatePluginStatus(row) {
+  if (context) context.row = row;
+  editor?.setRunning?.(["running", "degraded"].includes(row.state));
+}
 const observer = new ResizeObserver(draw);
 export function hasEdits() { return !!editor?.dirty(); }
 export function resetPlugins() {
@@ -25,6 +35,7 @@ export function resetPlugins() {
   search.value = "";
   filtered = expanded = false;
   detail.replaceChildren();
+  $("#companion-settings").replaceChildren();
   $("#plugin-list").replaceChildren();
 }
 function blob(category, large = false) {
@@ -38,11 +49,19 @@ function renderList() {
   $("#count").replaceChildren(items.length + " 个插件 · ", span(count + " 个等你确认权限", count ? "err" : "muted"));
   related.setAttribute("aria-pressed", filtered);
   related.textContent = "只看和 " + (picked?.name || "它") + " 有关的";
+  related.hidden = !picked || !!picked.page;
+  const settings = $("#companion-settings");
+  settings.replaceChildren(...settingPages.map(p => {
+    const entry = button(el("span", "in", blob(p.category), el("b", "hand", p.name)), () => select(p), "plugin");
+    entry.dataset.pageSetting = p.page;
+    entry.setAttribute("aria-pressed", p === picked);
+    return entry;
+  }));
   const needle = search.value.trim().toLowerCase();
   for (const [category, title] of Object.entries(categories)) {
     const group = el("div");
     for (const p of items.filter(x => (Object.hasOwn(categories, x.category) ? x.category : "other") === category)) {
-      const edges = picked.relations.filter(r => r.id === p.id);
+      const edges = (picked?.relations || []).filter(r => r.id === p.id);
       if (filtered && !edges.length && p !== picked) continue;
       if (![p.name,p.id,p.summary].join(" ").toLowerCase().includes(needle)) continue;
       const name = el("b", "hand", p.name);
@@ -184,26 +203,39 @@ async function select(p, outcome, focus = true, pointer) {
   if (hasEdits() && !outcome) await ask("还有未保存的配置", "继续会放弃这一页的修改。");
   const version = ++serial;
   picked = p;
+  if (p.page) filtered = false;
   editor = undefined;
   observer.disconnect();
   renderList();
+  detail.setAttribute("aria-label", p.page ? p.name : "插件详情");
   detail.replaceChildren(span("正在读取配置…","muted"));
   const cid = context.cid;
-  const data = await api(companionPath(cid) + "/config/plugins/" + encodeURIComponent(p.id));
+  const root = companionPath(cid);
+  const path = p.page === "models" ? "/models" : p.page === "replies" ? "/replies/notices" :
+    "/config/plugins/" + encodeURIComponent(p.id);
+  const data = await api(root + path);
   if (version !== serial) return;
-  editor = configEditor(context, p, data, result => {
+  const reload = result => {
     if (version !== serial) return;
     editor = undefined;
     return select(p, result, false);
-  }, outcome);
-  const extra = el("div", "panels");
-  detail.replaceChildren(heading(p), extra, editor.container, graph(p), editor.bar);
+  };
+  if (p.page) {
+    editor = settingsEditor(context, p.page, data, reload, outcome, items);
+    detail.replaceChildren(el("div", "title", blob(p.category, true), el("h2", "", p.name)),
+      editor.container, editor.bar);
+  } else {
+    editor = configEditor(context, p, data, reload, outcome);
+    const extra = el("div", "panels");
+    detail.replaceChildren(heading(p), extra, editor.container, graph(p), editor.bar);
+    await panels(p, extra, cid);
+    if (version !== serial) return;
+  }
   if (focus) {
     detail.focus({preventScroll:true});
     detail.scrollIntoView({block:"start"});
   }
   if (outcome) editor.bar.scrollIntoView({block:"nearest"});
-  await panels(p, extra, cid);
   if (pointer && version === serial) editor.reveal(pointer);
 }
 export async function plugins(ctx, target) {
@@ -213,11 +245,7 @@ export async function plugins(ctx, target) {
   const list = await api(companionPath(ctx.cid) + "/plugins?detail=1");
   if (!ctx.valid()) return;
   items = list.map(p => Object.hasOwn(categories, p.category) ? p : {...p, category:"other"});
-  const selected = items.find(x => x.id === (target?.id || picked?.id)) || items[0];
-  if (selected) await select(selected, null, !!target, selected.id === target?.id ? target.pointer : undefined);
-  else {
-    picked = undefined;
-    renderList();
-    detail.replaceChildren(span("还没有安装插件。","muted"));
-  }
+  const selected = (!target && picked?.page && picked) ||
+    items.find(x => x.id === (target?.id || picked?.id)) || items[0] || settingPages[0];
+  await select(selected, null, !!target, target && selected.id === target.id ? target.pointer : undefined);
 }

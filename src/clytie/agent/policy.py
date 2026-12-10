@@ -334,7 +334,7 @@ class Protection:
         self.config, self.emit, self.model_plugin = config, emit, model_plugin
         self.active, self.snapshot = False, None
 
-    def update(self, snapshot):
+    def update(self, snapshot, *, plugin=None):
         if snapshot is None or snapshot == "unknown":
             return
         self.snapshot = snapshot
@@ -349,7 +349,7 @@ class Protection:
             self.emit(
                 "quota.changed",
                 dict(
-                    model_plugin=self.model_plugin,
+                    model_plugin=plugin or self.model_plugin,
                     snapshot=snapshot.model_dump(mode="json"),
                     protection_mode=active,
                 ),

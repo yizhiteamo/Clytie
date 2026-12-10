@@ -341,6 +341,8 @@ Issue #41（用户已确认）：conversations 中 channel、kind、platform_id 
 
 `attention.judge.model`（U1c，webui-spec §14.3）：与伴侣 `model` 同结构的模型配置，或 `null`（默认，跟随聊天模型）。用于 `purpose = attention` 的全部调用。插件与聊天模型相同时，`config` 只需写不同的字段，其余沿用聊天模型的生效配置。
 
+单独选择的模型插件必须已启用且实现 `model`。轻量判断和回想使用同一个插件时，各自的绑定配置互相独立。跟随聊天模型时，配置中可以省略该绑定，或显式写 `null`。
+
 ## B12 听语音配置（2026-11-29）
 
 伴侣配置新增 `audio`，字段、默认值和校验见 voice-spec §6。`audio.transcriber` 指向的插件必须已启用并实现 `transcriber`，否则配置无效。

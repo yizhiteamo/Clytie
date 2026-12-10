@@ -14,6 +14,7 @@ _PRIVATE = re.compile(
 
 def bindings(config):
     yield config.get("model", {})
+    yield config.get("attention", {}).get("judge", {}).get("model") or {}
     yield config.get("memory", {}).get("recollect", {}).get("model") or {}
     yield from config.get("channels", ())
 

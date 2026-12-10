@@ -5,7 +5,7 @@
   "summary": "通过兼容 Chat Completions 的接口调用普通模型",
   "category": "model",
   "version": "0.2.0",
-  "requires": {"sdk": ">=0.27,<1.0"},
+  "requires": {"sdk": ">=0.37,<1.0"},
   "entry": "plugin:Plugin",
   "priority": 100,
   "dependencies": {},
@@ -24,7 +24,7 @@
         "type": "string", "minLength": 1
       },
       "model": {
-        "x-ui": {"label": "模型名称", "help": "使用服务端提供的模型标识。"},
+        "x-ui": {"model": {"purpose": "模型"}, "suggestions": ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.2-astra"], "label": "模型名称", "help": "使用服务端提供的模型标识。"},
         "type": "string", "minLength": 1
       },
       "api_key_ref": {
@@ -44,7 +44,7 @@
         "type": "boolean", "default": false
       },
       "reasoning_effort": {
-        "x-ui": {"label": "推理强度", "help": "指定模型服务支持的推理强度。"},
+        "x-ui": {"model": {"purpose": "模型"}, "suggestions": ["low", "medium", "high"], "label": "推理强度", "help": "指定模型服务支持的推理强度。"},
         "type": "string", "minLength": 1, "maxLength": 16, "pattern": "^[a-z]+(?![\\s\\S])"
       },
       "supports_tools": {

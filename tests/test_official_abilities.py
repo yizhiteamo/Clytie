@@ -27,7 +27,7 @@ def test_official_tool_and_behavior_abilities():
         data = manifests[plugin_id].data
         tools = data["contributes"]["tools"]
         assert {tool["name"]: tool["ability"]["name"] for tool in tools} == names
-        floor = {"image-gen": "0.29", "web-tools": "0.31", "comic-maker": "0.34"}.get(
+        floor = {"image-gen": "0.37", "web-tools": "0.37", "comic-maker": "0.34"}.get(
             plugin_id, "0.28"
         )
         assert data["requires"]["sdk"] == f">={floor},<1.0"

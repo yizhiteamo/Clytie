@@ -101,7 +101,7 @@ def document_exclusions(
 
     plugin_settings(file, document)
     if document_kind == "companion":
-        for keys in (("model",), ("memory", "recollect", "model")):
+        for keys in (("model",), ("attention", "judge", "model"), ("memory", "recollect", "model")):
             value = document
             for key in keys:
                 value = value.get(key, {}) if isinstance(value, dict) else {}
