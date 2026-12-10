@@ -22,6 +22,18 @@ ACTIVE_RECORD = (
     "(json_extract(data,'$.exec_status') IN ('running','pending') "
     "OR json_extract(data,'$.delivery_status')='pending')"
 )
+# Follow the two ADR 0043 links together. An expired source keeps its
+# historical entry in the replacement's list, but no longer points back.
+RETRY_LINEAGE = """
+    WITH RECURSIVE lineage(id, data) AS (
+        SELECT id, data FROM record WHERE id IN (SELECT value FROM json_each(?))
+        UNION ALL
+        SELECT prior.id, prior.data
+        FROM lineage JOIN json_each(lineage.data,'$.retry_of_trace_ids') AS item
+        JOIN record AS prior ON prior.id=item.value
+            AND json_extract(prior.data,'$.retry_handled_by')=lineage.id
+    )
+"""
 SCHEMA_SQL = (
     *(
         f'CREATE TABLE "{table}" (id TEXT PRIMARY KEY, data TEXT NOT NULL)'
@@ -52,6 +64,10 @@ HEALTH_SQL = (
     "CREATE INDEX IF NOT EXISTS missed_reply ON record(json_extract(data,'$.channel_id'),"
     "json_extract(data,'$.conversation_id'),json_extract(data,'$.created_at')) "
     "WHERE json_extract(data,'$.delivery_status')='failed' AND json_type(data,'$.retry_handled_by') IS NULL",
+    "CREATE INDEX IF NOT EXISTS outage_pending ON record(json_extract(data,'$.conversation_id')) "
+    "WHERE json_extract(data,'$.error.code')='model_unreachable' "
+    "AND json_type(data,'$.retry_handled_by') IS NULL",
+    "CREATE INDEX IF NOT EXISTS invocation_trace ON invocation(json_extract(data,'$.trace_id'))",
     "CREATE INDEX IF NOT EXISTS merged_inbound ON inbound(json_extract(data,'$.merged_into')) "
     "WHERE json_extract(data,'$.merged_into') IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS child_trace ON record(json_extract(data,'$.parent_trace_id'))",
@@ -445,8 +461,9 @@ class Ledger:
                 linked = (
                     retry_of_trace_ids
                     and self.db.execute(
-                        """SELECT 1 FROM record WHERE id IN (SELECT value FROM json_each(?))
-                       AND (json_extract(data,'$.source_event_id')=? OR id=?) LIMIT 1""",
+                        RETRY_LINEAGE
+                        + """SELECT 1 FROM lineage
+                             WHERE json_extract(data,'$.source_event_id')=? OR id=? LIMIT 1""",
                         (encode(retry_of_trace_ids), event_id, event.get("merged_into")),
                     ).fetchone()
                 )
@@ -544,6 +561,7 @@ class Ledger:
                   AND json_extract(data,'$.created_at')>=?
                   AND json_extract(data,'$.created_at')<?
                   AND json_extract(data,'$.delivery_status')='failed'
+                  AND json_extract(data,'$.error.code') IS NOT 'model_unreachable'
                   AND json_extract(data,'$.kind')='chat'
                   AND json_extract(data,'$.exec_status')!='interrupted'
                   AND json_extract(data,'$.proactive') IS NOT 1
@@ -566,12 +584,95 @@ class Ledger:
         for trace, data in rows:
             yield trace, json.loads(data)
 
+    def outage_reply_inputs(
+        self, now, private_hours, group_hours, *, conversation_id=None, project=None
+    ):
+        """Return (pending trace, inbound, original creation time, visible notice).
+
+        Only direct inputs age with their record. A replacement with new
+        messages therefore keeps those even when its inherited inputs expire.
+        The optional synchronous projection removes unaddressed group inputs
+        before counting or expiring them. No cursor crosses an await.
+        """
+        cutoffs = {
+            "private": now - timedelta(hours=private_hours),
+            "group": now - timedelta(hours=group_hours),
+        }
+        eligible = """SELECT id FROM record
+            WHERE json_extract(data,'$.error.code')='model_unreachable'
+              AND json_type(data,'$.retry_handled_by') IS NULL
+              AND json_extract(data,'$.exec_status')='error'
+              AND json_extract(data,'$.cancelled') IS NOT 1
+              AND json_extract(data,'$.proactive') IS NOT 1
+              AND json_extract(data,'$.feed') IS NOT 1
+              AND NOT EXISTS (SELECT 1 FROM invocation
+                  WHERE json_extract(invocation.data,'$.trace_id')=record.id)"""
+        params = ()
+        if conversation_id is not None:
+            eligible += " AND json_extract(data,'$.conversation_id')=?"
+            params = (conversation_id,)
+        result = []
+        expired = set()
+        expired_messages = 0
+        exhausted = set()
+        skipped = set()
+        with self.transaction():
+            for (trace,) in self.db.execute(eligible + " ORDER BY rowid", params).fetchall():
+                sources = self.db.execute(
+                    RETRY_LINEAGE
+                    + """SELECT l.id, json_extract(l.data,'$.created_at'), i.data,
+                            EXISTS (SELECT 1 FROM lineage AS notified JOIN intent
+                                ON json_extract(intent.data,'$.trace_id')=notified.id
+                                WHERE json_extract(notified.data,'$.error.code')='model_unreachable'
+                                  AND json_extract(intent.data,'$.kind')='reply'
+                                  AND json_extract(intent.data,'$.status')='sent')
+                         FROM lineage AS l JOIN inbound AS i
+                            ON i.id=json_extract(l.data,'$.source_event_id')
+                                OR json_extract(i.data,'$.merged_into')=l.id
+                         WHERE json_extract(i.data,'$.type')='conversation.message'
+                         ORDER BY i.rowid""",
+                    (encode([trace]),),
+                )
+                has_expired = has_current = has_excluded = False
+                for origin, created, raw, notice in sources:
+                    inbound = json.loads(raw)
+                    cutoff = cutoffs.get(inbound["conversation"]["kind"])
+                    event = project(inbound) if project else inbound
+                    if event is None:
+                        has_excluded = True
+                        continue
+                    if cutoff is None:
+                        continue
+                    if datetime.fromisoformat(created) <= cutoff:
+                        expired.add(origin)
+                        expired_messages += 1
+                        has_expired = True
+                    else:
+                        has_current = True
+                        result.append((trace, event, created, bool(notice)))
+                if has_current:
+                    continue
+                if has_expired:
+                    exhausted.add(trace)
+                elif has_excluded:
+                    skipped.add(trace)
+            for trace in expired | exhausted | skipped:
+                record = self.get("record", trace)
+                record["retry_handled_by"] = None
+                self.put("record", trace, record)
+            if expired:
+                self.audit("model_outage.re_reply", result="expired", count=expired_messages)
+            if skipped:
+                self.audit("model_outage.re_reply", result="skipped", count=len(skipped))
+        return result
+
     def source_inbound(self, record):
-        source = record.get("source_event_id")
-        if not source and record.get("retry_of_trace_ids"):
-            original = self.get("record", record["retry_of_trace_ids"][-1])
-            source = original["source_event_id"]
-        return self.get("inbound", source) if source else None
+        while record:
+            if source := record.get("source_event_id"):
+                return self.get("inbound", source)
+            originals = record.get("retry_of_trace_ids")
+            record = self.get("record", originals[-1]) if originals else None
+        return None
 
     def _mark_retries(self, traces, replacement):
         sources = [self.get("record", trace) for trace in traces]
@@ -583,12 +684,21 @@ class Ledger:
                 self.put("record", source["trace_id"], source)
         return True
 
-    def skip_catch_up(self, event_ids, traces):
+    def skip_catch_up(self, event_ids, traces, *, outage=False):
         with self.transaction():
+            if outage:
+                traces = [t for t in traces if "retry_handled_by" not in self.get("record", t)]
             self._mark_retries(traces, None)
             for key in event_ids:
                 self._ignore(key, "catch_up")
             self.audit("catch_up.skipped", reason="catch_up", failed_replies=len(traces))
+            if outage and traces:
+                self.audit(
+                    "model_outage.re_reply",
+                    conversation_kind="group",
+                    count=len(traces),
+                    result="skipped",
+                )
 
     def ignore(self, event_id, reason=None):
         with self.transaction():

@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["generated_at", "candidates", "last_result"],
+  "oneOf": [
+    {"maxProperties": 3, "properties": {"generated_at": {"type": "string"}}},
+    {"required": ["source", "network_wait_private", "fallback_private", "sources", "persona_changed", "model_changed"]}
+  ],
+  "properties": {
+    "source": {"enum": ["custom", "generated"]},
+    "network_wait_private": {"type": "string", "maxLength": 200},
+    "fallback_private": {"type": "string", "maxLength": 200},
+    "sources": {
+      "type": "object",
+      "required": ["source", "network_wait_private", "fallback_private"],
+      "maxProperties": 3,
+      "additionalProperties": {"enum": ["default", "companion"]}
+    },
+    "persona_changed": {"type": "boolean"},
+    "model_changed": {"type": "boolean"},
+    "generated_at": {"type": ["null", "string"], "format": "date-time"},
+    "candidates": {
+      "type": "object",
+      "required": ["network_wait", "fallback"],
+      "maxProperties": 2,
+      "additionalProperties": {
+        "type": "array", "maxItems": 5, "uniqueItems": true,
+        "items": {"type": "string", "minLength": 1, "maxLength": 30}
+      }
+    },
+    "last_result": {
+      "oneOf": [
+        {"type": "null"},
+        {
+          "type": "object", "required": ["status", "reason"], "additionalProperties": false,
+          "properties": {
+            "status": {"const": "failed"},
+            "reason": {"enum": ["persona_unavailable", "model_failed", "invalid_response"]}
+          }
+        },
+        {
+          "type": "object", "required": ["status", "counts"], "additionalProperties": false,
+          "properties": {
+            "status": {"const": "ok"},
+            "counts": {
+              "type": "object", "required": ["network_wait", "fallback"], "maxProperties": 2,
+              "additionalProperties": {
+                "type": "object", "required": ["kept", "dropped", "reasons"], "additionalProperties": false,
+                "properties": {
+                  "kept": {"type": "integer", "minimum": 0, "maximum": 5},
+                  "dropped": {"type": "integer", "minimum": 0},
+                  "reasons": {
+                    "type": "object",
+                    "propertyNames": {"enum": ["type", "length", "characters", "duplicate", "outbound", "limit"]},
+                    "additionalProperties": {"type": "integer", "minimum": 1}
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

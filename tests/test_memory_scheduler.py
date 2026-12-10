@@ -1,5 +1,6 @@
 """默认插件经清单、start、factory 装配，仅调用脚本假模型。"""
 
+import asyncio
 import json
 
 import pytest
@@ -262,6 +263,7 @@ async def test_model_follows_chat_switch_and_explicit_model_unit(tmp_path):
     from clytie.memory.scheduler import RecollectionModel
     from clytie.sdk import CancelToken
     from clytie.sdk.types import Budget, ModelRequest, ModelTurn
+    from clytie.supervisor.companion import Companion
 
     from .host_helpers import enable
     from .test_agent import ScriptModel
@@ -296,10 +298,21 @@ async def test_model_follows_chat_switch_and_explicit_model_unit(tmp_path):
 
         reg.implementation.generate = generate
         agent.config["memory"] = {"recollect": {"model": {"plugin": "fake-model"}}}
+        runtime = Companion(agent.host.home, agent.cid, agent.clock, host=agent.host)
+        runtime.agent, runtime.kernel = agent, agent.kernel
+        existing_jobs = agent.background.copy()
+        agent.model_outage.failed()
+        assert runtime.health()["model_outage"] == {
+            "started_at": agent.clock.now().isoformat(),
+            "pending": 0,
+        }
         assert (
             await backend.generate(request, CancelToken(), purpose="memory.recollect")
         ).text == "explicit"
         assert len(first.requests) == len(second.requests) == len(calls) == 1
+        assert runtime.health()["model_outage"] is None
+        await asyncio.gather(*(agent.background - existing_jobs))
+        assert sum(r["kind"] == "model_outage.ended" for r in agent.ledger.rows("audit")) == 1
     finally:
         await finish(agent)
 

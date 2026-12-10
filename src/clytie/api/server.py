@@ -11,7 +11,7 @@ from aiohttp import web
 
 from clytie.supervisor.common import write
 
-from . import appearance, static, uploads, webui_assets
+from . import appearance, reply_notices, static, uploads, webui_assets
 from .auth import APIError, Auth, Identity, csrf
 
 ROUTES = [
@@ -21,6 +21,8 @@ ROUTES = [
     ("GET", "/companions/<cid>/overview"),
     ("GET", "/companions/<cid>/self-config"),
     ("GET", "/companions/<cid>/feed/recent"),
+    ("GET", reply_notices.ROOT),
+    ("POST", reply_notices.GENERATE),
     ("GET", webui_assets.ROUTE),
     ("GET", "/companions/<cid>/config/plugins/<pid>"),
     ("POST", "/companions/<cid>/config/plugins/<pid>/plan"),

@@ -52,6 +52,16 @@ def _hash(value):
     return hashlib.sha256(value).hexdigest()
 
 
+def _companion_state(home, cid):
+    state = {}
+    for filename in ("boundary/state.json", "state/reply_notices.json"):
+        name = f"companions/{cid}/{filename}"
+        path = contained(home, home / name)
+        if path.exists():
+            state[name] = _small(path)
+    return state
+
+
 @heavy_io
 def _entry(root, name, check=None):
     path = contained(root, root / name)
@@ -232,7 +242,7 @@ def _offline(home, cid, staging, clock, epoch, scope, documents, manifests, chec
         ):
             raise SourceError("snapshot_unavailable")
         readers = {}
-        boundary_raw = None
+        companion_state = {}
         outer_check = check
         limits = None
 
@@ -253,9 +263,7 @@ def _offline(home, cid, staging, clock, epoch, scope, documents, manifests, chec
                 _, fixed_assets = boundary(asset_store, cid) if scope == "instance" else (None, {})
                 if scope == "instance":
                     appearance.verify_versions(home, cid, appearance_versions)
-                    state_path = contained(home, base / "boundary/state.json")
-                    if state_path.exists():
-                        boundary_raw = _small(state_path)
+                    companion_state = _companion_state(home, cid)
                 for kind, path in sources.items():
                     contained(home, path)
                     db = sqlite3.connect(
@@ -272,10 +280,8 @@ def _offline(home, cid, staging, clock, epoch, scope, documents, manifests, chec
                 for db in readers.values():
                     native.callback(db.close)
                     native.enter_context(native_checks(db))
-                if boundary_raw is not None:
-                    entries.append(
-                        _put(staging, f"companions/{cid}/boundary/state.json", boundary_raw)
-                    )
+                for name, raw in companion_state.items():
+                    entries.append(_put(staging, name, raw))
                 for kind, db in readers.items():
                     check()
                     name = f"companions/{cid}/{kind}/{kind}.sqlite3"

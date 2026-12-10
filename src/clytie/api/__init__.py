@@ -18,7 +18,7 @@ def local_status(home: str | Path | None = None, *, repo_root: Path | None = Non
     from clytie.memory.status import notices as memory_notices
 
     notices = [*report.dialogue_notices, *memory_notices(report, clock=SystemClock())]
-    from clytie.supervisor.common import read
+    from clytie.supervisor.common import model_outage_status, read
 
     try:
         health = (
@@ -31,10 +31,14 @@ def local_status(home: str | Path | None = None, *, repo_root: Path | None = Non
     companions = []
     for companion in report.companions:
         runtime = health.get(companion["id"], {}) if isinstance(health, dict) else {}
+        if not isinstance(runtime, dict):
+            runtime = {}
         effective = report.plugin_configs.get(companion["id"])
+        outage = model_outage_status(runtime.get("model_outage"))
         companions.append(
             {
                 **companion,
+                **({"model_outage": outage} if outage else {}),
                 **(
                     {"safety_belt_config": safety_belt_settings(effective["config"])}
                     if effective and companion["valid"]

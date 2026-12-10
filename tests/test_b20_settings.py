@@ -281,6 +281,34 @@ async def test_denials_and_no_changes(live, monkeypatch):
     await rejected(live, "unavailable", change(4))
 
 
+@pytest.mark.parametrize(
+    "path,value",
+    [("/replies/network_wait_private", "虚构设置"), ("/model_outage/re_reply", False)],
+)
+async def test_tool_cannot_change_core_outage_settings(live, tmp_path, path, value):
+    from functools import partial
+
+    from .test_agent import event, finish, make_agent
+    from .test_agent_self_config import NAME, tool_result
+    from .test_memory_agent import tool
+
+    agent, _, model = await make_agent(tmp_path / "dialogue")
+    try:
+        agent.config["self_config"] = live.runtime.agent.config["self_config"]
+        agent.adjust_setting = partial(live.adjust_setting, CID)
+        before = snapshot(live)
+        for pid in ("core", PID):
+            args = {**change(value, path, asked=True), "plugin": pid}
+            model.turns.append(tool(NAME, **args))
+            await agent.receive(event(agent))
+            await agent.drain()
+            assert NAME in model.requests[-2].callable_tools
+            assert tool_result(model.requests[-1]) == "not_allowed"
+        assert snapshot(live) == before
+    finally:
+        await finish(agent)
+
+
 async def test_calendar_rules_and_overlap(live):
     from datetime import datetime, timezone
     from zoneinfo import ZoneInfo

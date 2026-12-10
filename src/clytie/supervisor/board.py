@@ -18,6 +18,7 @@ LABELS = {
     "quota_exhausted": "额度已用完",
     "stop_killed": "安全停止超时，已强制停止",
     "platform_offline": "平台已离线",
+    "model_outage": "模型连接中断",
     "safety_belt": "触发了群聊安全带",
     "plugin_permission_pending": "有权限等你确认",
     "applied_not_saved": "改动已生效，但没有保存",
@@ -58,6 +59,12 @@ def _item(record, level):
         else:
             action = {"type": "cli", "command": "clytie supervisor status"}
     text = " · ".join(part for part in (cid, detail, LABELS[kind]) if part)
+    if kind == "model_outage" and level == "act":
+        text = (
+            f"她连不上模型服务已 {record['minutes']} 分钟，请检查这台机器的网络；"
+            "恢复后她会补回没回上的消息"
+        )
+        action = {"type": "cli", "command": "clytie status"}
     if kind == "plugin_permission_pending":
         if record["key"].split(":")[3:] == ["undeclared"]:
             text = missing_upload_notice(cid, detail)["message"]
@@ -137,7 +144,7 @@ class Board:
     def _select(self, kinds):
         return {key for key in self.active if key.partition(":")[0] in kinds}
 
-    def health(self, problems, undelivered):
+    def health(self, problems, undelivered, rows):
         keys = set()
         for key in problems:
             if key.partition(":")[0] in PROBLEMS:
@@ -148,7 +155,16 @@ class Board:
                 keys.add(":".join(v for v in (kind, cid, detail) if v))
         if undelivered:
             keys.add("undelivered:instance")
-        self._sync(self._select(PROBLEMS | {"undelivered"}), keys)
+        elapsed = {}
+        now = self.clock.now()
+        for cid, row in rows.items():
+            if outage := row.get("model_outage"):
+                duration = now - datetime.fromisoformat(outage["started_at"])
+                if duration > timedelta(minutes=10):
+                    elapsed[f"model_outage:{cid}"] = duration // timedelta(minutes=1)
+        self._sync(self._select(PROBLEMS | {"undelivered", "model_outage"}), keys | elapsed.keys())
+        for key, minutes in elapsed.items():
+            self.active[key]["minutes"] = minutes
 
     def permissions(self, notices):
         keys = set()

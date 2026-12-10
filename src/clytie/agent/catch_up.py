@@ -15,6 +15,8 @@ class CatchUpNote:
     before_count: int
     truncated: str
     retry: bool = False
+    outage_minutes: int | None = None
+    outage_notice: bool = False
 
     def combined(self, other):
         return CatchUpNote(
@@ -23,10 +25,21 @@ class CatchUpNote:
             max(self.before_count, other.before_count),
             self.truncated or other.truncated,
             self.retry or other.retry,
+            max(
+                (v for v in (self.outage_minutes, other.outage_minutes) if v is not None),
+                default=None,
+            ),
+            self.outage_notice or other.outage_notice,
         )
 
     @property
     def instructions(self):
+        if self.outage_minutes is not None:
+            return (
+                f"你之前想回这些消息，但当时连不上模型服务，已经过了大约 {self.outage_minutes} 分钟。"
+                + ("聊天记录中的提示是断网时自动发的。" if self.outage_notice else "")
+                + "按你平时说话的方式回应，不要编造当时在做什么。"
+            )
         return (
             "这些消息你现在才看到。用你平时说话的方式回应，不要用固定的说法，"
             "不要编造你当时在做什么，不要逐条回复。话题可能已经过去，"
@@ -84,6 +97,7 @@ class HeldConversation:
     judged_respond: int = 0
     skipped: int = 0
     finalization: object = None
+    joined_finalization: object = None
     draining: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def reserve(self, delivery):
@@ -192,11 +206,12 @@ class HeldConversation:
             self.agent.ledger.skip_catch_up,
             [e.event_id for e in events if e.event_id not in sources],
             list(dict.fromkeys(sources.values())),
+            outage=bool(batch.get("catch_up") and batch["catch_up"].outage_minutes is not None),
         )
         self.skipped += len(events)
         return False
 
-    async def finish(self, settings, full, source_ids=None):
+    async def finish(self, settings, full, source_ids=None, *, outage_note=None):
         history, self.history = self.history, []
         history.sort(key=lambda row: row[0].message.sent_at)
         events = [row[0] for row in history]
@@ -221,6 +236,8 @@ class HeldConversation:
             else None
         )
         response = []
+        if outage_note is not None:
+            note = outage_note
         recorded = responding = 0
         selected_traces = {state.get("retry") for e, _, state in history if e.event_id in selected}
         for row in history:

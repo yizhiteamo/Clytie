@@ -3,7 +3,7 @@
 import asyncio
 import json
 import re
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import partial
@@ -73,6 +73,7 @@ from .image_context import (
 from .image_inputs import InvalidImageInput, resolve_image_inputs
 from .judgment import AttentionJudgments
 from .materials import NOTICE, RECALL, Materials, recall_material, source_host
+from .model_outage import ModelOutage, ModelUnreachable
 from .persona import Persona
 from .plugin_models import PluginModels
 from .policy import (
@@ -86,6 +87,7 @@ from .policy import (
 )
 from .prewrite import Prewrites
 from .proactive_pause import ProactivePause
+from .reply_notices import ReplyNotices
 from .reply_references import parse_reply
 from .safety_belt import SafetyBelt
 from .task_context import TaskHistory
@@ -444,6 +446,8 @@ class Agent:
         self.filtered_count = 0
         self.model_health = "unknown"
         self.model_error_code = None
+        self.reply_notices = ReplyNotices(self, persona_root)
+        self.model_outage = ModelOutage(self)
         self.shutting_down = False
         self.prewrites = Prewrites(self)
         self.opening = {}
@@ -505,8 +509,11 @@ class Agent:
                     scene=scene,
                     conversation_id=conversation_id,
                 )
-        if method == "generate" and update_health:
-            self.observe_model_health(result)
+        if method == "generate":
+            if result.finish in {"stop", "tool_calls"}:
+                self.model_outage.model_succeeded()
+            if update_health:
+                self.observe_model_health(result)
         return result
 
     def observe_model_health(self, turn):
@@ -532,7 +539,7 @@ class Agent:
             jobs.add(self._memory_rebuilding)
             self._memory_rebuilding.add_done_callback(jobs.discard)
 
-    async def start(self):
+    async def start(self, *, restore_outage=True):
         from clytie.appearance import AppearanceFiles
 
         if self.features.agent_type:
@@ -544,6 +551,8 @@ class Agent:
         self.host.plugin_models[self.cid] = self.plugin_models
         self.host.service_agents[self.cid] = self
         await self.kernel.start()
+        if restore_outage:
+            await self.model_outage.restore()
         from clytie.memory.retrieval import HostExtension
 
         for name, point in (("embedder", "embedder"), ("reranker", "memory.reranker")):
@@ -939,6 +948,13 @@ class Agent:
             try:
                 if batch and batch.get("draft"):
                     await self.prewrites.discard(batch, "stopped")
+                if batch and (note := batch.get("catch_up")) and note.outage_minutes is not None:
+                    await finalization.persist(
+                        self.model_outage.audit_result,
+                        trace,
+                        batch["events"][-1].conversation.kind,
+                        len(set(batch["retry_sources"].values())),
+                    )
             finally:
                 finalization.release()
 
@@ -1299,8 +1315,15 @@ class Agent:
                 del self.opening[cid]
 
     async def _respond(self, batch, opinion, paused, already_paused):
-        event = batch["events"][-1]
         finalization = batch["finalizations"][0]
+        if not isinstance(opinion, Skip) and not already_paused:
+            await self.model_outage.merge_live(batch)
+        await self.model_outage.revalidate(batch)
+        if not batch["events"]:
+            for responsibility in batch["finalizations"]:
+                responsibility.release()
+            return None
+        event = batch["events"][-1]
         reason = None
         sources = batch.get("retry_sources", {})
 
@@ -1322,6 +1345,9 @@ class Agent:
                     self.ledger.skip_catch_up(
                         [e.event_id for e in batch["events"] if e.event_id not in sources],
                         list(dict.fromkeys(sources.values())),
+                        outage=bool(
+                            batch.get("catch_up") and batch["catch_up"].outage_minutes is not None
+                        ),
                     )
                 else:
                     self._ignore_unhandled(
@@ -1360,6 +1386,12 @@ class Agent:
             async with queued["merge_lock"]:
                 joined = await finalization.persist(join_if_allowed)
                 if joined:
+                    self.model_outage.claimed(batch)
+                    queued.setdefault("retry_sources", {}).update(sources)
+                    if recovery := batch.get("recovery"):
+                        recovery.joined_finalization = self.kernel.finalizations.get(
+                            queued["trace"]
+                        )
                     queued["events"].extend(batch["events"])
                     queued["respond"] = opinion if isinstance(opinion, Respond) else None
                     if note := batch.get("catch_up"):
@@ -1426,6 +1458,7 @@ class Agent:
             await self.prewrites.discard(batch, "stale")
         trace = record["trace_id"]
         batch["trace"] = trace
+        self.model_outage.claimed(batch)
         self._bind_finalization(trace, finalization)
         await finalization.persist(
             self.ledger.merge,
@@ -1553,16 +1586,17 @@ class Agent:
             deadline = datetime.fromisoformat(record["deadline"])
             limit = min(limit, deadline) if rewrite else deadline
 
-        def record_model_call():
+        def record_model_call(retry=None):
             with self.ledger.transaction():
+                if retry and (token.cancelled or self.clock.now() >= limit):
+                    return False
                 record = self.ledger.get("record", trace)
                 record["model_calls"] = record.get("model_calls", 0) + 1
                 self.ledger.put("record", trace, record)
+                if retry:
+                    self.ledger.audit("model.retry", trace_id=trace, **retry)
+            return True
 
-        if not prepared and not share_lead:
-            await finalization.persist(record_model_call)
-        token.raise_if_cancelled()
-        child = token.child()
         manifest = self.host.manifests.get(self.config["model"]["plugin"])
         stable_tools = (
             purpose == "reply" and manifest is not None and requires_sdk_at_least(manifest, "0.27")
@@ -1605,6 +1639,59 @@ class Agent:
                 else self.config.get("agent", {}).get("max_tool_rounds", 4),
             ),
         )
+
+        async def attempt(retry=None):
+            token.raise_if_cancelled()
+            if not prepared and not share_lead:
+                if not await finalization.persist(record_model_call, retry):
+                    token.raise_if_cancelled()
+                    raise ModelUnreachable()
+            token.raise_if_cancelled()
+            return await self._model_attempt(
+                request,
+                conversation,
+                token,
+                finalization,
+                purpose,
+                prepared,
+                retry,
+                record_model_call,
+            )
+
+        result = await attempt()
+        if (
+            purpose != "reply"
+            or not record
+            or not record.get("requester")
+            or not self.model_outage.enabled
+        ):
+            return result
+        for ordinal, delay in enumerate(self.model_outage.delays(), start=1):
+            if not ModelUnreachable.matches(result):
+                return result
+            if not await self.model_outage.wait_retry(delay, limit, token):
+                break
+            result = await attempt(
+                dict(attempt=ordinal, error_code=result.error.code, wait_seconds=delay)
+            )
+        if ModelUnreachable.matches(result):
+            raise ModelUnreachable()
+        return result
+
+    async def _model_attempt(
+        self,
+        request,
+        conversation,
+        token,
+        finalization,
+        purpose,
+        prepared,
+        retry,
+        record_model_call,
+    ):
+        trace, messages, limit = request.trace_id, request.messages, request.budget.deadline
+        share_lead = purpose == "feed_share_lead"
+        child = token.child()
         duration_ms = None
 
         async def call():
@@ -1701,6 +1788,8 @@ class Agent:
                     raise TimeoutError("model deadline")
             if task not in done:
                 child.cancel("cancelled" if token.cancelled else "deadline")
+                if retry and not token.cancelled:
+                    raise TimeoutError("model deadline")
                 grace = asyncio.create_task(self.clock.sleep(self.kernel.grace))
                 try:
                     await asyncio.wait({task, grace}, return_when=asyncio.FIRST_COMPLETED)
@@ -1717,6 +1806,10 @@ class Agent:
                 raise TimeoutError("model deadline")
             result = task.result()
             result_observed = True
+            if retry and self.clock.now() >= limit and not token.cancelled:
+                finalization.track(self.track(late()))
+                watched = True
+                raise TimeoutError("model deadline")
             if token.cancelled:
                 finalization.track(self.track(late()))
                 watched = True
@@ -2228,7 +2321,9 @@ class Agent:
             await self.kernel.seal(trace, "error", error={"code": code, "message": ""})
         except Exception as exc:
             code = (
-                str(exc)
+                "model_unreachable"
+                if isinstance(exc, ModelUnreachable)
+                else str(exc)
                 if str(exc)
                 in {"outbound_blocked", "not_admitted", "feed_rewrite_failed", "feed_too_long"}
                 else "model_error"
@@ -2248,13 +2343,63 @@ class Agent:
                         )
 
             await self.kernel.persist(trace, audit_failure)
-            intents = []
-            if not proactive and conversation.kind == "private" and not token.cancelled:
-                text = self.config.get("replies", {}).get(
-                    "fallback_private", "刚刚没接上，可以再说一次吗？"
-                )
-                if self.model_health == "auth_invalid" or self.kernel.delivery.silenced:
-                    text = ""
+            await self._finish_failed_reply(
+                trace,
+                conversation,
+                actor,
+                events,
+                token,
+                code,
+                spoken_names,
+                proactive,
+                catch_up,
+            )
+        finally:
+            try:
+                if ack_reason == "not_accepted":
+                    await self.kernel.persist(trace, self._audit_unsent_ack, trace, ack_reason)
+            finally:
+                self.kernel.record_tasks.pop(trace, None)
+                self.memory.sessions.pop(trace, None)
+                self.kernel.reactions.forget(trace)
+
+    async def _finish_failed_reply(
+        self, trace, conversation, actor, events, token, code, spoken_names, proactive, catch_up
+    ):
+        intents = []
+        state = self.model_outage.failed(code) if not proactive and not token.cancelled else None
+        kind, text = "fallback", ""
+        recovery = (
+            catch_up
+            and catch_up.outage_minutes is not None
+            and all(e.event_id in catch_up.historical for e in events)
+        )
+        send_notice = (
+            not proactive
+            and not recovery
+            and conversation.kind == "private"
+            and not token.cancelled
+            and not self._inbound_blocked()
+        )
+        if (
+            send_notice
+            and code == "model_unreachable"
+            and await self.model_outage.can_promise(trace, events)
+        ):
+            kind = "network_wait"
+        # Serialize generated choices through their receipts so concurrent private conversations
+        # also exclude the last delivered candidate. Ordinary replies keep their own delivery lanes.
+        lock = (
+            self.reply_notices.send_locks[kind]
+            if send_notice and self.reply_notices.generated
+            else nullcontext()
+        )
+        async with lock:
+            if send_notice and not token.cancelled and not self._inbound_blocked():
+                if kind != "network_wait" or conversation.conversation_id not in state.notified:
+                    if kind == "network_wait":
+                        state.notified.add(conversation.conversation_id)
+                    text = await self.reply_notices.select(kind)
                 if text and not await self.outbound.check(
                     text, conversation.scene, spoken_names=spoken_names
                 ):
@@ -2275,20 +2420,25 @@ class Agent:
                     except Exception:
                         self.log.warning("fallback.failed", trace_id=trace)
                         intents = []
-            await self.finish(
+            outcomes = await self.finish(
                 trace,
                 "cancelled" if token.cancelled else "error",
                 intents if not token.cancelled else [],
                 error={"code": code, "message": ""},
             )
-        finally:
-            try:
-                if ack_reason == "not_accepted":
-                    await self.kernel.persist(trace, self._audit_unsent_ack, trace, ack_reason)
-            finally:
-                self.kernel.record_tasks.pop(trace, None)
-                self.memory.sessions.pop(trace, None)
-                self.kernel.reactions.forget(trace)
+            if any(outcomes.get(i.intent_id) == "sent" for i in intents):
+                self.reply_notices.sent(kind, text)
+                if state:
+                    state.notices += 1
+            elif (
+                state
+                and kind == "network_wait"
+                and text
+                and not any(outcomes.get(i.intent_id) == "unknown" for i in intents)
+            ):
+                state.notified.discard(conversation.conversation_id)
+        if code == "model_unreachable":
+            await self.model_outage.after_failure()
 
     def _audit_unsent_ack(self, trace, reason):
         with self.ledger.transaction():

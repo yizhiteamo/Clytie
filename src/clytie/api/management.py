@@ -17,7 +17,7 @@ from clytie.plugin_host.snapshots import identifier
 from clytie.plugin_host.support import finish_cleanup, timed
 from clytie.supervisor.common import read, write
 
-from . import appearance, overview, plugin_config, self_config, uploads
+from . import appearance, overview, plugin_config, reply_notices, self_config, uploads
 from .auth import APIError, RequestNotDelivered
 from .config_write import ConfigWriter, config_error_field
 from .management_workers import Workers
@@ -387,7 +387,7 @@ class Management:
             op,
             args,
             timeout=None
-            if op in {"plugins/apply", "config/reload"}
+            if op in {"plugins/apply", "config/reload", "replies/notices/generate"}
             else 600
             if op
             in {
@@ -674,6 +674,15 @@ class Management:
                 else None,
                 "source_stopped": state.get("source_stopped", False) if state else False,
             }
+        if route in {reply_notices.ROOT, reply_notices.GENERATE}:
+            self.check_cid(cid)
+            if query or data:
+                raise APIError("invalid_request")
+            if route == reply_notices.GENERATE:
+                if not self.running(cid):
+                    raise APIError("companion_not_running", 409)
+                return await self.transfer(cid, "replies/notices/generate", {})
+            return await asyncio.to_thread(reply_notices.view, self.home, cid)
         if route == "/board/dismiss":
             if set(data) != {"id"} or not isinstance(data["id"], str):
                 raise APIError("invalid_request")
@@ -715,7 +724,7 @@ class Management:
             }
             if route == "/board":
                 board = self.svc.board
-                board.health(self.svc.problems, self.svc.notifications.undelivered)
+                board.health(self.svc.problems, self.svc.notifications.undelivered, self.svc.rows)
                 board.permissions(report.dialogue_notices)
                 board.unsaved(self.unsaved)
                 return {"items": board.items()}

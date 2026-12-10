@@ -5,24 +5,21 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
-from datetime import timedelta
-from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from clytie.assets.store import ResolvedAsset
-from clytie.backup.coordination import companion_coordinator, run_sync
+from clytie.backup.coordination import companion_coordinator
 from clytie.plugin_host.snapshots import atomic_read, atomic_write, canonical
-from clytie.sdk import CancelToken
 from clytie.sdk.types import (
     AssetRef,
-    Budget,
     ChatMessage,
     ImagePart,
-    ModelRequest,
     TextPart,
     ToolSpec,
 )
+
+from .background_model import generate
 
 RULES = (
     "看见一幅像你的画，先看看有哪些独特的地方对得上，也留意那些对不上的细节。"
@@ -154,63 +151,9 @@ async def check_with_model(agent, refs):
     ]
     if refs:
         parts.append(reference_message(refs))
-    seconds = agent.config.get("agent", {}).get("model_call_seconds", 120)
-    deadline = agent.clock.now() + timedelta(seconds=seconds)
-    request = ModelRequest(
-        messages=parts,
-        tools=[],
-        trace_id=uuid4().hex,
-        budget=Budget(deadline=deadline, max_tool_rounds=0),
+    turn = await generate(
+        agent, parts, purpose="appearance_check", image_sizes=[r.asset.size for r in refs]
     )
-    token = CancelToken()
-
-    async def generate():
-        started = agent.clock.monotonic()
-        turn = await agent.model_call("generate", request, token)
-
-        duration = round(1000 * (agent.clock.monotonic() - started))
-
-        def audit_usage():
-            with agent.ledger.transaction():
-                agent.ledger.audit(
-                    "model.usage",
-                    trace_id=request.trace_id,
-                    purpose="appearance_check",
-                    duration_ms=duration,
-                    plugin=agent.config["model"]["plugin"],
-                    input_tokens=turn.usage.input_tokens,
-                    cached_input_tokens=turn.usage.cached_input_tokens,
-                    cache_write_input_tokens=turn.usage.cache_write_input_tokens,
-                    output_tokens=turn.usage.output_tokens,
-                    image_count=len(refs),
-                    image_bytes=sum(r.asset.size for r in refs),
-                    finish=turn.finish,
-                    timing="late" if token.cancelled else "on_time",
-                )
-
-        await run_sync(agent.ledger, audit_usage)
-        return turn
-
-    model_task = agent.track(generate())
-    timer = asyncio.create_task(agent.clock.sleep_until(deadline))
-    try:
-        done, _ = await asyncio.wait((model_task, timer), return_when=asyncio.FIRST_COMPLETED)
-        if model_task not in done:
-            token.cancel("deadline")
-            raise TimeoutError
-        turn = model_task.result()
-    finally:
-        timer.cancel()
-        if not model_task.done():
-            token.cancel("cancelled")
-            model_task.cancel()
-            # The plugin may finish after its deadline. Retain the task for shutdown
-            # and let it record only usage, without delaying the check result.
-            model_task.add_done_callback(
-                lambda done: None if done.cancelled() else done.exception()
-            )
-        await asyncio.gather(timer, return_exceptions=True)
-
     if turn.finish != "stop":
         raise ValueError("appearance_check_failed")
     text = turn.text or ""

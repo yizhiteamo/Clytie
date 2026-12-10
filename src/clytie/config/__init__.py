@@ -899,6 +899,7 @@ def load_home(
         for section in (
             "names",
             "agent",
+            "model_outage",
             "replies",
             "outbound",
             "protection",

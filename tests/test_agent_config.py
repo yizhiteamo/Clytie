@@ -15,6 +15,12 @@ from .test_config import make_home, write_yaml
         ("agent.model_call_seconds", 9),
         ("agent.model_call_seconds", 601),
         ("replies.fallback_private", "x" * 201),
+        ("replies.network_wait_private", "x" * 201),
+        ("replies.source", "other"),
+        ("model_outage.retry_window_seconds", 301),
+        ("model_outage.retry_backoff_seconds", [0]),
+        ("model_outage.recheck_minutes", []),
+        ("model_outage.private_hours", 73),
         ("tasks.cancel_words", []),
         ("tasks.cancel_words", ["x" * 11]),
         ("boundary.pause_hours", 0),
@@ -56,6 +62,10 @@ def test_agent_config_accepts_empty_fallback_and_distinct_ratios(tmp_path):
     write_yaml(home / "companions/companion_a/companion.yaml", companion)
     report = load_home(home, repo_root=repo)
     assert report.valid, report.to_dict()
+    config = report.plugin_configs["companion_a"]["config"]
+    assert config["replies"]["source"] == "custom" and config["replies"]["fallback_private"] == ""
+    assert list(config["model_outage"]["retry_backoff_seconds"]) == [5, 15]
+    assert list(config["model_outage"]["recheck_minutes"]) == [1, 2, 4, 8, 15]
 
 
 @pytest.mark.parametrize("pattern", [r"^\S+$", r"spam\Z", "SPAM"])

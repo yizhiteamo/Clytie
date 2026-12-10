@@ -14,7 +14,7 @@ from clytie.plugin_host.locking import file_lock, process_identity
 from clytie.plugin_host.support import HostLog, timed
 
 from .board import Board
-from .common import Audit, finish_shutdown, read, write
+from .common import Audit, finish_shutdown, model_outage_status, read, write
 from .notifications import Notifications
 from .settings_channel import respond
 
@@ -298,6 +298,10 @@ class Supervisor:
                             else "unknown"
                         )
                         row["silenced"] = bool(msg.get("silenced", False))
+                        if outage := model_outage_status(msg.get("model_outage")):
+                            row["model_outage"] = outage
+                        else:
+                            row.pop("model_outage", None)
                         from clytie.admission import admission_status
 
                         admission = msg.get("admission")
@@ -460,6 +464,7 @@ class Supervisor:
                     exit_confirmed = True
             finally:
                 self._clear_channel_timers(cid)
+                row.pop("model_outage", None)
                 if exit_confirmed:
                     for field in ("chats", "tasks"):
                         row[field] = {"running": 0, "queued": 0}
@@ -570,7 +575,7 @@ class Supervisor:
                     await self.refresh_old_instances()
                 self._refresh_channel_problems()
                 await self.notifications.update(self.problems, pending=self.pending_health)
-                self.board.health(self.problems, self.notifications.undelivered)
+                self.board.health(self.problems, self.notifications.undelivered, self.rows)
                 await self.flush_health()
             except OSError as exc:
                 # A transient Windows file sharing violation must not kill monitoring.
