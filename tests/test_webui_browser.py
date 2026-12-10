@@ -658,6 +658,7 @@ async def test_browser_smoke(tmp_path):
                     "q('dialog[open]') && q('#message').textContent === 'clytie status'"
                 )
                 await tab.click("#answer .primary")
+                await tab.until("!q('dialog[open]')")
                 await tab.click("#silence-btn")
                 await tab.until("q('dialog[open]')")
                 await tab.click("#answer .primary")
