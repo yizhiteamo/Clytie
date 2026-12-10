@@ -445,6 +445,7 @@ class Agent:
         self.intake_tasks = set()
         self.filtered_count = 0
         self.model_health = "unknown"
+        self.model_health_plugin = config["model"]["plugin"]
         self.model_error_code = None
         self.reply_notices = ReplyNotices(self, persona_root)
         self.model_outage = ModelOutage(self)
@@ -469,7 +470,13 @@ class Agent:
         )
 
     async def model_call(
-        self, method, *args, scene="public_group", conversation_id=None, update_health=True
+        self,
+        method,
+        *args,
+        scene="public_group",
+        conversation_id=None,
+        update_health=True,
+        binding=None,
     ):
         from clytie.sdk.types import ModelTurn
 
@@ -489,21 +496,21 @@ class Agent:
             if method == "generate"
             else []
         )
+        plugin_id, key = binding or (self.config["model"]["plugin"], "model")
         with model_image_access(
             self.cid,
-            self.config["model"]["plugin"],
+            plugin_id,
             selected,
             appearance={r.asset.asset_id: r.resolved for r in self.appearance.references},
         ):
-            if self.model_registration is None:
+            if binding is None and self.model_registration is None:
                 result = await getattr(self.model, method)(*args)
             else:
-                reg = self.model_registration
                 result = await self.host.invoke(
                     self.cid,
-                    reg.plugin_id,
+                    plugin_id,
                     "model",
-                    reg.key,
+                    key,
                     *args,
                     method=method,
                     scene=scene,
@@ -513,12 +520,14 @@ class Agent:
             if result.finish in {"stop", "tool_calls"}:
                 self.model_outage.model_succeeded()
             if update_health:
-                self.observe_model_health(result)
+                self.observe_model_health(result, plugin_id)
         return result
 
-    def observe_model_health(self, turn):
+    def observe_model_health(self, turn, plugin_id=None):
         self.model_error_code = turn.error.code if turn.error else None
         if self.model_error_code == "auth_invalid":
+            if self.model_health != "auth_invalid":
+                self.model_health_plugin = plugin_id or self.config["model"]["plugin"]
             self.model_health = "auth_invalid"
         elif self.model_health != "auth_invalid":
             self.model_health = "ok"

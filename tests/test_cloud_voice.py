@@ -68,10 +68,10 @@ def test_upload_requires_transcriber(tmp_path):
 
 
 def test_cloud_voice_sdk_and_catalog():
-    assert __version__ == "0.36.0"
+    assert __version__ == "0.37.0"
     catalog = json.loads((ROOT / "plugins/catalog.json").read_bytes())
     manifest = read_manifest(ROOT / "plugins/openai-transcribe/plugin.json", repo_root=ROOT)
-    assert manifest.data["requires"]["sdk"] == ">=0.36,<1.0"
+    assert manifest.data["requires"]["sdk"] == ">=0.37,<1.0"
     assert set(manifest.data["permissions"]) == {"network", UPLOAD}
     assert "openai-transcribe" in json.dumps(catalog)
     fields = manifest.data["config"]["properties"]

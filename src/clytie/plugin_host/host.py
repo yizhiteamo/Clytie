@@ -301,15 +301,14 @@ class PluginHost(MigrationMixin):
                     self.unit_configs.pop(old_key)
             model = config["model"]
             self.unit_configs[cid, model["plugin"]] = [{"role": "model", "config": result["model"]}]
-            recollect_model = config.get("memory", {}).get("recollect", {}).get("model")
-            if recollect_model:
-                self.unit_configs.setdefault((cid, recollect_model["plugin"]), []).append(
-                    {
-                        "role": "model",
-                        "account": "recollect_model",
-                        "config": result["recollect_model"],
-                    }
-                )
+            for selection, unit in (
+                (config.get("attention", {}).get("judge", {}).get("model"), "attention_model"),
+                (config.get("memory", {}).get("recollect", {}).get("model"), "recollect_model"),
+            ):
+                if selection:
+                    self.unit_configs.setdefault((cid, selection["plugin"]), []).append(
+                        {"role": "model", "account": unit, "config": result[unit]}
+                    )
             for index, channel in enumerate(config["channels"]):
                 pid, ref = channel["plugin"], channel["account"]
                 self.unit_configs.setdefault((cid, pid), []).append(

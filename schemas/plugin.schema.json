@@ -24,6 +24,12 @@
     "uiHints": {
       "type": "object",
       "properties": {
+        "model": {
+          "type": "object", "required": ["purpose"],
+          "properties": {"purpose": {"type": "string", "minLength": 1}},
+          "additionalProperties": false
+        },
+        "suggestions": {"type": "array", "maxItems": 20, "items": {"type": "string", "maxLength": 64}},
         "label": {"type": "string"},
         "help": {"type": "string"},
         "unit": {"type": "string"},

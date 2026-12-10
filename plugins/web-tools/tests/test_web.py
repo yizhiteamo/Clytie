@@ -185,6 +185,8 @@ def test_search_description_and_effort_config():
     assert search["description"] == "搜索公开资料，返回来源与摘要。"
     schema = manifest["config"]
     assert schema["properties"]["reasoning_effort"]["x-ui"] == {
+        "model": {"purpose": "搜索"},
+        "suggestions": ["low", "medium", "high"],
         "label": "搜索推理强度",
         "help": "搜索时模型的推理强度，越低越快、越省；不填用模型默认值",
     }

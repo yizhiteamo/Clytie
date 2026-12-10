@@ -696,4 +696,4 @@ backup.snapshot 的 capture 不得重入被捕获屏障暂停的本体存储队�
 ### SDK 0.37 模型页（U1c，2026-12-07）
 
 - 配置 Schema 的 `x-ui` 新增键 `model: {purpose}` 和 `suggestions`（webui-spec §14.2）。`model` 只能标在字符串叶子上，不能和 `x-companion` 同标。
-- 只影响页面，不影响校验和合并。已有插件不用修改。决策记录见 ADR 0058。
+- `suggestions` 最多 20 个字符串，每个最多 64 个字符。它只为页面提供选项，手填值仍按字段原有的 Schema 校验。没有使用新标注的插件可继续运行。决策记录见 ADR 0058。

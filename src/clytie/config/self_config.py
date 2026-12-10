@@ -65,7 +65,13 @@ def _inspect(schema):
         if not isinstance(node, dict):
             return
         marked = node.get("x-companion") == {"adjustable": True}
-        active = inherited or marked
+        ui = node.get("x-ui")
+        model_field = isinstance(ui, dict) and "model" in ui
+        if model_field and node.get("type") != "string":
+            errors.append(((*position, "x-ui", "model"), "模型字段必须是字符串叶子"))
+        if model_field and marked:
+            errors.append(((*position, "x-companion"), "模型字段只能由主人修改"))
+        active = (inherited or marked) and not model_field
         blocked = blocked or _blocked(path[-1] if path else "", node)
         group = node.get("type") == "object"
         kind = _kind(node)

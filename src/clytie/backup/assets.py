@@ -61,6 +61,11 @@ def validate_configuration(root, envelope, permissions, credentials, repo_root):
         for selection, unit, prefix in (
             (config.get("model"), "model", "/model/config"),
             (
+                config.get("attention", {}).get("judge", {}).get("model"),
+                "attention_model",
+                "/attention/judge/model/config",
+            ),
+            (
                 config.get("memory", {}).get("recollect", {}).get("model"),
                 "recollect_model",
                 "/memory/recollect/model/config",
