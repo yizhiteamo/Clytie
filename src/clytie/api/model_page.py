@@ -73,6 +73,9 @@ def models_view(home, cid, *, source=None, running=True, report=None, manifests=
             dict(
                 kind=kind,
                 fallbacks=routes.get(kind, routes["chat"])["backends"][1:],
+                backend_warnings=routes.get(kind, routes["chat"])["backends"][0].get(
+                    "warnings", []
+                ),
                 backend_status=routes.get(kind, routes["chat"])["backends"][0]["status"],
                 purpose=purpose,
                 path=_pointer(path),

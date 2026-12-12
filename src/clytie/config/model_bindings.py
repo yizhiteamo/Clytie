@@ -77,6 +77,9 @@ def model_routes(settings, manifests):
                 ],
             )
         )
+    if prefer := settings["config"].get("model_routing", {}).get("prefer"):
+        if "chat" in result:
+            result["chat"]["prefer"] = thaw(prefer)
     return result
 
 
@@ -96,10 +99,14 @@ def live_routes(configured, live):
                 target[k] != current.get(k) for k in ("backend", "plugin")
             ):
                 continue
+            if current.get("warnings"):
+                target["warnings"] = thaw(current["warnings"])
             if current.get("status") in ("cooling", "disabled"):
                 target.update(
                     {k: current[k] for k in ("status", "until", "reason") if k in current}
                 )
+        if name == "chat" and backends:
+            chain["prefer"] = thaw(view.get("prefer", []))
         for key in ("last_success", "changed_at", "context_chars"):
             if key in view:
                 chain[key] = view[key]

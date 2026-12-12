@@ -252,7 +252,20 @@ class Subprocess:
         )
         return surface(handle, ("write", "read_line", "stop"), properties=("returncode",))
 
-    async def run(self, args, *, timeout_s, env=None, max_output_bytes=10 * 1024 * 1024):
+    async def run(
+        self,
+        args,
+        *,
+        timeout_s,
+        env=None,
+        max_output_bytes=10 * 1024 * 1024,
+        input=None,
+        inherit_env=True,
+    ):
+        if input is not None and not isinstance(input, bytes):
+            raise TypeError("process input must be bytes")
+        if type(inherit_env) is not bool:
+            raise TypeError("inherit_env must be a boolean")
         self._validate(args, env)
         if timeout_s <= 0 or max_output_bytes < 0:
             raise ValueError("invalid subprocess budget")
@@ -265,9 +278,12 @@ class Subprocess:
                     max_output_bytes=max_output_bytes,
                     cwd=self._path,
                     shell=False,
+                    input=input,
+                    inherit_env=inherit_env,
                 ),
                 self._clock,
                 timeout_s,
+                join_cancelled=True,
             )
         )
         stdout = result.stdout[:max_output_bytes]

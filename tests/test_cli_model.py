@@ -1,0 +1,722 @@
+"""Offline B23b model, routing, selection, activation and limits."""
+
+import asyncio
+import importlib.util
+import json
+import sys
+
+import pytest
+
+from clytie.config import load_home
+from clytie.sdk import CancelToken, PluginUnavailable
+from clytie.sdk.testing import FakeContext
+from clytie.sdk.testing.samples import sample_request
+from clytie.sdk.types import ChatMessage, ImagePart, ProcessResult, TextPart, ToolCall, ToolSpec
+
+from .test_model_routing import (
+    ScriptModel,
+    audits,
+    call,
+    failure,
+    install,
+    reply,
+    settings,
+    write_yaml,
+)
+from .test_model_routing import runtime as runtime
+from .test_supervisor_smoke import ROOT
+
+root = ROOT / "plugins/cli-model"
+spec = importlib.util.spec_from_file_location(
+    "offline_model", root / "plugin.py", submodule_search_locations=[str(root)]
+)
+plugin = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = plugin
+spec.loader.exec_module(plugin)
+protocol = sys.modules["offline_model.protocol"]
+checks = sys.modules["offline_model.checks"]
+codex = checks.codex
+runner = sys.modules["offline_model.runner"]
+quota = sys.modules["offline_model.quota"]
+
+
+def profile(**changes):
+    return plugin.profiles(
+        {
+            "profiles": {
+                "test": {
+                    "preset": "codex",
+                    "runner": {"kind": "docker", "image": "fixture"},
+                    **changes,
+                }
+            }
+        }
+    )["test"]
+
+
+def ctx_for(root, clock=None, **changes):
+    return FakeContext(
+        root=root, clock=clock, permissions=["subprocess", "assets.write"], config=changes
+    )
+
+
+def response(text, code=0, stderr=b""):
+    return ProcessResult(returncode=code, stdout=text.encode(), stderr=stderr, truncated=False)
+
+
+def result(*events):
+    return response("\n".join(json.dumps(x) for x in events))
+
+
+def turn(text):
+    return dict(type="item.completed", item=dict(type="agent_message", text=text))
+
+
+def test_selectors():
+    custom = dict(type="finished", path="response.value")
+    p = profile(
+        selectors=dict(
+            final=custom,
+            usage=dict(
+                type="spent",
+                path="tokens",
+                fields=dict(
+                    input_tokens="n.total",
+                    output_tokens="out",
+                    cached_input_tokens="hit",
+                    cache_write_input_tokens="write",
+                ),
+            ),
+        )
+    )
+    assert (
+        p["selectors"]["final"] == custom
+        and p["selectors"]["error"]
+        and p["selectors"]["ignore_errors"]
+    )
+    assert profile()["selectors"]["final"]["item_type"] == "agent_message"
+    output = protocol.decode(
+        result(
+            dict(type="finished", response=dict(value="a")),
+            dict(type="spent", tokens=dict(n=dict(total=7), out=-1, hit=True)),
+            dict(type="finished", response=dict(value="b")),
+        ),
+        p,
+    )
+    assert output.text == "b" and output.usage.input_tokens == 7
+    assert (
+        output.usage.output_tokens
+        is output.usage.cached_input_tokens
+        is output.usage.cache_write_input_tokens
+        is None
+    )
+    with pytest.raises(runner.CheckFailed, match="invalid_response"):
+        protocol.decode(result(dict(type="finished", response=dict(value=0))), p)
+    assert protocol.decode(result(turn("a"), turn("b")), profile()).text == "b"
+    assert protocol.decode(response("hello"), profile(output="text")).text == "hello"
+
+
+@pytest.mark.parametrize(
+    "changes,path",
+    [
+        (dict(output="text", selectors={}), "selectors"),
+        (dict(selectors=dict(final=dict(type="event"))), "final.path"),
+        (dict(selectors=dict(final=dict(type="event", path=".bad"))), "final.path"),
+        (
+            dict(selectors=dict(usage=dict(type="u", path="n", fields=dict(extra="u")))),
+            "fields.extra",
+        ),
+        (dict(selectors=dict(error=[dict(path="message")])), "error[0].type"),
+        (dict(selectors=dict(error=[dict(type="e", path="v", item_type=2)])), "item_type"),
+        (dict(selectors=dict(ignore_errors=["["])), "ignore_errors[0]"),
+        (dict(quota=dict(source="fake")), "quota.source"),
+        *[
+            (
+                dict(quota=dict(source="codex_rate_limits", min_remaining_ratio=v)),
+                "min_remaining_ratio",
+            )
+            for v in [0, 1, False]
+        ],
+    ],
+)
+def test_validation(changes, path):
+    with pytest.raises(ValueError) as error:
+        profile(**changes)
+    assert str(error.value).startswith("profiles.test.") and path in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "message,expected",
+    [
+        (
+            "The 'example' model is not supported when using Codex with a ChatGPT account.",
+            "invalid_request",
+        ),
+        (
+            "Invalid schema for response_format 'codex_output_schema': invalid schema keyword.",
+            "invalid_request",
+        ),
+        (
+            "Your access token could not be refreshed because your refresh token has expired. Please log out and sign in again.",
+            "auth_invalid",
+        ),
+        ("You’ve hit your usage limit.", "quota_exhausted"),
+        ("stream disconnected before completion: example", "transient"),
+        ("auth limit", "cli_failed"),
+    ],
+)
+def test_evidence_errors(message, expected):
+    for output in [
+        response("", 1, message.encode()),
+        result(dict(type="turn.failed", error=dict(message=message))),
+    ]:
+        with pytest.raises(runner.CheckFailed) as exc:
+            protocol.decode(output, profile())
+        assert str(exc.value) == expected
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        "",
+        "not JSON",
+        '{"result":{"type":"reply","text":""}}',
+        *[
+            json.dumps({"result": {"type": "tool_calls", "calls": calls}})
+            for calls in [
+                [dict(name="other", arguments="{}")],
+                [dict(name="echo", arguments="[]")],
+                [dict(name="echo", arguments="42")],
+                [],
+                [dict(name="echo", arguments="{}")] * 5,
+            ]
+        ],
+    ],
+)
+def test_invalid_response(data):
+    with pytest.raises(runner.CheckFailed, match="invalid_response"):
+        protocol.decode(response(data), profile(output="text"), ["echo"])
+
+
+async def test_stable_input_images_and_history(tmp_path):
+    ctx = ctx_for(tmp_path)
+    refs = [await ctx.asset_writer.put(bytes([n]), "image/png", "fixture") for n in range(3)]
+
+    def msg(role, text):
+        return ChatMessage(role=role, parts=[TextPart(text=text)])
+
+    req = sample_request(ctx.clock).model_copy(
+        update=dict(
+            messages=[
+                msg("system", "first"),
+                msg("system", "second"),
+                ChatMessage(role="user", parts=[ImagePart(asset=r) for r in refs]),
+                msg("system", "added"),
+                ChatMessage(
+                    role="assistant",
+                    tool_calls=[ToolCall(tool="echo", call_id="c1", arguments={"text": "example"})],
+                ),
+                ChatMessage(role="tool", tool_call_id="c1", parts=[TextPart(text="returned")]),
+            ],
+            tools=[
+                ToolSpec(
+                    name="echo", description="echo tool", when_not_to_use="none", parameters={}
+                )
+            ],
+        )
+    )
+    p = profile(max_images=2)
+
+    async def prepare():
+        with runner.exchange(ctx) as folder:
+            data, images, names = await protocol.prepare(
+                req, folder, p, ctx.assets, CancelToken(), ctx.log
+            )
+            assert names == ["echo"] and [(folder / x).read_bytes() for x in images] == [
+                b"\1",
+                b"\2",
+            ]
+            assert (folder / "instructions.md").read_bytes() == b"first\nsecond"
+            text = data.decode()
+            assert "[图片没有附上][图片 1][图片 2]" in text
+            assert (
+                text.index("echo tool")
+                < text.index("[user]")
+                < text.index("[system] added")
+                < text.index('"call_id":"c1"')
+                < text.index("[tool c1] returned")
+            )
+            return data
+
+    assert await prepare() == await prepare()
+
+
+def active(ctx, p):
+    backend = plugin.Model(ctx, p, "test", "fixture", "low", asyncio.Semaphore(1))
+    backend.blocked = None
+    return backend
+
+
+def plain(**extra):
+    return dict(
+        runner=dict(kind="direct"),
+        command=["fake", "{model}", "{instructions}", "{schema}"],
+        schema_flag="--schema",
+        context_chars=60_000,
+        **extra,
+    )
+
+
+@pytest.mark.parametrize("count", [1, 2])
+async def test_real_loop_cli_fallback(runtime, tmp_path, count):
+    agent, channel, primary = runtime
+    primary.turns.extend(
+        [
+            dict(
+                finish="tool_calls",
+                tool_calls=[dict(tool="echo", call_id="first", arguments=dict(text="prior"))],
+            ),
+            failure("invalid_response"),
+        ]
+    )
+    ctx = ctx_for(tmp_path, agent.clock)
+    p = plugin.profiles(dict(profiles=dict(test=plain())))["test"]
+    backend = active(ctx, p)
+    inputs = []
+
+    async def run(args, *, input, **options):
+        inputs.append(input.decode())
+        assert "--schema" in args
+        assert options["inherit_env"] is False
+        data = dict(type="reply", text="done")
+        if len(inputs) == 1:
+            data = dict(
+                type="tool_calls",
+                calls=[
+                    dict(name="echo", arguments=json.dumps({"text": f"next{i}"}))
+                    for i in range(count)
+                ],
+            )
+        return response(json.dumps(dict(result=data)))
+
+    ctx.subprocess.run = run
+    install(agent, backend)
+    assert (await reply(agent))["exec_status"] == "ok"
+    assert len(inputs) == 2 and len(channel.sent) == 1
+    assert "prior" in inputs[0] and "[tool first]" in inputs[0]
+    assert inputs[1].count("[tool cli_") == count
+    assert len(agent.ledger.rows("invocation")) == 1 + count
+    assert [r["backend"] for r in audits(agent, "model.usage")] == ["model", "model:2", "model:2"]
+
+
+@pytest.mark.parametrize("case", ["cancel", "timeout"])
+async def test_busy_cancel_deadline_cleanup(tmp_path, case):
+    ctx = ctx_for(tmp_path)
+    p = plugin.profiles(dict(profiles=dict(test=plain(wait_seconds=2))))["test"]
+    backend = active(ctx, p)
+    started = asyncio.Event()
+
+    async def wait(*args, **opts):
+        started.set()
+        await asyncio.Event().wait()
+
+    ctx.subprocess.run = wait
+    request = sample_request(ctx.clock)
+    token = CancelToken()
+    running = asyncio.create_task(backend.generate(request, token))
+    await started.wait()
+    second = asyncio.create_task(backend.generate(request, CancelToken()))
+    for _ in range(6):
+        await ctx.clock.sleep(0)
+    ctx.clock.advance(3)
+    assert (await second).error.code == "busy"
+    if case == "cancel":
+        token.cancel()
+    else:
+        ctx.clock.advance(60)
+    assert (await running).finish == ("cancelled" if case == "cancel" else "deadline")
+    assert not backend.gate.locked() and not list((ctx.storage.path / "exchange").iterdir())
+
+
+@pytest.mark.parametrize(
+    "key,value", [("backend", "model:3"), ("scenes", ["bad"]), ("conversations", ["bad"])]
+)
+def test_prefer_validation(tmp_path, key, value):
+    home, config, path = settings(tmp_path)
+    config["model_routing"] = {
+        "prefer": [{"backend": "model:2", "scenes": ["owner_private"], key: value}]
+    }
+    write_yaml(path, config)
+    report = load_home(home)
+    assert not report.valid and "prefer" in str(report.errors)
+
+
+async def test_prefer_order_cursor_and_exclusions(runtime):
+    agent, _, primary = runtime
+    preferred = ScriptModel(
+        dict(
+            finish="tool_calls",
+            tool_calls=[dict(tool="echo", call_id="fictional", arguments={"text": "test"})],
+        ),
+        failure("busy"),
+    )
+    other = ScriptModel()
+    install(agent, preferred, other)
+    agent.config["model_routing"] = dict(
+        prefer=[
+            dict(backend="model:2", scenes=["owner_private"], conversations=["test_group"]),
+            dict(backend="model:3", scenes=["owner_private"]),
+        ]
+    )
+    assert (await reply(agent))["exec_status"] == "ok"
+    rows = audits(agent, "model.usage")
+    assert [r["backend"] for r in rows] == ["model:2", "model"]
+    assert rows[-1]["fallback_from"] == [dict(backend="model:2", code="busy")]
+    assert not agent.routing.cooling and not agent.routing.last
+    assert not audits(agent, "model.route_changed")
+    await call(agent, conversation_id="test_group")
+    assert len(preferred.requests) == 3
+    for opts in [
+        {},
+        {"purpose": "attention", "conversation_id": "test_group"},
+        {"purpose": "recollect", "conversation_id": "test_group"},
+        {"conversation_id": "other"},
+    ]:
+        await call(agent, **opts)
+    assert len(preferred.requests) == 3 and len(primary.requests) == 5 and not other.requests
+    assert agent.routing.status()["chat"]["prefer"] == agent.config["model_routing"]["prefer"]
+
+
+async def test_unavailable_and_warnings(runtime):
+    agent, _, _ = runtime
+    unavailable = ScriptModel()
+
+    def broken():
+        raise PluginUnavailable("check_required")
+
+    unavailable.features = broken
+    good = ScriptModel()
+    features = good.features().model_copy(update={"warnings": ["unisolated_agent"]})
+    good.features = lambda: features
+    install(agent, unavailable, good)
+    _, off, on = agent.routing.status()["chat"]["backends"]
+    assert off["reason"] == "model.fallbacks[0]: check_required"
+    assert on["warnings"] == ["unisolated_agent"]
+    with pytest.raises(PluginUnavailable) as exc:
+        install(agent, attention=unavailable)
+    assert exc.value.code == "check_required"
+
+
+class QuotaHandle:
+    def __init__(self, ctx):
+        self.messages = []
+        self.stopped = False
+        self.ctx = ctx
+
+    async def write(self, data):
+        self.messages.append(json.loads(data)["method"])
+
+    async def read_line(self, cancel):
+        if len(self.messages) == 1:
+            return b'{"id":1,"result":{}}\n'
+        assert self.messages == ["initialize", "initialized", "account/rateLimits/read"]
+        return json.dumps(
+            dict(
+                id=2,
+                result=dict(
+                    rateLimits=dict(
+                        primary=dict(
+                            usedPercent=98, resetsAt=int(self.ctx.clock.now().timestamp()) + 7200
+                        )
+                    )
+                ),
+            )
+        ).encode()
+
+    async def stop(self):
+        self.stopped = True
+
+
+async def test_quota_gates_share_and_retention(tmp_path):
+    raw = plain(quota=dict(source="codex_rate_limits", min_remaining_ratio=0.1))
+    ctx = ctx_for(tmp_path, profiles={"test": raw}, profile="test", model="sample")
+    handles = []
+    available = asyncio.Event()
+
+    async def start(args):
+        assert "app-server" in args and "--stdio" in args
+        handles.append(QuotaHandle(ctx))
+        await available.wait()
+        if len(handles) > 1:
+            raise OSError("fictional secret")
+        return handles[-1]
+
+    ctx.subprocess.start = start
+    one, two, off = plugin.Plugin(), plugin.Plugin(), plugin.Plugin()
+    await off.start(ctx)
+    assert off.backend.blocked == "check_required"
+    assert not handles
+    await off.stop()
+    resolved = plugin.profiles({"profiles": {"test": raw}})["test"]
+    fingerprint = checks.fingerprint(resolved, "sample", "fictional", None)
+    await ctx.storage.set(
+        checks.key("test", "sample"), dict(scope="full", passed=True, fingerprint=fingerprint)
+    )
+    await one.start(ctx)
+    await two.start(ctx)
+    model = one.create_model()
+    assert model.reader is two.backend.reader and model.gate is two.backend.gate
+    assert (await model.generate(sample_request(ctx.clock), CancelToken())).finish == "stop"
+    assert len(handles) == 1 and not handles[0].stopped
+    available.set()
+    await model.reader.task
+    assert handles[0].stopped
+    count = len(ctx.subprocess.calls)
+    turn = await model.generate(sample_request(ctx.clock), CancelToken())
+    assert turn.error.code == "quota_exhausted" and len(ctx.subprocess.calls) == count
+    assert (turn.quota.windows[0].resets_at - ctx.clock.now()).total_seconds() == 7200
+    ctx.clock.advance(599)
+    await two.backend.generate(sample_request(ctx.clock), CancelToken())
+    assert len(handles) == 1
+    ctx.clock.advance(1)
+    status = await one.status({})
+    assert status["json"]["profiles"]["test"]["quota"]["windows"][0]["remaining_ratio"] == 0.02
+    assert len(handles) == 1
+    await two.backend.generate(sample_request(ctx.clock), CancelToken())
+    await model.reader.task
+    assert len(handles) == 2 and "fictional secret" not in str(ctx.log.entries)
+    assert any(key == "cli_model.quota_failed" for _, key, _ in ctx.log.entries)
+    ctx.clock.advance(3001)
+    assert (await model.generate(sample_request(ctx.clock), CancelToken())).finish == "stop"
+    await model.reader.task
+    ctx.clock.advance(15 * 24 * 3600)
+    assert (await one.status({}))["json"]["profiles"]["test"]["quota"] == "无"
+    await one.stop()
+    await two.stop()
+    assert not list((ctx.storage.path / "exchange").iterdir())
+
+
+async def test_binding_requires_pass_and_restart(tmp_path):
+    raw = plain(agent=True, allow_unisolated_agent=True, output="jsonl")
+    ctx = ctx_for(tmp_path, profiles={"test": raw}, profile="test", model="sample")
+    resolved = plugin.profiles({"profiles": {"test": raw}})["test"]
+    unit = plugin.Plugin()
+    await unit.start(ctx)
+    assert await unit.backend.quota() == "unknown"
+    await ctx.storage.set(
+        checks.key("test", "sample"),
+        dict(
+            scope="full",
+            passed=True,
+            fingerprint=checks.fingerprint(resolved, "sample", "fictional", None),
+        ),
+    )
+    with pytest.raises(PluginUnavailable) as e:
+        unit.create_model().features()
+    assert e.value.code == "check_required"
+    await unit.stop()
+    await unit.start(ctx)
+    assert list(unit.create_model().features().warnings) == ["unisolated_agent"]
+    await unit.stop()
+    ctx.subprocess.result = response("changed")
+    await unit.start(ctx)
+    assert unit.backend.blocked == "check_required"
+    await unit.stop()
+    raw["allow_unisolated_agent"] = False
+    ctx = ctx_for(tmp_path, profiles={"test": raw}, profile="test", model="sample")
+    await unit.start(ctx)
+    assert unit.backend.blocked == "unisolated_agent" and not ctx.subprocess.calls
+    await unit.stop()
+
+
+async def test_backend_unavailable_and_content_free(tmp_path):
+    ctx = ctx_for(tmp_path)
+    backend = active(ctx, plugin.profiles(dict(profiles=dict(test=plain())))["test"])
+
+    async def fail(*args, **kwargs):
+        raise FileNotFoundError("fictional private")
+
+    ctx.subprocess.run = fail
+    assert (
+        await backend.generate(sample_request(ctx.clock), CancelToken())
+    ).error.code == "unavailable"
+
+    async def rejected(*args, **kwargs):
+        return response("fictional private", 1, b"fictional private")
+
+    ctx.subprocess.run = rejected
+    bad = await backend.generate(sample_request(ctx.clock), CancelToken())
+    assert bad.error.code == "cli_failed" and not bad.error.message
+    assert "fictional" not in str(ctx.log.entries).lower()
+    assert not list((ctx.storage.path / "exchange").iterdir())
+
+
+async def test_prefer_does_not_touch_protection(runtime):
+    from .test_model_routing import quota as snapshot
+
+    agent, _, primary = runtime
+    spare = ScriptModel(dict(finish="stop", text="ok", quota=snapshot(agent, 0)))
+    install(agent, spare)
+    agent.config["model_routing"] = dict(
+        prefer=[dict(backend="model:2", conversations=["test_group"])]
+    )
+    before = vars(agent.protection).copy()
+    await call(agent, conversation_id="test_group")
+    assert before == vars(agent.protection) and not primary.requests
+
+
+async def test_fake_docker_runs_fake_cli(tmp_path):
+    """Exercise the two command boundaries, with no installed CLI or Docker."""
+    ctx = ctx_for(tmp_path)
+    docker = tmp_path / "docker.py"
+    cli = tmp_path / "worker.py"
+    docker.write_text(
+        """import json,pathlib,sys,subprocess
+args=sys.argv[1:]
+pathlib.Path("args.json").write_text(json.dumps(args))
+cmd=args[args.index("fake-image")+1:]
+assert cmd[0]=="codex"
+sys.exit(subprocess.call([sys.executable,"worker.py",*cmd[1:]]))
+""",
+        encoding="utf8",
+    )
+    cli.write_text(
+        """import json,sys
+assert sys.stdin.buffer.read()
+print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"ok"}}))
+print(json.dumps({"type":"turn.completed"}))
+""",
+        encoding="utf8",
+    )
+
+    async def run(args, *, input, inherit_env, timeout_s):
+        assert args[0] == "docker" and not inherit_env
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            str(docker),
+            *args[1:],
+            cwd=tmp_path,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await process.communicate(input)
+        return ProcessResult(
+            returncode=process.returncode, stdout=stdout, stderr=stderr, truncated=False
+        )
+
+    ctx.subprocess.run = run
+    model = active(ctx, profile())
+    model.image = "fake-image"
+    assert (await model.generate(sample_request(ctx.clock), CancelToken())).text == "ok"
+    args = json.loads((tmp_path / "args.json").read_text())
+    assert args[0] == "run" and args[args.index("-C") + 1] == "/work"
+    assert "--env" not in args and "--read-only" in args
+    assert not list((ctx.storage.path / "exchange").iterdir())
+
+
+async def test_sdk_unchecked_model_registration_and_first_backend(tmp_path):
+    from .host_helpers import enable, host
+
+    home, config, path = settings(tmp_path)
+    config["plugins"]["cli-model"] = {
+        "enabled": True,
+        "config": {"profiles": {"test": plain(agent=True)}},
+    }
+    config["model"]["fallbacks"] = [
+        {"plugin": "cli-model", "config": {"profile": "test", "model": "fictional"}}
+    ]
+    write_yaml(path, config)
+    report = load_home(home)
+    assert report.valid, report.errors
+    fake = ctx_for(tmp_path).subprocess
+    h = host(home, backends=lambda cid, pid: {"subprocess": fake})
+    h.configure_report(report)
+    try:
+        await enable(h, "cli-model")
+        reg = next(r for r in h.registrations("companion_a", "model") if r.plugin_id == "cli-model")
+        assert reg.key == "model:2"
+        with pytest.raises(PluginUnavailable) as caught:
+            reg.implementation.features()
+        assert caught.value.code == "unisolated_agent"
+    finally:
+        await h.close()
+
+
+async def test_sdk_model_contract(tmp_path):
+    from clytie.sdk.testing.contracts import assert_model_contract
+
+    ctx = ctx_for(tmp_path)
+    backend = active(ctx, plugin.profiles(dict(profiles=dict(test=plain())))["test"])
+    await assert_model_contract(backend, sample_request(ctx.clock))
+
+
+async def test_primary_cli_requires_check_before_start(tmp_path):
+    import shutil
+
+    import yaml
+
+    from clytie.sdk.testing import MockClock
+    from clytie.supervisor.companion import Companion, StartupBlocked
+
+    home = tmp_path / "home"
+    shutil.copytree(ROOT / "examples/home", home)
+    path = home / "companions/companion_a/companion.yaml"
+    config = yaml.safe_load(path.read_bytes())
+    config["plugins"]["cli-model"] = dict(
+        enabled=True,
+        config=dict(
+            profiles=dict(
+                test=dict(
+                    command=[sys.executable, "{model}"],
+                    context_chars=5000,
+                    runner=dict(kind="direct"),
+                )
+            )
+        ),
+    )
+    config["model"] = dict(plugin="cli-model", config=dict(profile="test", model="sample"))
+    write_yaml(path, config)
+    assert load_home(home).valid
+    companion = Companion(home, "companion_a", MockClock(), repo_root=ROOT)
+    with pytest.raises(StartupBlocked) as e:
+        await companion.start()
+    assert e.value.reason == "check_required"
+
+
+async def test_threshold_cooldown_matches_reset(runtime, tmp_path):
+    from datetime import timedelta
+
+    from clytie.sdk.types import QuotaSnapshot
+
+    from .test_model_routing import quota as make_quota
+
+    agent, _, primary = runtime
+    ctx = ctx_for(tmp_path, agent.clock)
+    p = profile(quota=dict(source="codex_rate_limits", min_remaining_ratio=0.1))
+    backend = active(ctx, p)
+    backend.reader = quota.Reader(ctx, "test", p, "fake")
+    backend.reader.at = ctx.clock.monotonic()
+    backend.reader.latest = QuotaSnapshot.model_validate(make_quota(agent, 0.03))
+    primary.turns.append(failure("busy"))
+    install(agent, backend, ScriptModel())
+    assert (await call(agent)).finish == "stop"
+    assert agent.routing.cooldown("model:2") == (
+        agent.clock.now() + timedelta(seconds=7),
+        "quota_exhausted",
+    )
+    assert not ctx.subprocess.calls and not agent.routing.cooldown("model")
+
+
+async def test_unbound_status_does_not_launch(tmp_path):
+    ctx = ctx_for(
+        tmp_path,
+        profiles={"test": {"preset": "codex", "runner": dict(kind="docker", image="dummy")}},
+    )
+    unit = plugin.Plugin()
+    await unit.start(ctx)
+    try:
+        assert (await unit.status({}))["json"]["profiles"]["test"]["quota"] == "无"
+        assert not ctx.subprocess.calls and not ctx.subprocess.handles
+    finally:
+        await unit.stop()

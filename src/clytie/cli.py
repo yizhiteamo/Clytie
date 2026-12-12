@@ -163,6 +163,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(
                     f"  {label}  最近成功 {route['last_success'] or '—'}  最近切换 {route['changed_at'] or '—'}"
                 )
+                for rule in route.get("prefer", ()):
+                    print(
+                        f"    优先 {rule['backend']}  场景 {', '.join(rule.get('scenes', ()))}  会话 {', '.join(rule.get('conversations', ()))}"
+                    )
                 for backend in route["backends"]:
                     values = " ".join(
                         f"{f['label']}={f['value']}"
@@ -175,6 +179,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(
                         f"    {backend['backend']} {backend['plugin']} {values}  {state} {backend.get('until', '')} {backend.get('reason', '')}".rstrip()
                     )
+                    for warning in backend.get("warnings", ()):
+                        print(f"      提醒 {warning}")
             if outage := companion.get("model_outage"):
                 zone = ZoneInfo((report.instance or {}).get("timezone", "UTC"))
                 start = datetime.fromisoformat(outage["started_at"]).astimezone(zone)

@@ -91,11 +91,12 @@ function models(data, form) {
     const summary = el("p", "small muted", [row.plugin_id, effects[row.effect]].filter(Boolean).join(" · "));
     const fields = el("div");
     body.append(summary, fields);
+    for (const warning of row.backend_warnings || []) body.append(el("p", "small", warning));
     for (const [i, item] of (row.fallbacks || []).entries()) {
       const values = item.fields.filter(f => f.value != null).map(f => f.label + " " + f.value);
       const state = {ok: "正常", cooling: "冷却到", disabled: "未启用"}[item.status];
       const line = ["后备：第 " + (i + 2) + " 个", item.plugin, ...values,
-        state, item.until, item.reason].filter(Boolean).join(" · ");
+        state, item.until, item.reason, ...(item.warnings || [])].filter(Boolean).join(" · ");
       body.append(el("p", "small muted", line));
     }
     if (row.kind === "attention" || row.kind === "recollect") {

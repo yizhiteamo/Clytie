@@ -1,0 +1,405 @@
+{
+  "schema_version": 1,
+  "id": "cli-model",
+  "name": "命令行模型",
+  "summary": "通过隔离的命令行程序调用模型，支持自检、用量和额度读取。",
+  "category": "model",
+  "version": "0.1.0",
+  "requires": {
+    "sdk": ">=0.39,<1.0"
+  },
+  "entry": "plugin:Plugin",
+  "permissions": [
+    "subprocess"
+  ],
+  "contributes": {
+    "cli_commands": [
+      {
+        "name": "check",
+        "help": "检查命令行隔离环境和诱饵，完整自检最多使用十次模型调用",
+        "args": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "companion": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9_-]+$",
+              "maxLength": 64
+            },
+            "profile": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9_-]+$",
+              "maxLength": 64
+            },
+            "model": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "companion",
+            "profile",
+            "model"
+          ]
+        },
+        "handler": "check_cli"
+      },
+      {
+        "name": "status",
+        "help": "查看命令行接入和最近自检结果，不调用模型",
+        "args": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "companion": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9_-]+$",
+              "maxLength": 64
+            }
+          }
+        },
+        "handler": "status_cli"
+      }
+    ],
+    "api_routes": [
+      {
+        "method": "POST",
+        "path": "/plugins/cli-model/check",
+        "handler": "check",
+        "audit": true,
+        "confirm": true
+      },
+      {
+        "method": "GET",
+        "path": "/plugins/cli-model/check/status",
+        "handler": "progress",
+        "audit": false
+      },
+      {
+        "method": "GET",
+        "path": "/plugins/cli-model/status",
+        "handler": "status",
+        "audit": false
+      }
+    ],
+    "model": {
+      "factory": "create_model"
+    }
+  },
+  "config": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "profiles": {
+        "type": "object",
+        "propertyNames": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "maxLength": 64
+        },
+        "minProperties": 1,
+        "additionalProperties": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "preset": {
+              "enum": [
+                "codex"
+              ]
+            },
+            "agent": {
+              "type": "boolean"
+            },
+            "allow_unisolated_agent": {
+              "type": "boolean"
+            },
+            "runner": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "direct",
+                    "docker",
+                    "wrapper"
+                  ]
+                },
+                "image": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "volumes": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "prefix": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "minItems": 1
+                },
+                "pids_limit": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "memory": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "cpus": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                }
+              },
+              "required": [
+                "kind"
+              ]
+            },
+            "command": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "minItems": 1
+            },
+            "input": {
+              "enum": [
+                "stdin",
+                "file"
+              ]
+            },
+            "output": {
+              "enum": [
+                "text",
+                "jsonl"
+              ]
+            },
+            "schema_flag": {
+              "type": "string",
+              "minLength": 1
+            },
+            "image_flag": {
+              "type": "string",
+              "minLength": 1
+            },
+            "max_images": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "context_chars": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "max_concurrent": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "wait_seconds": {
+              "type": "number",
+              "minimum": 0
+            },
+            "errors": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "pattern": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "code": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "pattern",
+                  "code"
+                ]
+              }
+            },
+            "quota": {
+              "type": "object",
+              "properties": {
+                "source": {
+                  "enum": [
+                    "codex_rate_limits"
+                  ]
+                },
+                "min_remaining_ratio": {
+                  "type": "number",
+                  "exclusiveMinimum": 0,
+                  "exclusiveMaximum": 1
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "source"
+              ]
+            },
+            "selectors": {
+              "type": "object",
+              "properties": {
+                "final": {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "item_type": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "path": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "type",
+                    "path"
+                  ]
+                },
+                "usage": {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "item_type": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "path": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "fields": {
+                      "type": "object",
+                      "minProperties": 1,
+                      "additionalProperties": false,
+                      "properties": {
+                        "input_tokens": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "output_tokens": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "cached_input_tokens": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "cache_write_input_tokens": {
+                          "type": "string",
+                          "minLength": 1
+                        }
+                      }
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "type",
+                    "path",
+                    "fields"
+                  ]
+                },
+                "error": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "type": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "item_type": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "path": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    },
+                    "additionalProperties": false,
+                    "required": [
+                      "type",
+                      "path"
+                    ]
+                  }
+                },
+                "ignore_errors": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "runner"
+          ]
+        },
+        "x-ui": {
+          "label": "命令行接入",
+          "help": "在配置文件中设置命令、隔离环境与输出格式。",
+          "readonly": true,
+          "hidden": true
+        }
+      },
+      "profile": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9_-]+$",
+        "maxLength": 64,
+        "x-ui": {
+          "label": "接入名称",
+          "help": "选择配置文件中已定义并完成自检的接入。",
+          "readonly": true,
+          "hidden": true
+        }
+      },
+      "model": {
+        "type": "string",
+        "minLength": 1,
+        "x-ui": {
+          "label": "模型名称",
+          "model": {
+            "purpose": "模型"
+          },
+          "help": "使用通过自检的命令行模型标识。"
+        }
+      },
+      "reasoning_effort": {
+        "type": "string",
+        "minLength": 1,
+        "x-ui": {
+          "label": "推理强度",
+          "help": "传给命令行程序的推理档位。"
+        }
+      }
+    },
+    "required": [
+      "profiles"
+    ]
+  }
+}

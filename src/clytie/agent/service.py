@@ -495,7 +495,9 @@ class Agent:
             )
 
         if method == "generate":
-            return await self.routing.run(call, purpose, *args, invoke)
+            return await self.routing.run(
+                call, purpose, *args, invoke, scene=scene, conversation_id=conversation_id
+            )
         call.plugin = self.config["model"]["plugin"]
         return await invoke()
 

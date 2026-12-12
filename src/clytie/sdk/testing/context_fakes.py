@@ -475,6 +475,7 @@ class FakeSubprocess:
     def __init__(self, path, clock, result=None):
         self.path, self.clock, self.calls = Path(path), clock, []
         self.handles = []
+        self.inputs = []
         self.result = result or ProcessResult(
             returncode=0, stdout=b"fictional", stderr=b"", truncated=False
         )
@@ -491,13 +492,27 @@ class FakeSubprocess:
         self.handles.append(handle)
         return handle
 
-    async def run(self, args, *, timeout_s, env=None, max_output_bytes=10 * 1024 * 1024):
+    async def run(
+        self,
+        args,
+        *,
+        timeout_s,
+        env=None,
+        max_output_bytes=10 * 1024 * 1024,
+        input=None,
+        inherit_env=True,
+    ):
+        if input is not None and not isinstance(input, bytes):
+            raise TypeError("process input must be bytes")
+        if type(inherit_env) is not bool:
+            raise TypeError("inherit_env must be a boolean")
         if not isinstance(args, list) or not all(isinstance(x, str) for x in args):
             raise ValueError("args must be a list of strings")
         if max_output_bytes < 0:
             raise ValueError("max_output_bytes must be nonnegative")
         await self.clock.sleep(0)
         self.calls.append((tuple(args), timeout_s, json_copy(env), self.path))
+        self.inputs.append((input, inherit_env))
         stdout = self.result.stdout[:max_output_bytes]
         stderr = self.result.stderr[: max_output_bytes - len(stdout)]
         return self.result.model_copy(
