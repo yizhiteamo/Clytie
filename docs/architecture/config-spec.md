@@ -341,7 +341,7 @@ Issue #41（用户已确认）：conversations 中 channel、kind、platform_id 
 
 `attention.judge.model`（U1c，webui-spec §14.3）：与伴侣 `model` 同结构的模型配置，或 `null`（默认，跟随聊天模型）。用于 `purpose = attention` 的全部调用。插件与聊天模型相同时，`config` 只需写不同的字段，其余沿用聊天模型的生效配置。
 
-B23a 起，`attention.judge.model` 和 `recollect.model` 也可以写 `fallbacks`；为 `null` 时使用聊天的整个顺序（model-backends-spec §9.1）。伴侣配置新增 `model_routing.cooldown_seconds`（§9.3）。
+B23a 起，`attention.judge.model` 和 `recollect.model` 也可以写 `fallbacks`；为 `null` 时使用聊天的整个顺序（model-backends-spec §9.1）。伴侣配置新增 `model_routing.cooldown_seconds`（§9.3）。B23b 起 `model_routing` 还可以写 `prefer`：按场景或会话让一部分聊天调用先用某个后备后端（model-backends-spec §10.10）。
 
 单独选择的模型插件必须已启用且实现 `model`。轻量判断和回想使用同一个插件时，各自的绑定配置互相独立。跟随聊天模型时，配置中可以省略该绑定，或显式写 `null`。
 

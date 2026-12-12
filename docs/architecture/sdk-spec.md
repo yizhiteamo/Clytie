@@ -451,7 +451,7 @@ async request(method: str, path: str, *, json: JsonObject | None = None,
 | `credentials` | 实例配置 `credentials.<ref>.plugins` 列出本插件 | `async read(ref) -> str`；失败抛 `CredentialUnavailable(code)`。平台插件另有 `account_secret()`。见 runtime-services-spec §1 和 ADR 0031 |
 | `websocket` | `network` | 只有客户端：`async connect(url, *, headers=None, timeout_s=10, max_message_bytes=16 MB) -> WebSocketConnection`（`send_text`、`receive(cancel)`、`close`、`closed`、`close_code`）。只收发文本帧，插件停止时宿主关闭全部连接。详见 ADR 0030（阶段二 B2，用户已确认） |
 | `proactive` | `message.proactive` | `async submit(conversation_id, *, topic: str \| None = None, material: JsonObject \| None = None, parts: list[MessagePart] \| None = None, reason: str, tools: bool = False) -> ProactiveSubmission`；`async result(trace_id) -> ProactiveOutcome`（话题与直接发送二选一，仍经过边界和出站检查，见下） |
-| `subprocess` | `subprocess` | `async run(args: list[str], *, timeout_s, env=None, max_output_bytes=10 MB) -> ProcessResult`（`returncode: int`、`stdout: bytes`、`stderr: bytes`、`truncated: bool`）；不经过 shell，工作目录固定为插件私有目录；输出超过上限时截断并置 `truncated`。SDK 0.25 起另有常驻子进程 `start(...) -> ProcessHandle`，见 voice-spec §7.1 |
+| `subprocess` | `subprocess` | `async run(args: list[str], *, timeout_s, env=None, max_output_bytes=10 MB, input=None, inherit_env=True) -> ProcessResult`（`input`、`inherit_env` 为 SDK 0.39 新增，见下方）（`returncode: int`、`stdout: bytes`、`stderr: bytes`、`truncated: bool`）；不经过 shell，工作目录固定为插件私有目录；输出超过上限时截断并置 `truncated`。SDK 0.25 起另有常驻子进程 `start(...) -> ProcessHandle`，见 voice-spec §7.1 |
 | `identity` | 实现了 `channel` 扩展点的插件自动获得 | `resolve_actor(account) -> Actor`、`resolve_conversation(kind, platform_id) -> Conversation`、`account_for(actor_id) -> str \| None`、`platform_id_for(conversation_id) -> str \| None`、`self_account() -> str \| None`（本单元绑定的平台账号，未绑定为 `None`，见 ADR 0032）；映射来自实例配置 |
 
 - `bytes` 类型的字段（`HttpResponse.body`、`ProcessResult.stdout/stderr` 等）序列化为 JSON 时使用标准 Base64 字符串，反序列化时还原为 `bytes`。解码为文本由插件自己负责（子进程和网页的编码不一定是 UTF-8，也可能是二进制）。
@@ -702,3 +702,11 @@ backup.snapshot 的 capture 不得重入被捕获屏障暂停的本体存储队�
 
 - 新增错误码 `unavailable`：后端现在根本无法运行，例如进程启动不了、本机服务没开、隔离检查没通过。可以出现在 `ModelTurn.error.code` 和 `PluginUnavailable(code)` 中。
 - 本体按 model-backends-spec §9.3 换下一个后端并冷却。原有错误码不变，现有插件不需要修改。决策记录见 ADR 0061。
+
+### SDK 0.39 命令行后端（B23b，2026-12-12）
+
+- `ctx.subprocess.run` 新增 `input: bytes | None = None`（写入标准输入后关闭）和 `inherit_env: bool = True`。`inherit_env=False` 时只保留运行程序必需的系统变量，再加上 `env`。名单：`PATH`、`PATHEXT`、`SYSTEMROOT`、`WINDIR`、`COMSPEC`、`SYSTEMDRIVE`、`TEMP`、`TMP`、`TMPDIR`、`HOME`、`USERPROFILE`、`LOCALAPPDATA`、`APPDATA`、`PROGRAMDATA`、`PROGRAMFILES`、`PROGRAMFILES(X86)`、`LANG`、`LC_ALL`，以及以 `DOCKER_` 开头的变量。实现时按平台核实，只能删减，不能加入凭据类变量。
+- `run` 超时或被取消时结束整个进程树，和 `start` 相同。
+- `ModelFeatures` 新增 `warnings: list[str] = []`，状态和模型页在对应后端旁显示。
+- 模型实现的 `features()` 可以报 `PluginUnavailable(code)`：作为后备时这个后端未启用，原因写成 `<字段路径>: <code>`；作为一个顺序的第一个后端时伴侣启动失败。
+- 原有插件不需要修改。规格见 model-backends-spec 第 10 节，决策记录见 ADR 0062。

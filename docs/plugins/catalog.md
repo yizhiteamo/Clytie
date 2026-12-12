@@ -25,6 +25,6 @@ B7 的两个行为插件见[群聊行为插件目录](../../plugins/catalog.md)�
 | 转写 | 本机语音转写 `local-whisper`（B12，voice-spec §7）；云端转写 `openai-transcribe`（B12b，voice-spec §11） |
 | 行为 | 说话时机、长回复拆分与引用、黑话、主动私聊、她的动态 `social-feed`（D1，feed-spec §7）、伴侣协作与同群协调、睡眠作息（参考设计见 `sleep.md`）、情感、梦境 |
 | 平台 | QQ（OneBot v11 网关）、推特、B 站 |
-| 模型 | Codex CLI（Agent 类，通过 MCP 提供能力）、DeepSeek Harness、本机向量模型 |
+| 模型 | 命令行后端 `cli-model`（B23b，附 Codex 预设，工具由本体执行，model-backends-spec §10）、DeepSeek Harness、本机向量模型 |
 | 记忆 | 中文关键词检索、向量检索、经历整理、旧系统导入器 |
 | 通知 | 平台私聊通知、桌面通知 |
