@@ -858,7 +858,11 @@ class Context:
                 )
             ):
                 state.append(
-                    message("system", "直接说你想说的，不要点破别人在叫谁、不替别人应声。")
+                    message(
+                        "system",
+                        "直接说你想说的，不要点破别人在叫谁、不替别人应声。"
+                        "看完觉得这次不用说话，就什么都不写，不要写任何表示不回复的标记。",
+                    )
                 )
             if voice.needs_reminder(window.messages):
                 state.append(message("system", VOICE_REMINDER))

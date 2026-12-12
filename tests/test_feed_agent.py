@@ -85,6 +85,49 @@ async def submit(agent, **options):
     )
 
 
+async def test_owner_post_control_word_reports_empty_and_continues(setup_agent):
+    agent, channel, model = await setup_agent(
+        tool("core_post_feed", text="NO_REPLY"), stop("虚构答复")
+    )
+    await agent.receive(event(agent))
+    await agent.drain()
+    assert any(m.role == "tool" and "empty_text" in str(m) for m in model.requests[-1].messages)
+    assert not channel.posts and [text_parts(i.parts) for i in channel.sent] == ["虚构答复"]
+    rows = agent.ledger.rows("audit")
+    assert [r["conversation_kind"] for r in rows if r["kind"] == "outbound.control_word"] == [
+        "feed"
+    ]
+    assert not any(r["kind"] == "feed.declined" for r in rows)
+
+
+async def test_feed_control_word_declines_even_with_picture(setup_agent, monkeypatch):
+    from .test_vision_image import encoded_image
+
+    agent, channel, model = await setup_agent(
+        tool("echo", text="paper"), stop("NO_REPLY"), proactive={"tools": {"echo": {"daily": 1}}}
+    )
+    image = await agent.host.asset_store.put(
+        agent.cid, encoded_image("PNG"), "image/png", "fixture"
+    )
+    capability = agent.host.registrations(agent.cid, "tool")[0].implementation
+    execute = capability.execute
+
+    async def draw(plan, inv, cancel):
+        result = await execute(plan, inv, cancel)
+        return result.model_copy(update={"assets": [image]})
+
+    monkeypatch.setattr(capability, "execute", draw)
+    await submit(agent, tools=True)
+    await agent.drain()
+    assert len(model.requests) == 2 and not channel.sent and not channel.posts
+    assert any(i["result"]["assets"] for i in agent.ledger.rows("invocation"))
+    rows = agent.ledger.rows("audit")
+    assert [r["conversation_kind"] for r in rows if r["kind"] == "outbound.control_word"] == [
+        "feed"
+    ]
+    assert sum(r["kind"] == "feed.declined" for r in rows) == 1
+
+
 async def test_public_feed_shares_once_per_group_without_audit_content(setup_agent):
     agent, channel, model = await setup_agent(stop("paper lantern"), stop(""), stop(""))
     agent.config["feed"].update(share="all", share_to=["test_group", "test_group", "other_group"])
@@ -416,6 +459,8 @@ async def test_daily_share_limit_counts_once_through_local_midnight(
         (["fictional post"], "fictional post", None),
         (["[图片 #1]纸船[笑]"], "纸船[笑]", None),
         (["[网页图片 #2]"], None, None),
+        (["NO_RESPONSE"], None, None),
+        (["x" * 31, "NO_REPLY"], None, None),
         (["x" * 31, "[图片 #1：没能加载]纸船"], "纸船", None),
         (["x" * 31, "shortened"], "shortened", None),
         (["x" * 31, "x" * 31], None, "feed_too_long"),

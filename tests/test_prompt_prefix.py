@@ -5,7 +5,7 @@ from uuid import uuid4
 
 import pytest
 
-from clytie.agent.materials import NOTICE
+from clytie.agent.materials import RETAINED_NOTICE
 from clytie.agent.policy import text_parts
 from clytie.sdk import CancelToken, Transcript
 from clytie.sdk.behavior import Defer, Mode, Respond, Skip
@@ -31,7 +31,7 @@ def split_request(request):
     tail_at = next(i for i, m in enumerate(messages[1:], 1) if m.role == "system")
     assert tail_at > 1
     assert all(
-        m.role == "system" or (m.role == "user" and text_parts(m.parts).startswith(NOTICE))
+        m.role == "system" or (m.role == "user" and text_parts(m.parts).startswith(RETAINED_NOTICE))
         for m in messages[tail_at:]
     )
     return messages[:tail_at], "\n".join(text_parts(m.parts) for m in messages[tail_at:])

@@ -140,6 +140,10 @@ async def test_only_natural_group_reply_receives_speaking_guidance(
             NATURAL_REPLY
             in "\n".join(text_parts(m.parts) for m in request.messages[1:] if m.role == "system")
         ) == (addressing == "natural")
+        assert (
+            "看完觉得这次不用说话，就什么都不写，不要写任何表示不回复的标记。"
+            in str(request.messages)
+        ) == (addressing == "natural")
         assert NATURAL_REPLY not in text_parts(request.messages[0].parts)
     finally:
         await finish(agent)

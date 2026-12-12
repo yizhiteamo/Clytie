@@ -127,10 +127,11 @@ async def test_heavy_ack_uses_reply_pipeline_before_execute_and_final_assets(tmp
         ("prepare", "not_accepted"),
         ("blocked", "outbound_blocked"),
         ("empty", "no_text"),
+        ("control", "no_text"),
     ],
 )
 async def test_unsent_ack_clears_only_assistant_text(tmp_path, mode, reason):
-    text = "tool_call" if mode == "blocked" else "" if mode == "empty" else ACK
+    text = {"blocked": "tool_call", "empty": "", "control": "NO_REPLY"}.get(mode, ACK)
     agent, channel, model = await setup(
         tmp_path, tool_turn(text, arguments={} if mode == "invalid" else None)
     )
@@ -149,6 +150,9 @@ async def test_unsent_ack_clears_only_assistant_text(tmp_path, mode, reason):
         assert assistant_texts(model.requests[-1]) == [""]
         assert len(channel.sent) == 1 and FINAL["text"] in text_parts(channel.sent[0].parts)
         assert ack_audit(agent, trace) == [reason]
+        if mode == "control":
+            kinds = [r["kind"] for r in agent.ledger.rows("audit")]
+            assert kinds.count("outbound.control_word") == 1 and "reply.declined" not in kinds
     finally:
         await finish(agent)
 
