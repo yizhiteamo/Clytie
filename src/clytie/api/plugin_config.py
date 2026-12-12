@@ -99,16 +99,13 @@ def _document(home, cid, pid, *, expected=None):
             units = channels
         else:
             role = "model"
-            primary = config.get("model", {})
-            choices = (
-                (primary, "model"),
-                (config.get("attention", {}).get("judge", {}).get("model"), "attention_model"),
-                (config.get("memory", {}).get("recollect", {}).get("model"), "recollect_model"),
-            )
-            item, unit = next(
-                (item, unit) for item, unit in choices if item and item["plugin"] == pid
-            )
-            units = [(item, settings[unit])]
+            from clytie.config.model_bindings import bindings
+
+            units = [
+                (item, settings[unit])
+                for item, unit, _ in bindings(config)
+                if item["plugin"] == pid
+            ]
         for index, (item, effective) in enumerate(units, start=1):
             unit_layers = {**layers, "bound": item.get("config", {})}
             bound.append(

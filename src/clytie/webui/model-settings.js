@@ -91,6 +91,13 @@ function models(data, form) {
     const summary = el("p", "small muted", [row.plugin_id, effects[row.effect]].filter(Boolean).join(" · "));
     const fields = el("div");
     body.append(summary, fields);
+    for (const [i, item] of (row.fallbacks || []).entries()) {
+      const values = item.fields.filter(f => f.value != null).map(f => f.label + " " + f.value);
+      const state = {ok: "正常", cooling: "冷却到", disabled: "未启用"}[item.status];
+      const line = ["后备：第 " + (i + 2) + " 个", item.plugin, ...values,
+        state, item.until, item.reason].filter(Boolean).join(" · ");
+      body.append(el("p", "small muted", line));
+    }
     if (row.kind === "attention" || row.kind === "recollect") {
       const mode = select(row.purpose + "模型来源", [["follow", "跟随聊天模型"], ["separate", "单独选"]],
         row.follow_chat ? "follow" : "separate");

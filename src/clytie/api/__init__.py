@@ -28,6 +28,8 @@ def local_status(home: str | Path | None = None, *, repo_root: Path | None = Non
         )
     except (OSError, ValueError, AttributeError):
         health = {}
+    from clytie.config.model_bindings import live_routes
+
     companions = []
     for companion in report.companions:
         runtime = health.get(companion["id"], {}) if isinstance(health, dict) else {}
@@ -38,6 +40,9 @@ def local_status(home: str | Path | None = None, *, repo_root: Path | None = Non
         companions.append(
             {
                 **companion,
+                "model_routes": live_routes(
+                    companion.get("model_routes", {}), runtime.get("model_routes")
+                ),
                 **({"model_outage": outage} if outage else {}),
                 **(
                     {"safety_belt_config": safety_belt_settings(effective["config"])}

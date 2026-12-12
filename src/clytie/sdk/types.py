@@ -436,6 +436,8 @@ class QuotaSnapshot(SDKModel):
 
 
 class ModelTurn(SDKModel):
+    """SDK 0.38 adds error.code=unavailable for a backend that cannot run."""
+
     text: str | None = None
     tool_calls: FrozenList[ToolCall] = Field(default_factory=FrozenList)
     finish: Literal["stop", "tool_calls", "cancelled", "error", "deadline"]

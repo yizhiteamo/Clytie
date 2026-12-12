@@ -642,13 +642,22 @@ async def test_attention_auth_and_quota_report_the_responsible_plugin(tmp_path, 
         assert (await agent.judgments.decide(item.conversation, [item], FACTS)).status == "failed"
         runtime = Companion(agent.host.home, agent.cid, agent.clock, host=agent.host)
         runtime.agent, runtime.kernel = agent, agent.kernel
-        expected = "fake-model" if separate else "fake-chat"
         health = runtime.health()
-        assert (health["model"], health["model_plugin"]) == ("auth_invalid", expected)
-        (change,) = [e for e in agent.kernel.events if e.name == "quota.changed"]
-        assert change.payload["model_plugin"] == expected and agent.protection.active
-        assert await agent.receive(event(agent)) is None
-        assert len(calls) == 1 and len(chat.requests) == int(not separate)
+        changes = [e for e in agent.kernel.events if e.name == "quota.changed"]
+        if separate:
+            assert (health["model"], health["model_plugin"]) == ("unknown", "fake-chat")
+            assert health["model_routes"]["attention"]["backends"][0]["reason"] == "auth_invalid"
+            assert not changes and not agent.protection.active
+        else:
+            assert (health["model"], health["model_plugin"]) == ("auth_invalid", "fake-chat")
+            (change,) = changes
+            assert change.payload["model_plugin"] == "fake-chat" and agent.protection.active
+        if separate:
+            assert await agent.receive(event(agent)) is not None
+            await agent.drain()
+        else:
+            assert await agent.receive(event(agent)) is None
+        assert len(calls) == 1 and len(chat.requests) == 1
         assert agent.model_outage.current is None
     finally:
         await finish(agent)

@@ -298,6 +298,7 @@ class Supervisor:
                             else "unknown"
                         )
                         row["silenced"] = bool(msg.get("silenced", False))
+                        row["model_routes"] = msg.get("model_routes", {})
                         if outage := model_outage_status(msg.get("model_outage")):
                             row["model_outage"] = outage
                         else:
@@ -376,6 +377,10 @@ class Supervisor:
                             )
                         else:
                             self.problems.pop(f"quota_exhausted:{cid}", None)
+                    elif kind == "model_route":
+                        task = asyncio.create_task(self.notifications.model_route(cid, msg))
+                        self.safety_notifications.add(task)
+                        task.add_done_callback(self.safety_notifications.discard)
                     elif kind == "safety_belt":
                         group = msg.get("conversation_id")
                         if self._valid_trip(group, msg):
@@ -465,6 +470,7 @@ class Supervisor:
             finally:
                 self._clear_channel_timers(cid)
                 row.pop("model_outage", None)
+                row.pop("model_routes", None)
                 if exit_confirmed:
                     for field in ("chats", "tasks"):
                         row[field] = {"running": 0, "queued": 0}

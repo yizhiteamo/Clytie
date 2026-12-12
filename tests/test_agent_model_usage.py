@@ -54,6 +54,8 @@ async def test_usage_single_result_and_safe_fields(tmp_path, ending):
             ).items()
         )
         assert set(row) == {
+            "backend",
+            "fallback_from",
             "kind",
             "at",
             "trace_id",

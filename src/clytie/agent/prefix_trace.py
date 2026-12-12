@@ -126,13 +126,13 @@ class PrefixTrace:
             )
         return output
 
-    def record(self, request, conversation, snapshot, result, attempt):
+    def record(self, request, conversation, snapshot, result, attempt, backend="model"):
         days = self.agent.config.get("context", {}).get("prefix_trace_days", 7)
         if not days:
             return
         now = self.agent.clock.now().astimezone(timezone.utc)
         task = self.agent.track(
-            self.save(now, days, request, conversation, snapshot, result, attempt)
+            self.save(now, days, request, conversation, snapshot, result, attempt, backend)
         )
         self.pending.add(task)
         task.add_done_callback(self.pending.discard)
@@ -146,11 +146,16 @@ class PrefixTrace:
                     self.warned = now.date()
                     self.agent.log.warning("prefix.write_failed")
 
-    def write(self, now, days, request, conversation, snapshot, result, attempt):
+    def write(self, now, days, request, conversation, snapshot, result, attempt, backend="model"):
         binding = self.agent.config["model"]
+        if backend != "model":
+            binding = binding["fallbacks"][int(backend.split(":")[1]) - 2]
         plugin = binding["plugin"]
         units = self.agent.host.unit_configs.get((self.agent.cid, plugin), ())
-        model = units[0]["config"] if units else binding.get("config", {})
+        model = next(
+            (u["config"] for u in units if u.get("account", "model") == backend),
+            binding.get("config", {}),
+        )
         config = dict(
             plugin=plugin,
             model=model.get("model"),
@@ -162,6 +167,7 @@ class PrefixTrace:
         usage = result.usage if result else None
         row = dict(
             version=1,
+            backend=backend,
             at=now.isoformat(),
             run=self.run,
             conversation=conversation.conversation_id,

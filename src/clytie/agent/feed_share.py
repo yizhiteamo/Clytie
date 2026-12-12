@@ -171,7 +171,7 @@ class FeedShares:
 
     async def _lead(self, post, target, trace, finalization):
         agent = self.agent
-        if agent.model_health == "auth_invalid":
+        if agent.routing.blocked():
             return "error", ""
         messages = [
             message("system", agent.persona.scene_text(target.scene)),

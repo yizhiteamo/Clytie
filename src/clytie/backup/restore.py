@@ -655,8 +655,9 @@ def validate_contents(root, envelope, *, repo_root=None, budgeted=False, check=N
             if document_path.exists():
                 document = yaml.safe_load(document_path.read_text(encoding="utf-8"))
                 expected = set(config.get("plugins", {})) | set(document.get("plugins", {}))
-                if document.get("model", {}).get("plugin"):
-                    expected.add(document["model"]["plugin"])
+                from clytie.config.model_bindings import bindings
+
+                expected.update(b["plugin"] for b, _, _ in bindings(document) if b.get("plugin"))
                 expected.update(channel["plugin"] for channel in document.get("channels", []))
                 version_path = Path(root) / f"companions/{cid}/plugin-versions.json"
                 if version_path.exists():

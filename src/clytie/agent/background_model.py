@@ -22,7 +22,10 @@ async def generate(agent, messages, *, purpose, image_sizes=()):
 
     async def call():
         started = agent.clock.monotonic()
-        turn = await agent.model_call("generate", request, token)
+        from .routing import Call
+
+        route = Call()
+        turn = await agent.model_call("generate", request, token, route=route)
         duration = round(1000 * (agent.clock.monotonic() - started))
         timing = "late" if token.cancelled else "on_time"
 
@@ -30,10 +33,11 @@ async def generate(agent, messages, *, purpose, image_sizes=()):
             with agent.ledger.transaction():
                 agent.ledger.audit(
                     "model.usage",
+                    **route.fields(),
                     trace_id=request.trace_id,
                     purpose=purpose,
                     duration_ms=duration,
-                    plugin=agent.config["model"]["plugin"],
+                    plugin=route.plugin,
                     **turn.usage.model_dump(),
                     image_count=len(image_sizes),
                     image_bytes=sum(image_sizes),

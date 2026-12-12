@@ -249,7 +249,7 @@ class AttentionJudgments:
             if a["status"] == "sent" and (a.get("receipt") or {}).get("platform_message_id")
         }
         kept = []
-        remaining = 3000
+        remaining = self.agent.routing.budget("attention", 3000)
         zone = self.agent.clock.local_tz
         candidates = recent[-count:] if count else []
         label_size = len(f"[{count}] ")
@@ -464,9 +464,9 @@ class AttentionJudgments:
     ):
         agent = self.agent
         clock = agent.clock
-        selection = self.config.get("model")
-        binding = (selection["plugin"], "attention_model") if selection else None
-        plugin = selection["plugin"] if selection else agent.config["model"]["plugin"]
+        from .routing import Call
+
+        route = Call(plugin=agent.config["model"]["plugin"])
         token = token or CancelToken()
         token.raise_if_cancelled()
         started = clock.now()
@@ -495,7 +495,7 @@ class AttentionJudgments:
                     kind,
                     trace_id=request.trace_id,
                     purpose="attention",
-                    plugin=plugin,
+                    plugin=route.plugin,
                     conversation_id=conversation.conversation_id,
                     day=local_day,
                     duration_ms=elapsed_ms,
@@ -509,6 +509,7 @@ class AttentionJudgments:
         async def usage(turn, timing, fields):
             await audit(
                 "model.usage",
+                **route.fields(),
                 input_tokens=turn.usage.input_tokens,
                 cached_input_tokens=turn.usage.cached_input_tokens,
                 cache_write_input_tokens=turn.usage.cache_write_input_tokens,
@@ -527,7 +528,8 @@ class AttentionJudgments:
                     child,
                     scene=conversation.scene,
                     conversation_id=conversation.conversation_id,
-                    binding=binding,
+                    route=route,
+                    purpose="attention",
                 )
             )
         )
@@ -570,7 +572,6 @@ class AttentionJudgments:
                 failure = "model_error"
                 return None
             observed = True
-            agent.protection.update(turn.quota, plugin=plugin)
             result, fields = None, {"status": "failed", "failure": "model_error"}
             if turn.finish == "deadline":
                 fields["failure"] = "timeout"

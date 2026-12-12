@@ -61,13 +61,17 @@ class PluginModels:
         self.running.add(pid)
         finalization.on_complete(lambda: self.running.discard(pid))
         child = cancel.child()
-        model = asyncio.create_task(agent.model_call("generate", req, child, update_health=False))
+        from .routing import Call
+
+        route = Call()
+        model = asyncio.create_task(agent.model_call("generate", req, child, route=route))
         day = now.astimezone(self.zone).date().isoformat()
 
         def audit(turn, duration, timing):
             with agent.ledger.transaction():
                 agent.ledger.audit(
                     "model.usage",
+                    **route.fields(),
                     trace_id=req.trace_id,
                     purpose="plugin",
                     plugin=pid,
@@ -111,8 +115,6 @@ class PluginModels:
                 child.cancel("deadline")
                 return ModelTurn(finish="deadline", usage={})
             turn = observer.result()
-            agent.observe_model_health(turn)
-            agent.protection.update(turn.quota)
             return turn
         except asyncio.CancelledError:
             child.cancel(stopped.reason or "cancelled")

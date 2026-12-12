@@ -72,6 +72,8 @@ class Plugin:
         (row,) = [r for r in rows if r["kind"] == "model.usage"]
         assert row == {
             "kind": "model.usage",
+            "backend": "model",
+            "fallback_from": [],
             "trace_id": request.trace_id,
             "at": row["at"],
             "purpose": "plugin",
