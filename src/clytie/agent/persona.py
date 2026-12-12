@@ -74,30 +74,29 @@ class Persona:
         )
 
     def scene_text(self, scene, *, public_only=False):
+        return "\n".join(text for _, text in self.scene_layers(scene, public_only=public_only))
+
+    def scene_layers(self, scene, *, public_only=False):
         private = not public_only and scene in self.config.get("memory", {}).get(
             "private_scenes", ["owner_private"]
         )
-        return "\n".join(
-            text
-            for layer in self.config["persona"]["scenes"][scene]
-            for secret, text in self.layers[layer]
-            if private or not secret
-        )
+        for index, layer in enumerate(self.config["persona"]["scenes"][scene], 1):
+            visible = [text for secret, text in self.layers[layer] if private or not secret]
+            if visible:
+                yield f"persona_{index}", "\n".join(visible)
 
-    def render(self, scene, *, abilities=""):
-        return "\n".join(
-            [
-                RULES,
-                *([SPEECH_STYLE] if self.config.get("speech", {}).get("casual", True) else []),
-                *(
-                    [RELATIONSHIP]
-                    if scene
-                    not in self.config.get("names", {}).get("internal_scenes", ["owner_private"])
-                    and self.config.get("boundary", {}).get("categories", {}).get("romance", True)
-                    else []
-                ),
-                *([abilities] if abilities else []),
-                self.scene_text(scene),
-                FLOOR,
-            ]
-        )
+    def render(self, scene, *, abilities="", sections=None):
+        parts = [("behavior", RULES)]
+        if self.config.get("speech", {}).get("casual", True):
+            parts.append(("speech", SPEECH_STYLE))
+        if scene not in self.config.get("names", {}).get(
+            "internal_scenes", ["owner_private"]
+        ) and self.config.get("boundary", {}).get("categories", {}).get("romance", True):
+            parts.append(("relationship", RELATIONSHIP))
+        if abilities:
+            parts.append(("abilities", abilities))
+        parts.extend(list(self.scene_layers(scene)) or [("persona_1", "")])
+        parts.append(("floor", FLOOR))
+        if sections is not None:
+            sections.extend(parts)
+        return "\n".join(text for _, text in parts)

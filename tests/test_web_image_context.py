@@ -16,11 +16,11 @@ from .test_tool_image_inputs import assembled, tool_turn
 from .test_vision_image import encoded_image
 
 
-def test_web_images_replace_history_keep_current_quote_and_yield_to_explicit_pick():
+def test_web_images_preserve_history_keep_current_quote_and_yield_to_explicit_pick():
     def asset(number):
         return AssetRef(asset_id=f"{number:064x}", media_type="image/png", size=4, origin="test")
 
-    images = ImageContext(3)
+    images = ImageContext(3, extra=1)
     source = []
     for n, rank in enumerate((2, 1, 0), 1):
         entry = message("user", "[图片]")
@@ -33,8 +33,8 @@ def test_web_images_replace_history_keep_current_quote_and_yield_to_explicit_pic
     snapshot.messages.append(tool)
     snapshot.add_web_images(tool, "inv", "fictional.example", [asset(4), asset(5)], [True, False])
     snapshot.render_images(3, ())
-    assert images.attached == {("2", 0), ("3", 0), ("inv", 0)}
-    assert "图片 #1，未附上" in text_parts(snapshot.messages[0].parts)
+    assert images.attached == {("1", 0), ("2", 0), ("3", 0), ("inv", 0)}
+    assert "[图片 #1]" in text_parts(snapshot.messages[0].parts)
     web = snapshot.messages[-1]
     assert web.role == "user" and "来自 fictional.example" in text_parts(web.parts)
     assert "动图 #4，只看到第一帧" in text_parts(web.parts)
@@ -45,16 +45,16 @@ def test_web_images_replace_history_keep_current_quote_and_yield_to_explicit_pic
     assert images.choose([5])
     images.picked, images.next_picks = images.next_picks, []
     snapshot.render_images(3, ())
-    assert images.attached == {("inv", 1), ("2", 0), ("3", 0)}
+    assert images.attached == {("1", 0), ("inv", 1), ("2", 0), ("3", 0)}
     assert previous_tool in snapshot.messages
     text = "\n".join(text_parts(m.parts) for m in snapshot.messages)
     assert "[网页图片 #4，可用 core_view_image 查看]" in text
     assert text.count("图片和转发的聊天记录里的内容") == 1
-    assert sum(p.type == "image" for m in snapshot.messages for p in m.parts) == 3
+    assert sum(p.type == "image" for m in snapshot.messages for p in m.parts) == 4
 
 
 def test_second_page_displaces_first_without_moving_its_tool_exchange():
-    snapshots = ReplyContext([message("system", "固定说明")], ImageContext(1), {})
+    snapshots = ReplyContext([message("system", "固定说明")], ImageContext(1, extra=1), {})
     snapshots.render_images(1, ())
     source = encoded_image("PNG")
     for n in (1, 2):

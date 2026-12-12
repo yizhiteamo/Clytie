@@ -239,7 +239,7 @@ async def test_view_more_images_reselects_within_each_request(tmp_path, calls, s
                 for i, nums in enumerate(calls)
             ],
         },
-        changes={"vision": {"max_images": 2}},
+        changes={"vision": {"max_images": 2, "max_extra_images": 2}},
     )
     agent.features = agent.features.model_copy(update={"supports_images": True})
     features = channel.features().model_copy(update={"supports_media_fetch": True})
@@ -285,7 +285,7 @@ async def test_view_more_images_reselects_within_each_request(tmp_path, calls, s
         tool = next(t for t in first.tools if t.name == "core_view_image")
         assert tool.parameters["properties"]["numbers"]["maxItems"] == 2
         expected_picks = [refs[n - 1] for n in selected]
-        fillers = [ref for ref in refs if ref not in expected_picks][: 2 - len(selected)]
+        fillers = refs[:2]
         assert attachments(second) == [ref for ref in refs if ref in fillers + expected_picks]
         results = [m.parts[0].text for m in second.messages if m.role == "tool"]
         assert [text.startswith("已附上") for text in results] == [bool(ns) for ns in audit]

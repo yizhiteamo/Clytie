@@ -46,6 +46,12 @@ SDK 规格见 [sdk-spec.md](docs/architecture/sdk-spec.md)，配置格式见 [co
 
 网页只在本机开放。关闭浏览器不会停止伴侣。离开共用电脑时请点“退出”。总览可以查看状态和告示牌，在“插件与配置”里可以核对修改并保存。“她的作品”暂时只显示空页。
 
+## 对比缓存前缀
+
+守护进程运行时，用 `clytie cache report --hours 24` 查看首轮请求的首个变化位置。可查最近 1–168 小时。多个伴侣时加 `--companion <cid>`。伴侣停止后也可查看。报告按会话列出整体和相隔 5 分钟以内、5–30 分钟两组的次数、占比、估算重写量和实记命中、写入均值。用量单位为 token，缺数为 `null`。
+
+伴侣配置中，`vision.image_step` 默认取 10 和 `max_images` 的较小值，`vision.max_extra_images` 默认 20。私有分段指纹保存在伴侣的 `logs/prefix/`，由 `context.prefix_trace_days` 控制保留天数，默认 7，设为 0 关闭记录。
+
 ## 开发约定
 
 ### 命令行使用须知

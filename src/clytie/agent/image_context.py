@@ -70,7 +70,12 @@ def web_message(slots, images, *, remind):
 
 
 class ImageContext:
-    def __init__(self, limit):
+    def __init__(self, limit, *, step=None, extra=20):
+        self.step = step if step is not None else min(10, limit)
+        self.extra = extra
+        self.head = []
+        self.lines = []
+        self.continuation = False
         self.limit = limit
         self.positions = []
         self.numbers = {}
@@ -124,6 +129,31 @@ class ImageContext:
         if offsets:
             self.positions.append((message, sorted(offsets, key=lambda item: item[0])))
 
+    def select_chat(self, slots):
+        from .reply_window import aligned_drop
+
+        chat = {}
+        batch = {}
+        for slot in slots:
+            if not slot.asset or slot.outgoing or slot.web_host or slot.key in self.history_images:
+                continue
+            chat.setdefault(slot.key, None)
+            if slot.rank < 2:
+                batch.setdefault(slot.key, None)
+        start = aligned_drop(len(chat) - self.limit, min(self.step, self.limit))
+        attached = set(list(chat)[start:])
+        current = list(batch)
+        attached.difference_update(current[self.limit :])
+        attached.update(current[: self.limit])
+        extra = dict.fromkeys(self.picked)
+        for group in reversed(self.web_reads.values()):
+            for slot in group:
+                extra.setdefault(slot.key, None)
+        remaining = [key for key in extra if key in self.slots and key not in attached]
+        attached.update(remaining[: self.extra])
+        self.attached = attached
+        return len(current)
+
     def apply(self, messages, *, main_reply=False):
         indices = {id(msg): i for i, msg in enumerate(messages)}
         positions = sorted(self.positions, key=lambda item: indices[id(item[0])])
@@ -142,32 +172,31 @@ class ImageContext:
                     self.numbers[key] = max(self.numbers.values(), default=0) + 1
         else:
             self.numbers = {s.key: n for n, s in enumerate(numbered, 1)}
-        # Equal timestamps still have a conversation order. Keep original part
-        # order within one source, including a long message's continuation.
-        source_order = {key: i for i, key in enumerate(dict.fromkeys(s.key[0] for s in slots))}
-        priority = sorted(
-            (
-                s
-                for s in slots
-                if s.asset
-                and not s.outgoing
-                and not s.web_host
-                and s.key not in self.history_images
-            ),
-            key=lambda s: (s.at, source_order[s.key[0]] if main_reply else 0),
-            reverse=True,
-        )
-        priority.sort(key=lambda s: s.rank)
-        order = dict.fromkeys(
-            [k for k in self.picked if k in self.slots]
-            + [s.key for s in priority if s.rank < 2]
-            + [s.key for group in reversed(self.web_reads.values()) for s in group]
-            + [s.key for s in priority if s.rank >= 2]
-        )
-        self.attached = set(list(order)[: self.limit])
+        if main_reply:
+            batch_count = self.select_chat(slots)
+        else:
+            priority = sorted(
+                (
+                    s
+                    for s in slots
+                    if s.asset
+                    and not s.outgoing
+                    and not s.web_host
+                    and s.key not in self.history_images
+                ),
+                key=lambda s: s.at,
+                reverse=True,
+            )
+            priority.sort(key=lambda s: s.rank)
+            order = dict.fromkeys(
+                [k for k in self.picked if k in self.slots]
+                + [s.key for s in priority if s.rank < 2]
+                + [s.key for group in reversed(self.web_reads.values()) for s in group]
+                + [s.key for s in priority if s.rank >= 2]
+            )
+            self.attached = set(list(order)[: self.limit])
         placed = set()
         notices = []
-        current_slots = {}
         if not main_reply:
             positions.sort(key=lambda pair: min(s.rank for _, s in pair[1]))
         for msg, offsets in positions:
@@ -179,7 +208,6 @@ class ImageContext:
                 cursor = start + len("[图片]")
                 if s.rank == 0:
                     current += 1
-                    current_slots.setdefault(s.key[0], set()).add(s.key)
                 if s.web_host:
                     parts.append(TextPart(text=web_placeholder(n)))
                 elif (
@@ -210,12 +238,10 @@ class ImageContext:
                 )
             messages[indices[id(msg)]] = msg.model_copy(update={"parts": parts})
         if main_reply:
-            for keys in current_slots.values():
-                if len(keys) > self.limit:
-                    shown = len(keys & self.attached)
-                    notices.append(
-                        f"这条消息共 {len(keys)} 张图，附上了前 {shown} 张，其余可以用 core_view_image 分批查看"
-                    )
+            if batch_count > self.limit:
+                notices.append(
+                    f"这条消息共 {batch_count} 张图，附上了前 {self.limit} 张，其余可以用 core_view_image 分批查看"
+                )
             if self.attached or self.has_media:
                 notices.append(MEDIA_REMINDER)
             if notices:
@@ -258,7 +284,7 @@ class ImageContext:
     def available(self):
         return any(s.asset and k not in self.attached for k, s in self.slots.items())
 
-    def choose(self, numbers):
+    def choose(self, numbers, *, reserved=0):
         by_number = {self.numbers[k]: k for k in self.slots}
         if not isinstance(numbers, (list, tuple)) or not 1 <= len(numbers) <= min(10, self.limit):
             return False
@@ -268,7 +294,7 @@ class ImageContext:
         ):
             return False
         merged = list(dict.fromkeys([*self.next_picks, *(by_number[n] for n in numbers)]))
-        if len(merged) > self.limit:
+        if len(merged) > self.extra or (reserved and len(merged) + reserved > self.limit):
             return False
         self.next_picks = merged
         return True

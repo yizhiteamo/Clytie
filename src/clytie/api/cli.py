@@ -19,6 +19,11 @@ from .client import Client, NotRunning
 
 
 def add_parser(commands):
+    cache = commands.add_parser("cache")
+    cache.add_argument("action", choices=["report"])
+    cache.add_argument("--hours", type=int, default=24)
+    cache.add_argument("--companion")
+    cache.add_argument("--home")
     webui = commands.add_parser("webui", help="本机管理页面")
     webui.add_argument("action", choices=["open"])
     webui.add_argument("--home")
@@ -179,6 +184,18 @@ async def execute(args, client=None):
     )
     current = await cli.request("GET", "/status")
     command = args.command
+    if command == "cache":
+        if not current.json.get("ok"):
+            return current
+        companions = current.json["result"]["companions"]
+        cid = args.companion
+        if not cid and len(companions) == 1:
+            cid = next(iter(companions))
+        if cid not in companions:
+            raise ValueError("请指定 --companion")
+        return await cli.request(
+            "GET", f"/companions/{cid}/diagnostics/prefix", query={"hours": str(args.hours)}
+        )
     if command == "backup":
         source_binding = None
         if getattr(args, "source_repository", None):

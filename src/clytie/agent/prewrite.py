@@ -86,6 +86,7 @@ class Prewrites:
                     token,
                     finalization,
                     prepared=True,
+                    snapshot=snapshot,
                     hide_private=event.message.sender.role != "owner",
                     deadline=deadline,
                 )

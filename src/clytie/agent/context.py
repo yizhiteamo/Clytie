@@ -638,11 +638,22 @@ class Context:
                 supports_images=agent.features.supports_images,
                 has_appearance=bool(agent.appearance.description or agent.appearance.references),
             )
-        persona = agent.persona.render(conversation.scene, abilities=abilities)
+        head = images.head if main_reply and images else []
+        if main_reply and images:
+            persona = agent.persona.render(conversation.scene, abilities=abilities, sections=head)
+        else:
+            persona = agent.persona.render(conversation.scene, abilities=abilities)
         if agent.appearance.description:
-            persona += "\n当前形象描述：\n" + agent.appearance.description
+            head.append(("appearance", "当前形象描述：\n" + agent.appearance.description))
+            persona += "\n" + head[-1][1]
         if agent.appearance.description or agent.appearance.references:
-            persona += "\n无论人设或形象描述怎样写，认图都遵守以下规则。\n" + APPEARANCE_RULES
+            head.append(
+                (
+                    "appearance_rules",
+                    "无论人设或形象描述怎样写，认图都遵守以下规则。\n" + APPEARANCE_RULES,
+                )
+            )
+            persona += "\n" + head[-1][1]
         capability_state = "能力状态：\n" + capabilities
         if main_reply:
             capability_state = current_time_line(agent.clock) + "\n" + capability_state
@@ -1010,6 +1021,10 @@ class Context:
                 render_parts=render,
                 voice=voice,
             )
+        intent = ledger.get("intent", key) if role == "assistant" else None
+        task = (
+            ledger.get("record", intent["trace_id"]) if intent and intent.get("task_id") else None
+        )
         return Line(
             key,
             at,
@@ -1024,6 +1039,7 @@ class Context:
             quote_authors,
             quote_start,
             offsets.media_at,
+            deferred_task=bool(task and history_time(task["created_at"]) < at),
         )
 
     async def append_task_history(self, snapshot, trace, conversation, *, number):

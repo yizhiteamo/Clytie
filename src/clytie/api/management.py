@@ -17,7 +17,16 @@ from clytie.plugin_host.snapshots import identifier
 from clytie.plugin_host.support import finish_cleanup, timed
 from clytie.supervisor.common import read, write
 
-from . import appearance, model_page, overview, plugin_config, reply_notices, self_config, uploads
+from . import (
+    appearance,
+    model_page,
+    overview,
+    plugin_config,
+    prefix,
+    reply_notices,
+    self_config,
+    uploads,
+)
 from .auth import APIError, RequestNotDelivered
 from .config_write import ConfigWriter, config_error_field
 from .management_workers import Workers
@@ -674,6 +683,21 @@ class Management:
                 else None,
                 "source_stopped": state.get("source_stopped", False) if state else False,
             }
+        if route == prefix.ROUTE:
+            self.check_cid(cid)
+            raw = query.get("hours", "24")
+            if (
+                data
+                or query.keys() - {"hours"}
+                or not re.fullmatch(r"[1-9][0-9]{0,2}", raw)
+                or int(raw) > 168
+            ):
+                raise APIError("invalid_request")
+            return await asyncio.to_thread(
+                lambda: prefix.report(
+                    self.home, cid, self.clock.now(), int(raw), self.configuration().instance
+                )
+            )
         if route in {reply_notices.ROOT, reply_notices.GENERATE}:
             self.check_cid(cid)
             if query or data:
