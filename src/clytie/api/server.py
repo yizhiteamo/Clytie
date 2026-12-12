@@ -11,7 +11,7 @@ from aiohttp import web
 
 from clytie.supervisor.common import write
 
-from . import appearance, model_page, reply_notices, static, uploads, webui_assets
+from . import appearance, model_page, prefix, reply_notices, static, uploads, webui_assets
 from .auth import APIError, Auth, Identity, csrf
 
 ROUTES = [
@@ -24,6 +24,7 @@ ROUTES = [
     ("GET", model_page.GET),
     ("POST", model_page.MODELS_PLAN),
     ("POST", model_page.REPLIES_PLAN),
+    ("GET", prefix.ROUTE),
     ("GET", reply_notices.ROOT),
     ("POST", reply_notices.GENERATE),
     ("GET", webui_assets.ROUTE),
@@ -172,7 +173,7 @@ class Server:
                 raise APIError("invalid_request")
             if route == webui_assets.ROUTE and (len(request.query) != 1 or request.can_read_body):
                 raise APIError("invalid_request")
-            if route == "/companions/<cid>/feed/recent" and len(request.query) > 1:
+            if route in {"/companions/<cid>/feed/recent", prefix.ROUTE} and len(request.query) > 1:
                 raise APIError("invalid_request")
             if route == appearance.ADD:
                 request = request.clone(client_max_size=appearance.UPLOAD_BODY_BYTES)

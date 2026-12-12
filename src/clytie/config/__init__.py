@@ -1142,6 +1142,11 @@ def load_home(
             )
         plugin_settings = _entries(data.get("plugins"))
         context = _entries(data.get("context"))
+        vision = _entries(data.get("vision"))
+        step = vision.get("image_step")
+        maximum = vision.get("max_images", 30)
+        if type(step) is int and type(maximum) is int and step > maximum:
+            reader.issue(file, ("vision", "image_step"), "at most vision.max_images", step)
         step = context.get("history_step")
         maximum = context.get("max_messages", 100)
         if type(step) is int and type(maximum) is int and step > maximum:

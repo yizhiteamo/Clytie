@@ -55,7 +55,7 @@ class TaskHistory:
     seen: set = field(default_factory=set)
     previous_time: datetime | None = None
     next_label: int = 1
-    message_ids: set = field(default_factory=set)
+    message_ids: dict = field(default_factory=dict)
 
     def start(self, window, refs):
         self.seen.update(window.shown_keys)
@@ -98,7 +98,7 @@ class TaskHistory:
                     break
                 if item.media_at is not None and len(lead) + item.media_at < single:
                     has_media = True
-                kept.append((chat(item.role, text), positions))
+                kept.append((chat(item.role, text), positions, item.key))
             else:
                 break
         self.next_label = next_label
@@ -108,11 +108,14 @@ class TaskHistory:
             note += "\n" + MEDIA_REMINDER
             snapshot.media_reminded = True
         snapshot.messages.append(chat("system", note))
-        for msg, positions in kept:
+        for msg, positions, key in kept:
             for end, slot, n in positions:
                 if end <= len(msg.parts[0].text) and slot.key not in snapshot.images.slots:
                     snapshot.images.history_images[slot.key] = slot
                     snapshot.images.slots[slot.key] = slot
                     snapshot.images.numbers[slot.key] = n
             snapshot.messages.append(msg)
-            self.message_ids.add(id(msg))
+            self.message_ids[id(msg)] = (
+                key,
+                sum(end <= len(msg.parts[0].text) for end, _, _ in positions),
+            )

@@ -300,7 +300,7 @@ async def test_forward_image_indices_order_and_view_selected_nested_photo(tmp_pa
         offsets = [text.index(label) for label in labels]
         assert offsets == sorted(offsets)
         assert "  虚构乙：" + labels[2] in text
-        assert attachments(selected) == [asset_id("red"), asset_id("green")]
+        assert attachments(selected) == [asset_id("red"), asset_id("blue"), asset_id("green")]
         assert any(m.role == "tool" and "已附上 #3" in body(m) for m in selected.messages)
         assert any("  虚构乙：[图片 #3]" in body(m) for m in selected.messages)
     finally:
@@ -308,7 +308,7 @@ async def test_forward_image_indices_order_and_view_selected_nested_photo(tmp_pa
 
 
 @pytest.mark.parametrize("limit", [2, 3])
-async def test_forward_images_prioritize_current_then_quote_then_newest_history(tmp_path, limit):
+async def test_forward_images_keep_early_quote_in_addition_to_aligned_history(tmp_path, limit):
     agent, channel, model = await make_agent(tmp_path, changes={"vision": {"max_images": limit}})
     enable_photos(agent, channel)
     try:
@@ -319,7 +319,7 @@ async def test_forward_images_prioritize_current_then_quote_then_newest_history(
         current = event(agent, reply_to=original.message.ref)
         await ordinary(agent, with_parts(current, [forward(ImagePart(raw_ref="green"))]))
         last = model.requests[-1]
-        colors = ["red", "green"] if limit == 2 else ["red", "blue", "green"]
+        colors = ["red", "blue", "green"] if limit == 2 else ["red", "green"]
         assert attachments(last) == [asset_id(c) for c in colors]
         first, _, _, latest = [body(m) for m in last.messages if m.role == "user"]
         expansion = "[聊天记录，共 1 条]\n某人：[图片 #1]\n[聊天记录结束]"

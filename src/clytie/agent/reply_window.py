@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime
+from itertools import groupby
 
 from clytie.sdk.types import ChatMessage, MessageRef, TextPart
 
@@ -32,6 +33,7 @@ class Line:
     quote_authors: list = field(default_factory=list)
     quote_start: int | None = None
     media_at: int | None = None
+    deferred_task: bool = False
 
     @property
     def position(self):
@@ -63,6 +65,18 @@ def layout(history, batch, start, preceding, group):
     return [*merged, *preceding, *outside]
 
 
+def line_prefixes(ordered, numbers, zone):
+    prefixes = {}
+    previous = None
+    for line in ordered:
+        label = f"[#{numbers[line.key]}] " if line.key in numbers else ""
+        prefixes[line.key] = label + history_stamp(
+            line.display_time, previous, zone, historical=line.historical
+        )
+        previous = line.display_time
+    return prefixes, previous
+
+
 def render_window(history, batch, *, group, number, limits, refs, images, catch_up, zone):
     maximum = limits.get("max_messages", 100)
     step = limits.get("history_step", min(20, maximum))
@@ -87,15 +101,7 @@ def render_window(history, batch, *, group, number, limits, refs, images, catch_
         keys = [line.key for line in ordered if line.ref] if number else []
         numbers = {key: i for i, key in enumerate(keys[-reply_references.LABEL_COUNT :], 1)}
 
-        prefixes = {}
-        previous = None
-        for line in ordered:
-            label = f"[#{numbers[line.key]}] " if line.key in numbers else ""
-            prefixes[line.key] = label + history_stamp(
-                line.display_time, previous, zone, historical=line.historical
-            )
-            previous = line.display_time
-
+        prefixes, previous = line_prefixes(ordered, numbers, zone)
         cost = sum(
             min(single, len(prefixes[line.key]) + len(line.body)) for line in history[start:]
         )
@@ -103,6 +109,16 @@ def render_window(history, batch, *, group, number, limits, refs, images, catch_
             break
         start += step
 
+    # A finished commission can share a timestamp with a newer batch. Its
+    # original requester precedes that batch, but the result arrived later.
+    # Break ties only after clipping so membership and reply targets stay fixed.
+    if group and any(line.deferred_task for line in ordered):
+        ordered = [
+            line
+            for _, tied in groupby(ordered, key=lambda row: row.at)
+            for line in sorted(tied, key=lambda row: row.deferred_task)
+        ]
+        prefixes, previous = line_prefixes(ordered, numbers, zone)
     messages, authors, tails, tail_offsets = [], [], [], []
     positions = {}
     tail_length = 0
@@ -128,13 +144,15 @@ def render_window(history, batch, *, group, number, limits, refs, images, catch_
         if line.key in numbers:
             refs[str(numbers[line.key])] = MessageRef.model_validate(line.ref)
         if images:
-            images.register(
-                head,
-                [
-                    (len(lead) + pos, slot)
-                    for pos, slot in line.offsets
-                    if len(lead) + pos + len("[图片]") <= single
-                ],
+            visible_offsets = [
+                (len(lead) + pos, slot)
+                for pos, slot in line.offsets
+                if len(lead) + pos + len("[图片]") <= single
+            ]
+            images.register(head, visible_offsets)
+            kind = "self" if line.role == "assistant" else "in"
+            images.lines.append(
+                ("batch" if line.key in batch_ids else kind, line.key, len(visible_offsets))
             )
         if line.key in batch_ids and len(text) > single:
             label = (
@@ -158,6 +176,7 @@ def render_window(history, batch, *, group, number, limits, refs, images, catch_
         continuation = chat("user", "\n".join(tails))
         messages.append(continuation)
         if images:
+            images.continuation = True
             images.register(continuation, tail_offsets)
     targets = []
     for line in batch:

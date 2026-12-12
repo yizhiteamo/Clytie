@@ -4,7 +4,7 @@ import asyncio
 import json
 import re
 from contextlib import asynccontextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import partial
 from uuid import uuid4
@@ -85,6 +85,7 @@ from .policy import (
     fast_cancel,
     text_parts,
 )
+from .prefix_trace import PrefixTrace
 from .prewrite import Prewrites
 from .proactive_pause import ProactivePause
 from .reply_notices import ReplyNotices
@@ -147,6 +148,9 @@ class ReplyContext:
     reply_refs: dict
     messages: list[ChatMessage] = field(default_factory=list)
     task_history: TaskHistory = field(default_factory=TaskHistory)
+    proactive: bool = False
+    round_number: int = 1
+    request_length: int = 0
     prompt_task_ack: bool = False
     pending_web: dict[int, tuple[list[Slot], bool]] = field(default_factory=dict)
     web_messages: dict[int, list[Slot]] = field(default_factory=dict)
@@ -175,10 +179,10 @@ class ReplyContext:
         return messages
 
     def render_images(self, limit, selected_refs):
-        # Picks and web reads can displace older images. Keep each previous
-        # web supplement at its original position beside its tool exchange.
+        # Keep each web supplement beside its original tool exchange.
         history = self.messages[len(self.source) :]
         prefix = list(self.source)
+        # Appearance references retain their existing reservation.
         self.images.limit = limit - len(selected_refs)
         outgoing_pick = self.images.apply(prefix, main_reply=True)
         self.images.limit = limit
@@ -405,6 +409,7 @@ class Agent:
         self.model = model or self.model_registration.implementation
         self.features = self.model.features()
         self.persona = Persona(persona_root, config)
+        self.prefix_trace = PrefixTrace(self, persona_root.parent)
         self.appearance = Appearance()
         self.appearance_warnings = []
         self.appearance_summary = None
@@ -1542,7 +1547,16 @@ class Agent:
         )
 
     async def generate(
-        self, trace, messages, specs, conversation, token, *, rewrite=False, hide_private=False
+        self,
+        trace,
+        messages,
+        specs,
+        conversation,
+        token,
+        *,
+        rewrite=False,
+        hide_private=False,
+        snapshot=None,
     ):
         token.raise_if_cancelled()
         finalization = self.kernel.finalizations.get(trace)
@@ -1559,6 +1573,7 @@ class Agent:
                     token,
                     finalization,
                     rewrite=rewrite,
+                    snapshot=snapshot,
                     hide_private=hide_private,
                 )
             )
@@ -1577,6 +1592,7 @@ class Agent:
         *,
         rewrite=False,
         share_lead=False,
+        snapshot=None,
         hide_private=False,
         prepared=False,
         deadline=None,
@@ -1610,6 +1626,8 @@ class Agent:
         stable_tools = (
             purpose == "reply" and manifest is not None and requires_sdk_at_least(manifest, "0.27")
         )
+        if snapshot is not None:
+            snapshot.request_length = len(messages)
         dialogue = purpose == "reply" and (prepared or self_config.is_dialogue(record))
         if (
             dialogue
@@ -1665,6 +1683,7 @@ class Agent:
                 prepared,
                 retry,
                 record_model_call,
+                snapshot,
             )
 
         result = await attempt()
@@ -1697,6 +1716,7 @@ class Agent:
         prepared,
         retry,
         record_model_call,
+        snapshot,
     ):
         trace, messages, limit = request.trace_id, request.messages, request.budget.deadline
         share_lead = purpose == "feed_share_lead"
@@ -1706,16 +1726,22 @@ class Agent:
         async def call():
             nonlocal duration_ms
             started = self.clock.monotonic()
+            result = None
             try:
-                return await self.model_call(
+                result = await self.model_call(
                     "generate",
                     request,
                     child,
                     scene=conversation.scene,
                     conversation_id=conversation.conversation_id,
                 )
+                return result
             finally:
                 duration_ms = round((self.clock.monotonic() - started) * 1000)
+                if snapshot is not None and not isinstance(conversation, FeedScene):
+                    self.prefix_trace.record(
+                        request, conversation, snapshot, result, retry["attempt"] if retry else 0
+                    )
 
         task = asyncio.create_task(call())
         finalization.track(task)
@@ -1928,7 +1954,10 @@ class Agent:
         scope_actor = self.proactive_actor(conversation) if proactive else actor
         limit = self.config.get("vision", {}).get("max_images", 30)
         if snapshot is None:
-            images = ImageContext(limit)
+            vision = self.config.get("vision", {})
+            images = ImageContext(
+                limit, step=vision.get("image_step"), extra=vision.get("max_extra_images", 20)
+            )
             reply_refs = {}
             task_history = TaskHistory()
             context = await self.context.build(
@@ -1949,7 +1978,9 @@ class Agent:
                 available_tools=set() if exhausted else {spec.name for spec in specs},
                 **({"use": use} if use is not None else {}),
             )
-            snapshot = ReplyContext(context, images, reply_refs, task_history=task_history)
+            snapshot = ReplyContext(
+                context, images, reply_refs, task_history=task_history, proactive=proactive
+            )
             snapshot.render_images(limit, ())
         else:
             images = snapshot.images
@@ -1985,7 +2016,8 @@ class Agent:
             specs.append(VIEW)
         view = view_tool(limit)
         if (
-            images.available()
+            images.extra
+            and images.available()
             and self.features.supports_tools
             and (not proactive or proactive_tools)
             and self.scope_allows(scope_actor, view.name, conversation)
@@ -2122,6 +2154,7 @@ class Agent:
                         conversation,
                         token,
                         hide_private=not proactive and (actor is None or actor.role != "owner"),
+                        snapshot=replace(snapshot, round_number=rounds + 1),
                     )
                 images = snapshot.images
                 selected_refs = []
@@ -2172,7 +2205,7 @@ class Agent:
                         valid = not call.arguments
                         content = "这个工具没有参数"
                         if valid:
-                            selected_refs = candidates[: limit - len(images.next_picks)]
+                            selected_refs = candidates[: max(0, limit - len(images.next_picks))]
                             total = len(self.appearance.references)
                             content = "已附上你的形象参考图"
                             if not selected_refs:
@@ -2189,8 +2222,9 @@ class Agent:
                         )
                     elif call.tool == view.name and view in specs:
                         numbers = call.arguments.get("numbers")
-                        images.limit = limit - len(selected_refs)
-                        ok = set(call.arguments) == {"numbers"} and images.choose(numbers)
+                        ok = set(call.arguments) == {"numbers"} and images.choose(
+                            numbers, reserved=len(selected_refs)
+                        )
                         await self.kernel.persist(
                             trace, self._audit_image_numbers, trace, numbers if ok else []
                         )
@@ -3250,3 +3284,5 @@ class Agent:
             await asyncio.gather(*tuple(self.voice.workers), return_exceptions=True)
         if self.image_fetcher.workers:
             await asyncio.gather(*tuple(self.image_fetcher.workers), return_exceptions=True)
+        if self.prefix_trace.pending:
+            await asyncio.gather(*tuple(self.prefix_trace.pending), return_exceptions=True)

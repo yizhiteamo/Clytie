@@ -113,6 +113,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "plugin",
         "admin",
         "backup",
+        "cache",
         "webui",
     }:
         return management_run(arguments)

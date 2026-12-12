@@ -417,14 +417,14 @@ async def test_image_tools_reserve_slots_in_call_order(tmp_path, monkeypatch, or
         await agent.drain()
         first, second = model.requests
         assert second.messages[len(first.messages) - 1] == first.messages[-1]
-        assert len(attached(second)) == 2
+        assert len(attached(second)) == (3 if order == "picks-first" else 2)
         replies = [m.parts[0].text for m in second.messages if m.role == "tool"]
         if order == "picks-first":
             assert replies[0] == "已附上 #3、#2" and "名额" in replies[1]
             (source,) = [m for m in second.messages if m.role == "user"]
             assert [
                 source.parts[i - 1].text for i, p in enumerate(source.parts) if p.type == "image"
-            ] == ["[图片 #2]", "[图片 #3]"]
+            ] == ["[图片 #1]", "[图片 #2]", "[图片 #3]"]
         else:
             assert replies[0] == "附上了 3 张参考图中的 1 张" and "名额" in replies[1]
             assert attached(second) == [
