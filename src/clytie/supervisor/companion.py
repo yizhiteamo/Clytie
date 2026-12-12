@@ -86,6 +86,7 @@ class Companion:
         self.management_journals = {}
         self.on_phase = lambda phase: None
         self.forward_safety_trip = None
+        self.forward_model_route = None
         self.stop_requested = lambda: False
 
     async def _feed_submit(self, plugin_id, **options):
@@ -241,6 +242,7 @@ class Companion:
         except MemoryStartupError:
             raise StartupBlocked("migration_blocked") from None
         self.agent.forward_safety_trip = self.forward_safety_trip
+        self.agent.forward_model_route = self.forward_model_route
         self.agent.adjust_setting = self.adjust_setting
         await self.agent.start(restore_outage=False)
         await self.kernel.reactions.restart(interrupted)
@@ -385,6 +387,7 @@ class Companion:
             channels=states,
             model=self.agent.model_health,
             model_outage=self.agent.model_outage.status(),
+            model_routes=self.agent.routing.status(),
             admission=self.agent.admission.status(),
             safety_belt_config=dict(self.agent.safety_belt.settings),
             quota=(

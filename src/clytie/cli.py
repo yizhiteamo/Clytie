@@ -158,6 +158,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             if observed := companion.get("storage_observed_at"):
                 print(f"  状态采样时间：{observed}")
+            for purpose, route in companion.get("model_routes", {}).items():
+                label = {"chat": "聊天", "attention": "轻量判断", "recollect": "回想"}[purpose]
+                print(
+                    f"  {label}  最近成功 {route['last_success'] or '—'}  最近切换 {route['changed_at'] or '—'}"
+                )
+                for backend in route["backends"]:
+                    values = " ".join(
+                        f"{f['label']}={f['value']}"
+                        for f in backend["fields"]
+                        if f["value"] is not None
+                    )
+                    state = {"cooling": "冷却到", "disabled": "未启用", "ok": "正常"}[
+                        backend["status"]
+                    ]
+                    print(
+                        f"    {backend['backend']} {backend['plugin']} {values}  {state} {backend.get('until', '')} {backend.get('reason', '')}".rstrip()
+                    )
             if outage := companion.get("model_outage"):
                 zone = ZoneInfo((report.instance or {}).get("timezone", "UTC"))
                 start = datetime.fromisoformat(outage["started_at"]).astimezone(zone)

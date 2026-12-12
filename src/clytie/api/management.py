@@ -1086,7 +1086,11 @@ class Management:
                 raise APIError("invalid_request")
             async with self.serial:
                 return await asyncio.to_thread(
-                    model_page.models_view, self.home, cid, running=self.running(cid)
+                    model_page.models_view,
+                    self.home,
+                    cid,
+                    running=self.running(cid),
+                    live=self.svc.rows.get(cid, {}).get("model_routes"),
                 )
         config_routes = plugin_config.ROUTES | {model_page.MODELS_PLAN, model_page.REPLIES_PLAN}
         if route in config_routes or "/plugins" in route:

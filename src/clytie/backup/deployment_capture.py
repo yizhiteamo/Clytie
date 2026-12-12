@@ -97,15 +97,27 @@ def _checked_changes(home, root, cid, raw):
         report = load_home(home, repo_root=root)
         return thaw(report.plugin_configs.get(cid, {}))
 
-    bindings = {
-        "/model": "model",
-        "/attention/judge/model": "attention_model",
-        "/memory/recollect/model": "recollect_model",
-    }
+    from clytie.config.model_bindings import ROUTES, pointer
+    from clytie.config.model_bindings import bindings as model_bindings
+
+    bindings = {pointer(path): key for key, path in ROUTES.values()}
+    bindings.update(
+        {
+            pointer(path): key
+            for _, key, path in model_bindings(settings().get("config", {}))
+            if ":" in key
+        }
+    )
 
     @cache
     def current_binding(prefix):
-        selected = _at(settings().get("config", {}), prefix[1:].split("/")) or {}
+        selected = (
+            _at(
+                settings().get("config", {}),
+                tuple(int(x) if x.isdecimal() else x for x in prefix[1:].split("/")),
+            )
+            or {}
+        )
         return selected.get("plugin")
 
     @cache

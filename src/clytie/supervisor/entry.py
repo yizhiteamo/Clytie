@@ -142,6 +142,7 @@ async def companion_main(home, cid):
     runtime = Companion(home, cid, clock)
     settings_channel = SettingsChannel(emit)
     runtime.adjust_setting = settings_channel.request
+    runtime.forward_model_route = lambda transition: emit("model_route", **transition)
     runtime.forward_safety_trip = lambda trip: emit("safety_belt", **trip)
     runtime.backup_io_client = io_channel.client
     runtime.on_phase = lambda phase: heartbeat.update(phase=phase)

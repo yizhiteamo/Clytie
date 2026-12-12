@@ -95,6 +95,43 @@ class Notifications:
         self.audit.append("notification_test", results=results)
         return {"results": results}
 
+    async def model_route(self, cid, change):
+        from clytie.config.model_bindings import ROUTES
+
+        route, direction = change.get("route"), change.get("direction")
+        if route not in ROUTES or direction not in ("away", "back"):
+            return
+        base = ROUTES[route][0]
+        backend = change.get("backend")
+        if backend not in (base, base + ":2", base + ":3"):
+            return
+        number = backend.partition(":")[2] or "1"
+        key = f"model_route:{cid}:{route}:{direction}"
+        label = {"chat": "聊天", "attention": "轻量判断", "recollect": "回想"}[route]
+        action = "改用" if direction == "away" else "已回到"
+        body = f"{label}{action}第 {number} 个后端（{change['plugin']}），原因 {change['code']}"
+        async with self._lock:
+            if self.is_muted(key):
+                return
+            now = self.clock.now()
+            previous = self.states.get(key)
+            if (
+                previous
+                and (now - datetime.fromisoformat(previous["at"])).total_seconds() < self.cooldown
+            ):
+                return
+            notice = Notice(
+                level="warn" if direction == "away" else "info",
+                title="Clytie",
+                body=body,
+                dedupe_key=key,
+            )
+            if await self._send(notice):
+                self.states[key] = {"state": "cooldown", "at": now.isoformat()}
+                write(self.path, self.states)
+            else:
+                self.log.warning("model_route.notifier_unavailable", key=key)
+
     async def safety_trip(self, cid, group, count, until):
         from clytie.agent.safety_belt import notice_body, recovery_time
 

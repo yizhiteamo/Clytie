@@ -91,6 +91,7 @@ from .prewrite import Prewrites
 from .proactive_pause import ProactivePause
 from .reply_notices import ReplyNotices
 from .reply_references import parse_reply
+from .routing import Call, Cursor, Routing
 from .safety_belt import SafetyBelt
 from .task_context import TaskHistory
 from .vision import ImageFetcher, detach_media
@@ -151,6 +152,7 @@ class ReplyContext:
     task_history: TaskHistory = field(default_factory=TaskHistory)
     proactive: bool = False
     round_number: int = 1
+    cursor: Cursor = field(default_factory=Cursor)
     request_length: int = 0
     prompt_task_ack: bool = False
     pending_web: dict[int, tuple[list[Slot], bool]] = field(default_factory=dict)
@@ -409,6 +411,7 @@ class Agent:
         )
         self.model = model or self.model_registration.implementation
         self.features = self.model.features()
+        self.routing = Routing(self)
         self.persona = Persona(persona_root, config)
         self.prefix_trace = PrefixTrace(self, persona_root.parent)
         self.appearance = Appearance()
@@ -481,38 +484,44 @@ class Agent:
         *args,
         scene="public_group",
         conversation_id=None,
-        update_health=True,
-        binding=None,
+        route=None,
+        purpose="chat",
     ):
-        from clytie.sdk.types import ModelTurn
+        call = route or Call()
 
-        if method == "generate" and self.model_health == "auth_invalid":
-            return ModelTurn(
-                finish="error",
-                usage={},
-                error={
-                    "code": "auth_invalid",
-                    "message": "",
-                },
+        async def invoke():
+            return await self._invoke_model(
+                method, *args, scene=scene, conversation_id=conversation_id, target=call
             )
+
+        if method == "generate":
+            return await self.routing.run(call, purpose, *args, invoke)
+        call.plugin = self.config["model"]["plugin"]
+        return await invoke()
+
+    async def _invoke_model(self, method, *args, scene, conversation_id, target):
         from clytie.assets.store import model_image_access
+        from clytie.plugin_host.host import PluginFailure
+        from clytie.sdk import PluginUnavailable
+
+        from .routing import error
 
         selected = (
             [p.asset for m in args[0].messages for p in m.parts if p.type == "image" and p.asset]
             if method == "generate"
             else []
         )
-        plugin_id, key = binding or (self.config["model"]["plugin"], "model")
+        plugin_id, key = target.plugin, target.backend
         with model_image_access(
             self.cid,
             plugin_id,
             selected,
             appearance={r.asset.asset_id: r.resolved for r in self.appearance.references},
         ):
-            if binding is None and self.model_registration is None:
-                result = await getattr(self.model, method)(*args)
-            else:
-                result = await self.host.invoke(
+            try:
+                if key == "model" and self.model_registration is None:
+                    return await getattr(self.model, method)(*args)
+                return await self.host.invoke(
                     self.cid,
                     plugin_id,
                     "model",
@@ -522,21 +531,17 @@ class Agent:
                     scene=scene,
                     conversation_id=conversation_id,
                 )
-        if method == "generate":
-            if result.finish in {"stop", "tool_calls"}:
-                self.model_outage.model_succeeded()
-            if update_health:
-                self.observe_model_health(result, plugin_id)
-        return result
+            except (PluginUnavailable, PluginFailure) as exc:
+                if method != "generate" or (
+                    isinstance(exc, PluginFailure)
+                    and len(self.routing.chains[key.partition(":")[0]]) == 1
+                ):
+                    raise
+                return error(exc.code if isinstance(exc, PluginUnavailable) else "unavailable")
 
-    def observe_model_health(self, turn, plugin_id=None):
+    def observe_model_health(self, turn):
         self.model_error_code = turn.error.code if turn.error else None
-        if self.model_error_code == "auth_invalid":
-            if self.model_health != "auth_invalid":
-                self.model_health_plugin = plugin_id or self.config["model"]["plugin"]
-            self.model_health = "auth_invalid"
-        elif self.model_health != "auth_invalid":
-            self.model_health = "ok"
+        self.model_health = "auth_invalid" if self.model_error_code == "auth_invalid" else "ok"
 
     def rebuild_memory(self):
         if getattr(self, "shutting_down", False):
@@ -557,8 +562,7 @@ class Agent:
     async def start(self, *, restore_outage=True):
         from clytie.appearance import AppearanceFiles
 
-        if self.features.agent_type:
-            raise ValueError("unsupported_model_type")
+        self.routing.configure()
         files = AppearanceFiles(self.host.home, self.cid, self.clock)
         self.appearance, self.appearance_warnings = await asyncio.to_thread(load_appearance, files)
         await self.boundary.initialize()
@@ -980,7 +984,7 @@ class Agent:
             else "shutting_down"
             if self.shutting_down
             else "model_auth_invalid"
-            if self.model_health == "auth_invalid"
+            if self.routing.blocked()
             else None
         )
 
@@ -1674,7 +1678,13 @@ class Agent:
             ),
         )
 
-        async def attempt(retry=None):
+        cursor = snapshot.cursor if snapshot else Cursor()
+        can_retry = (
+            purpose == "reply" and record and record.get("requester") and self.model_outage.enabled
+        )
+        delays = iter(self.model_outage.delays() if can_retry else ())
+
+        async def attempt(route, retry=None):
             token.raise_if_cancelled()
             if not prepared and not share_lead:
                 if not await finalization.persist(record_model_call, retry):
@@ -1691,27 +1701,33 @@ class Agent:
                 retry,
                 record_model_call,
                 snapshot,
+                route,
             )
 
-        result = await attempt()
-        if (
-            purpose != "reply"
-            or not record
-            or not record.get("requester")
-            or not self.model_outage.enabled
-        ):
-            return result
-        for ordinal, delay in enumerate(self.model_outage.delays(), start=1):
-            if not ModelUnreachable.matches(result):
-                return result
-            if not await self.model_outage.wait_retry(delay, limit, token):
-                break
-            result = await attempt(
-                dict(attempt=ordinal, error_code=result.error.code, wait_seconds=delay)
+        retry = None
+        ordinal = 0
+        while True:
+            route = Call(
+                plugin=self.config["model"]["plugin"],
+                start=cursor.index,
+                retry_delay=next(delays, None),
             )
-        if ModelUnreachable.matches(result):
-            raise ModelUnreachable()
-        return result
+            turn = await attempt(route, retry)
+            cursor.index = route.index
+            if (
+                not can_retry
+                or not route.network_failed
+                or turn.finish in ("stop", "tool_calls", "cancelled")
+            ):
+                return turn
+            if not route.should_retry or not await self.model_outage.wait_retry(
+                route.retry_delay, limit, token
+            ):
+                raise ModelUnreachable()
+            ordinal += 1
+            retry = dict(
+                attempt=ordinal, error_code=turn.error.code, wait_seconds=route.retry_delay
+            )
 
     async def _model_attempt(
         self,
@@ -1724,6 +1740,7 @@ class Agent:
         retry,
         record_model_call,
         snapshot,
+        route,
     ):
         trace, messages, limit = request.trace_id, request.messages, request.budget.deadline
         share_lead = purpose == "feed_share_lead"
@@ -1739,6 +1756,7 @@ class Agent:
                     "generate",
                     request,
                     child,
+                    route=route,
                     scene=conversation.scene,
                     conversation_id=conversation.conversation_id,
                 )
@@ -1747,7 +1765,12 @@ class Agent:
                 duration_ms = round((self.clock.monotonic() - started) * 1000)
                 if snapshot is not None and not isinstance(conversation, FeedScene):
                     self.prefix_trace.record(
-                        request, conversation, snapshot, result, retry["attempt"] if retry else 0
+                        request,
+                        conversation,
+                        snapshot,
+                        result,
+                        retry["attempt"] if retry else 0,
+                        route.backend,
                     )
 
         task = asyncio.create_task(call())
@@ -1772,7 +1795,8 @@ class Agent:
                 "model.usage",
                 trace_id=trace,
                 purpose=purpose,
-                plugin=self.config["model"]["plugin"],
+                plugin=route.plugin,
+                **route.fields(),
                 input_tokens=result.usage.input_tokens,
                 output_tokens=result.usage.output_tokens,
                 duration_ms=duration_ms,
@@ -1866,7 +1890,6 @@ class Agent:
                 finalization.track(self.track(late()))
                 watched = True
                 raise asyncio.CancelledError
-            self.protection.update(result.quota)
             return result
         finally:
             if not task.done():
@@ -3204,11 +3227,7 @@ class Agent:
 
             await run_sync(self.ledger, audit_pause)
             return ProactiveSubmission(status="paused")
-        if (
-            self.shutting_down
-            or self.kernel.delivery.silenced
-            or self.model_health == "auth_invalid"
-        ):
+        if self.shutting_down or self.kernel.delivery.silenced or self.routing.blocked():
             trace = uuid4().hex
 
             def audit_proactive_drop():

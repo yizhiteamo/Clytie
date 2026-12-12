@@ -34,14 +34,17 @@ class RecollectionModel:
 
     async def generate(self, request, cancel, *, purpose, scene="public_group"):
         agent = self.agent
-        if getattr(agent, "model_health", "unknown") == "auth_invalid":
-            from clytie.sdk.types import ModelTurn
+        from clytie.agent.routing import Call
 
-            return ModelTurn(
-                finish="error", usage={}, error={"code": "model_unavailable", "message": ""}
-            )
-        config = agent.config.get("memory", {}).get("recollect", {})
-        selected = config.get("model")
+        route = Call()
+        if (
+            hasattr(agent, "routing")
+            and agent.routing.chain("recollect") == "model"
+            and agent.routing.blocked()
+        ):
+            from clytie.agent.routing import error
+
+            return error("auth_invalid")
         request = request.model_copy(
             update={
                 "messages": [
@@ -53,29 +56,16 @@ class RecollectionModel:
                 ]
             }
         )
-        if selected is None:
-            result = await agent.model_call("generate", request, cancel)
-        else:
-            reg = next(
-                (
-                    r
-                    for r in agent.host.registrations(agent.cid, "model")
-                    if r.plugin_id == selected["plugin"] and r.key == "recollect_model"
-                ),
-                None,
-            )
-            if reg is None:
-                raise ValueError("recollection model unavailable")
-            result = await agent.host.invoke(
-                agent.cid, reg.plugin_id, "model", reg.key, request, cancel, method="generate"
-            )
-            if result.finish in {"stop", "tool_calls"}:
-                agent.model_outage.model_succeeded()
+        options = (
+            dict(route=route, purpose="recollect", scene=scene) if hasattr(agent, "routing") else {}
+        )
+        result = await agent.model_call("generate", request, cancel, **options)
 
         def audit():
             with agent.ledger.transaction():
                 agent.ledger.audit(
                     "memory.recollect_model",
+                    **route.fields(),
                     purpose=purpose,
                     usage=result.usage.model_dump(
                         mode="json", include={"input_tokens", "output_tokens"}
@@ -88,7 +78,6 @@ class RecollectionModel:
             await operation[0].persist(audit)
         else:
             await run_sync(agent.ledger, audit)
-        agent.protection.update(result.quota)
         return result
 
 

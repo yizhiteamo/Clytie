@@ -79,6 +79,30 @@
                     },
                     "config": {
                       "type": "object"
+                    },
+                    "fallbacks": {
+                      "type": "array",
+                      "maxItems": 2,
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "plugin": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "config": {
+                            "type": "object"
+                          }
+                        },
+                        "patternProperties": {
+                          "^x-": {}
+                        },
+                        "additionalProperties": false,
+                        "required": [
+                          "plugin",
+                          "config"
+                        ]
+                      }
                     }
                   },
                   "patternProperties": {
@@ -131,6 +155,33 @@
         "^x-": {}
       },
       "additionalProperties": false
+    },
+    "model_routing": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cooldown_seconds": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "auth_invalid": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 1800
+            },
+            "quota_exhausted": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 1800
+            },
+            "unavailable": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 300
+            }
+          }
+        }
+      }
     },
     "model_outage": {
       "type": "object",
@@ -263,6 +314,30 @@
         },
         "config": {
           "type": "object"
+        },
+        "fallbacks": {
+          "type": "array",
+          "maxItems": 2,
+          "items": {
+            "type": "object",
+            "properties": {
+              "plugin": {
+                "type": "string",
+                "minLength": 1
+              },
+              "config": {
+                "type": "object"
+              }
+            },
+            "patternProperties": {
+              "^x-": {}
+            },
+            "additionalProperties": false,
+            "required": [
+              "plugin",
+              "config"
+            ]
+          }
         }
       },
       "patternProperties": {
@@ -747,6 +822,30 @@
                     },
                     "config": {
                       "type": "object"
+                    },
+                    "fallbacks": {
+                      "type": "array",
+                      "maxItems": 2,
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "plugin": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "config": {
+                            "type": "object"
+                          }
+                        },
+                        "patternProperties": {
+                          "^x-": {}
+                        },
+                        "additionalProperties": false,
+                        "required": [
+                          "plugin",
+                          "config"
+                        ]
+                      }
                     }
                   },
                   "patternProperties": {

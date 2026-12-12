@@ -196,6 +196,8 @@ def _model_edits(cid, page, raw, edits, manifests, report):
         change = root + "/plugin"
         nested = any(path.startswith(root + "/") for path in edits)
         if root in edits:
+            if (_get(raw, _parts(root), {}) or {}).get("fallbacks"):
+                raise _invalid(cid, root, "fallbacks_readonly")
             if nested or (edits[root] is not None and edits[root] is not RESET):
                 raise APIError("config_not_editable")
             continue
@@ -213,7 +215,9 @@ def _model_edits(cid, page, raw, edits, manifests, report):
         if pid != selected:
             # A new binding never carries private configuration across providers.
             edits.setdefault(change, pid)
-            _set(raw, root, {"plugin": pid, "config": {}}, {})
+            prior = _get(raw, _parts(root), {}) or {}
+            keep = {"fallbacks": prior["fallbacks"]} if "fallbacks" in prior else {}
+            _set(raw, root, {"plugin": pid, "config": {}, **keep}, {})
             values = (
                 settings["model"]
                 if pid == page["chat_plugin"]
@@ -358,6 +362,8 @@ def candidate(api, cid, page, data, *, actor, expected=None):
     changes = []
     groups = {}
     messages = [MODEL_WARNING] if page == "models" else []
+    if page == "models" and any(":" in k for k in report.plugin_configs[cid]):
+        messages.append("后备后端的能力在重启时复核")
     for path in edits:
         old = before.get(path, {})
         new = after.get(path, {})

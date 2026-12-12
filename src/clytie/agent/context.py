@@ -798,6 +798,11 @@ class Context:
             history.append(content)
         history.sort(key=lambda row: row[0].at)
         limits = agent.config.get("context", {})
+        if routing := getattr(agent, "routing", None):
+            limits = {
+                **limits,
+                "max_chars": routing.budget("chat", limits.get("max_chars", 20_000)),
+            }
         memory_query = "\n".join(
             [
                 text_parts(voice.parts(e.event_id, e.message.parts, for_query=True))

@@ -173,7 +173,7 @@ class HeldConversation:
             return "shutting_down"
         if self.agent.kernel.delivery.silenced:
             return "silenced"
-        if self.agent.model_health == "auth_invalid":
+        if self.agent.routing.blocked():
             return "model_auth_invalid"
         if self.agent.boundary.paused(event.message.sender):
             return "boundary_paused"

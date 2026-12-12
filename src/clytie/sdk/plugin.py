@@ -12,7 +12,7 @@ class Plugin(Protocol):
 
 
 class PluginUnavailable(RuntimeError):
-    """结构化启动失败；message 不作为状态或通知内容。"""
+    """结构化不可用原因。模型后端无法运行时可用 unavailable。状态和通知不含 message。"""
 
     def __init__(self, code: str, message: str = ""):
         self.code = code
