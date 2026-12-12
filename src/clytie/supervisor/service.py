@@ -19,6 +19,9 @@ from .notifications import Notifications
 from .settings_channel import respond
 
 FATAL = {
+    "check_required",
+    "unisolated_agent",
+    "unavailable",
     "management_recovery_blocked",
     "config_invalid",
     "migration_blocked",
@@ -487,6 +490,9 @@ class Supervisor:
                 row["restart_reason"] = fatal
                 self.audit.append("blocked", cid, reason=fatal)
                 action = {
+                    "check_required": "先完成模型接入自检再重启伴侣",
+                    "unisolated_agent": "检查模型隔离设置后重启伴侣",
+                    "unavailable": "检查模型运行环境后重启伴侣",
                     "auth_invalid": "重新登录后重启伴侣",
                     "quota_exhausted": "额度恢复后重启伴侣",
                     "config_invalid": "修正配置后重启伴侣",

@@ -254,6 +254,8 @@ class Subprocess(Protocol):
         timeout_s: float,
         env: dict[str, str] | None = None,
         max_output_bytes: int = 10 * 1024 * 1024,
+        input: bytes | None = None,
+        inherit_env: bool = True,
     ) -> ProcessResult: ...
 
 

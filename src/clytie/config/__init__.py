@@ -1096,6 +1096,22 @@ def load_home(
 
         model = data.get("model")
         units = {key: (item, path) for item, key, path in bindings(data)}
+        prefer = _entries(data.get("model_routing")).get("prefer")
+        for i, rule in enumerate(prefer if isinstance(prefer, list) else []):
+            if not isinstance(rule, dict):
+                continue
+            base = ("model_routing", "prefer", i)
+            key = rule.get("backend")
+            if not isinstance(key, str) or key not in units or key.partition(":")[0] != "model":
+                reader.issue(file, base + ("backend",), "chat backend", key)
+            for match_field, allowed in (("scenes", scenes), ("conversations", conversations)):
+                names_to_match = rule.get(match_field)
+                if isinstance(names_to_match, list):
+                    for j, name in enumerate(names_to_match):
+                        if not isinstance(name, str) or name not in allowed:
+                            reader.issue(
+                                file, base + (match_field, j), "declared " + match_field, name
+                            )
         for key, (item, path) in units.items():
             references.append((item.get("plugin"), path, item.get("config"), key))
         channels = data.get("channels")

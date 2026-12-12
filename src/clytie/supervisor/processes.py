@@ -249,7 +249,20 @@ class ProcessBackend:
     def __init__(self, clock):
         self.clock = clock
 
-    async def run(self, args, *, timeout_s, env=None, max_output_bytes=10 * 1024 * 1024):
+    async def run(
+        self,
+        args,
+        *,
+        timeout_s,
+        env=None,
+        max_output_bytes=10 * 1024 * 1024,
+        input=None,
+        inherit_env=True,
+    ):
+        if input is not None and not isinstance(input, bytes):
+            raise TypeError("process input must be bytes")
+        if type(inherit_env) is not bool:
+            raise TypeError("inherit_env must be a boolean")
         return await self.run_in_directory(
             args,
             timeout_s=timeout_s,
@@ -257,11 +270,14 @@ class ProcessBackend:
             max_output_bytes=max_output_bytes,
             cwd=None,
             shell=False,
+            input=input,
+            inherit_env=inherit_env,
         )
 
-    async def run_in_directory(self, args, *, timeout_s, env, max_output_bytes, cwd, shell):
-        from clytie.plugin_host.support import timed
-        from clytie.sdk.types import ProcessResult
+    async def run_in_directory(
+        self, args, *, timeout_s, env, max_output_bytes, cwd, shell, input=None, inherit_env=True
+    ):
+        from clytie.plugin_host.processes import run_once
 
         if not isinstance(args, list) or not args or not all(isinstance(v, str) for v in args):
             raise ValueError("args must be a nonempty string list")
@@ -269,44 +285,13 @@ class ProcessBackend:
             raise ValueError("invalid subprocess budget")
         if shell:
             raise ValueError("subprocess requires an argument list without a shell")
-        kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
-        process = await asyncio.create_subprocess_exec(
-            *args,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env={**os.environ, **(env or {})},
+        return await run_once(
+            args,
+            clock=self.clock,
             cwd=cwd,
-            **kwargs,
+            env=env,
+            inherit_env=inherit_env,
+            input=input,
+            timeout_s=timeout_s,
+            max_output_bytes=max_output_bytes,
         )
-        budget = [max_output_bytes]
-        truncated = [False]
-
-        async def collect(stream):
-            chunks = []
-            while True:
-                data = await stream.read(4096)
-                if not data:
-                    return b"".join(chunks)
-                take = min(budget[0], len(data))
-                chunks.append(data[:take])
-                budget[0] -= take
-                truncated[0] |= take < len(data)
-
-        stdout, stderr = (
-            asyncio.create_task(collect(process.stdout)),
-            asyncio.create_task(collect(process.stderr)),
-        )
-        try:
-            await timed(process.wait(), self.clock, timeout_s)
-            return ProcessResult(
-                returncode=process.returncode,
-                stdout=await stdout,
-                stderr=await stderr,
-                truncated=truncated[0],
-            )
-        finally:
-            if process.returncode is None:
-                process.kill()
-                await process.wait()
-            await asyncio.gather(stdout, stderr, return_exceptions=True)

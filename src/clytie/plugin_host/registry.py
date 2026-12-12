@@ -10,6 +10,7 @@ from typing import Any
 from packaging.specifiers import SpecifierSet
 from pydantic import TypeAdapter
 
+from clytie.sdk import PluginUnavailable
 from clytie.sdk.backup import BackupTicket, BackupView
 from clytie.sdk.behavior import AttentionDirective, BeforeAttentionDirective
 from clytie.sdk.types import (
@@ -107,8 +108,15 @@ def assemble(runtime, *, role=None, primary=True, scope="companion"):
                 raise TypeError("importer detect must be synchronous")
             if point in {"model", "channel"}:
                 cls = ModelFeatures if point == "model" else ChannelFeatures
-                if not isinstance(implementation.features(), cls):
-                    raise TypeError("features must return its SDK type")
+                try:
+                    features = implementation.features()
+                except PluginUnavailable:
+                    # Keep the registration so routing can distinguish primary from fallback.
+                    if point != "model":
+                        raise
+                else:
+                    if not isinstance(features, cls):
+                        raise TypeError("features must return its SDK type")
             if point == "embedder" and implementation.dimension != declaration["dimension"]:
                 raise ValueError("embedder dimension does not match manifest")
             if point == "transcriber":

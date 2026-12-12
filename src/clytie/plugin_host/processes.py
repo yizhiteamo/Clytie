@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -9,6 +10,24 @@ from pathlib import Path
 from clytie.supervisor.processes import Job
 
 from .support import finish_cleanup, timed
+
+_SYSTEM_ENV = frozenset(
+    "PATH PATHEXT SYSTEMROOT WINDIR COMSPEC SYSTEMDRIVE TEMP TMP TMPDIR HOME USERPROFILE LOCALAPPDATA APPDATA PROGRAMDATA PROGRAMFILES PROGRAMFILES(X86) LANG LC_ALL".split()
+)
+
+
+def process_env(inherit, env):
+    if inherit:
+        return {**os.environ, **(env or {})}
+    clean = {}
+    for key, value in os.environ.items():
+        name = key.upper() if os.name == "nt" else key
+        if name in _SYSTEM_ENV or (
+            name.startswith("DOCKER_")
+            and not any(x in name for x in ("AUTH", "PASSWORD", "TOKEN", "SECRET", "API_KEY"))
+        ):
+            clean[key] = value
+    return {**clean, **(env or {})}
 
 
 async def _discard(stream):
@@ -30,7 +49,9 @@ class _Protocol(asyncio.subprocess.SubprocessStreamProtocol):
 
 class ManagedProcess:
     @classmethod
-    async def start(cls, args, *, env, max_line_bytes, cwd, clock, log):
+    async def start(
+        cls, args, *, env, max_line_bytes, cwd, clock, log, inherit_env=True, stderr_reader=_discard
+    ):
         loop = asyncio.get_running_loop()
         protocol = _Protocol(max_line_bytes, loop)
         job = Job()
@@ -58,14 +79,23 @@ class ManagedProcess:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 cwd=cwd,
-                env={**os.environ, **(env or {})},
+                env=process_env(inherit_env, env),
                 **options,
             )
             process = asyncio.subprocess.Process(transport, protocol, loop)
             job.assign(transport.get_extra_info("subprocess"))
             process.stdin.write(b"\0")
             await process.stdin.drain()
-            return cls(process, protocol.exited, job, control_write, max_line_bytes, clock, log)
+            return cls(
+                process,
+                protocol.exited,
+                job,
+                control_write,
+                max_line_bytes,
+                clock,
+                log,
+                stderr_reader,
+            )
         except BaseException:
             job.close()
             if control_write is not None:
@@ -82,11 +112,11 @@ class ManagedProcess:
             if control_read is not None:
                 os.close(control_read)
 
-    def __init__(self, process, exited, job, control, limit, clock, log):
+    def __init__(self, process, exited, job, control, limit, clock, log, stderr_reader):
         self._process, self._exited = process, exited
         self._job, self._control = job, control
         self._limit, self._clock, self._log = limit, clock, log
-        self._stderr = asyncio.create_task(_discard(process.stderr))
+        self._stderr = asyncio.create_task(stderr_reader(process.stderr))
         self._watch = asyncio.create_task(self._watch_exit())
         self._stop_lock = asyncio.Lock()
         self._read_lock = asyncio.Lock()
@@ -106,7 +136,9 @@ class ManagedProcess:
         await self._exited.wait()
         self._process.stdin.close()
         self._end_tree()
-        self._log.info("subprocess.stderr_drained", byte_count=await self._stderr)
+        size = await self._stderr
+        if self._log is not None:
+            self._log.info("subprocess.stderr_drained", byte_count=size)
 
     async def write(self, data):
         if not isinstance(data, bytes):
@@ -194,3 +226,70 @@ class ProcessPool:
             for result in results:
                 if isinstance(result, BaseException):
                     raise result
+
+
+async def run_once(args, *, clock, cwd, env, inherit_env, input, timeout_s, max_output_bytes):
+    """Use the same guarded launch and tree ownership as the long-lived handle."""
+    from clytie.sdk.types import ProcessResult
+
+    # The guard itself starts successfully even if its child cannot be launched.
+    program = args[0]
+    if os.path.dirname(program):
+        program = str(Path(cwd or os.curdir) / program)
+    if not shutil.which(program, path=process_env(inherit_env, env).get("PATH")):
+        raise FileNotFoundError("subprocess executable unavailable")
+    remaining = max_output_bytes
+    truncated = False
+    out, err = bytearray(), bytearray()
+
+    async def collect(stream, dest):
+        nonlocal remaining, truncated
+        while chunk := await stream.read(65_536):
+            take = min(remaining, len(chunk))
+            dest.extend(chunk[:take])
+            remaining -= take
+            truncated |= take < len(chunk)
+        return len(dest)
+
+    async def execute():
+        handle, cancelled = await finish_cleanup(
+            ManagedProcess.start(
+                args,
+                env=env,
+                inherit_env=inherit_env,
+                max_line_bytes=65_536,
+                cwd=cwd,
+                clock=clock,
+                log=None,
+                stderr_reader=lambda stream: collect(stream, err),
+            )
+        )
+        process = handle._process
+        reader = asyncio.create_task(collect(process.stdout, out))
+
+        async def finish():
+            handle._end_tree()
+            await handle._watch
+            await reader
+            await process.wait()
+
+        try:
+            if cancelled:
+                raise asyncio.CancelledError
+            try:
+                if input:
+                    await handle.write(input)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                process.stdin.close()
+            await handle._exited.wait()
+        finally:
+            _, interrupted = await finish_cleanup(finish())
+            if interrupted:
+                raise asyncio.CancelledError
+        return ProcessResult(
+            returncode=handle.returncode, stdout=bytes(out), stderr=bytes(err), truncated=truncated
+        )
+
+    return await timed(execute(), clock, timeout_s, join_cancelled=True)

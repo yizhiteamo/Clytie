@@ -54,7 +54,7 @@ async def finish_cleanup(operation):
     return task.result(), cancelled
 
 
-async def timed(operation, clock, seconds):
+async def timed(operation, clock, seconds, *, join_cancelled=False):
     task = asyncio.ensure_future(operation)
     timer = asyncio.create_task(clock.sleep(seconds))
     try:
@@ -66,6 +66,12 @@ async def timed(operation, clock, seconds):
         if not task.done():
             task.cancel()
             task.add_done_callback(_consume)
+            if join_cancelled:
+                # A one-shot process must be reaped before the plugin removes its files.
+                async def join():
+                    await asyncio.gather(task, return_exceptions=True)
+
+                await finish_cleanup(join())
         timer.cancel()
         await asyncio.gather(timer, return_exceptions=True)
 

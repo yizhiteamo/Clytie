@@ -546,7 +546,7 @@ async def test_route_notice_dedupe_mute_and_no_chat(runtime, tmp_path):
 
 
 def test_sdk_unavailable_contract():
-    assert __version__ == "0.38.0"
+    assert __version__ == "0.39.0"
     assert ModelTurn(usage={}, **failure("unavailable")).error.code == "unavailable"
     assert PluginUnavailable("unavailable").code == "unavailable"
 

@@ -237,6 +237,8 @@ class Companion:
                 thaw(report.instance),
                 self.home / "companions" / self.cid / "persona",
             )
+        except PluginUnavailable as exc:
+            raise StartupBlocked(exc.code) from None
         except OperationBusy:
             raise StartupBlocked("lock_held") from None
         except MemoryStartupError:
@@ -244,7 +246,10 @@ class Companion:
         self.agent.forward_safety_trip = self.forward_safety_trip
         self.agent.forward_model_route = self.forward_model_route
         self.agent.adjust_setting = self.adjust_setting
-        await self.agent.start(restore_outage=False)
+        try:
+            await self.agent.start(restore_outage=False)
+        except PluginUnavailable as exc:
+            raise StartupBlocked(exc.code) from None
         await self.kernel.reactions.restart(interrupted)
         for channel in self.channels.values():
             if self.stop_requested():

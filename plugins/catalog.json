@@ -17,6 +17,24 @@
       "version": "0.2.0"
     },
     {
+      "category": "model",
+      "conflicts": [],
+      "dependencies": {},
+      "id": "cli-model",
+      "name": "命令行模型",
+      "permissions": [
+        "subprocess"
+      ],
+      "release_notes": null,
+      "signature": null,
+      "source": {
+        "kind": "official",
+        "url": null
+      },
+      "summary": "通过隔离的命令行程序调用模型，支持自检、用量和额度读取。",
+      "version": "0.1.0"
+    },
+    {
       "category": "tool",
       "conflicts": [],
       "dependencies": {

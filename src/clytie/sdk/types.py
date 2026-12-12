@@ -652,6 +652,7 @@ class ChannelFeatures(SDKModel):
 
 
 class ModelFeatures(SDKModel):
+    warnings: FrozenList[str] = Field(default_factory=FrozenList)
     supports_tools: bool
     supports_images: bool
     context_chars: int

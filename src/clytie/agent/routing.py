@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 
 from clytie.config.model_bindings import ROUTES, bindings
+from clytie.sdk import PluginUnavailable
 from clytie.sdk.types import ModelTurn
 
 from .model_outage import ModelUnreachable
@@ -41,6 +42,7 @@ class Routing:
         self.chains = {}
         self.cooling = {}
         self.disabled = {}
+        self.warnings = {}
         self.last = {}
         self.changed = {}
         self.budgets = {}
@@ -57,6 +59,7 @@ class Routing:
                 for key, _, _ in entries:
                     self.cooling.pop(key, None)
                     self.disabled.pop(key, None)
+                    self.warnings.pop(key, None)
                 self.last.pop(base, None)
                 self.changed.pop(base, None)
                 self.budgets.pop(base, None)
@@ -69,6 +72,9 @@ class Routing:
 
     def configure(self):
         agent = self.agent
+        self.warnings.clear()
+        self.disabled.clear()
+        self.budgets.clear()
         models = {
             (r.key, r.plugin_id): r.implementation
             for r in agent.host.registrations(agent.cid, "model")
@@ -77,16 +83,30 @@ class Routing:
             first = None
             for key, pid, path in entries:
                 impl = agent.model if key == "model" else models.get((key, pid))
-                features = agent.features if key == "model" else impl.features() if impl else None
+                reason = None
+                try:
+                    features = (
+                        agent.features if key == "model" else impl.features() if impl else None
+                    )
+                except PluginUnavailable as exc:
+                    if key == base:
+                        raise
+                    reason = (
+                        exc.code
+                        if exc.code.isascii() and exc.code.isidentifier() and len(exc.code) <= 64
+                        else "unavailable"
+                    )
+                    features = None
+                if features and features.warnings:
+                    self.warnings[key] = list(features.warnings)
                 if key == base:
                     if features and features.agent_type:
                         raise ValueError("unsupported_model_type")
                     first = features
-                reason = None
                 if not features:
                     if key == base:
                         continue
-                    reason = "unavailable"
+                    reason = reason or "unavailable"
                 elif features.agent_type:
                     reason = "agent_type"
                 elif first:
@@ -148,6 +168,8 @@ class Routing:
                     row.update(status="disabled", reason=self.disabled[key])
                 elif state := self.cooldown(key):
                     row.update(status="cooling", until=state[0].isoformat(), reason=state[1])
+                if key in self.warnings:
+                    row["warnings"] = self.warnings[key]
                 items.append(row)
             result[purpose] = dict(
                 backends=items,
@@ -155,7 +177,20 @@ class Routing:
                 changed_at=self.changed.get(base),
                 context_chars=self.budgets.get(base),
             )
+        if prefer := self.agent.config.get("model_routing", {}).get("prefer"):
+            result["chat"]["prefer"] = prefer
         return result
+
+    def order(self, base, purpose, scene, conversation_id):
+        entries = self.chains[base]
+        if purpose == "chat" and conversation_id is not None:
+            for rule in self.agent.config.get("model_routing", {}).get("prefer", ()):
+                if scene in rule.get("scenes", ()) or conversation_id in rule.get(
+                    "conversations", ()
+                ):
+                    key = rule["backend"]
+                    return sorted(entries, key=lambda row: row[0] != key), True
+        return entries, False
 
     def _success(self, base, call):
         agent = self.agent
@@ -214,10 +249,12 @@ class Routing:
         )
         self.cooling[key] = (min(resets) if resets else now + timedelta(seconds=seconds), code)
 
-    async def run(self, call, purpose, request, token, attempt):
+    async def run(
+        self, call, purpose, request, token, attempt, *, scene=None, conversation_id=None
+    ):
         agent = self.agent
         base = self.chain(purpose)
-        entries = self.chains[base]
+        entries, preferred = self.order(base, purpose, scene, conversation_id)
         turn = None
         pending = []
         for i, (key, pid, _) in enumerate(entries[call.start :], call.start):
@@ -238,7 +275,8 @@ class Routing:
                 return turn
             self._observe(call, turn)
             if turn.finish in ("stop", "tool_calls"):
-                self._success(base, call)
+                if not preferred:
+                    self._success(base, call)
                 return turn
             if turn.finish == "deadline":
                 break
