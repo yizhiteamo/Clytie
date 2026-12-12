@@ -190,7 +190,7 @@ QQ 在协议端掉线后，平台状态是"离线"，不是 `auth_invalid`，原
 ### 5.4 不弹出的提醒种类（B10）
 
 - 全局配置 `notify.mute` 列出不发送的提醒种类。种类是 `dedupe_key` 第一个冒号前的部分，例如 `backup_key`。
-- 可以写的种类：第 5.2 节表中各行、第 5.3 节的 `platform_offline`，以及 `startup_stalled`、`backup_key`、`backup`、`api_unavailable`。写了未知的种类，按配置错误处理。
+- 可以写的种类：第 5.2 节表中各行、第 5.3 节的 `platform_offline`，以及 `startup_stalled`、`backup_key`、`backup`、`api_unavailable`，B23a 起加上 `model_route`（model-backends-spec §9.8）。写了未知的种类，按配置错误处理。
 - `safety_belt` 不能写进来：群聊安全带每次触发都要提示（chat-behavior-spec §4，用户 2026-11-22 确认）。写了按配置错误处理。
 - 静音的种类不发送、不重试，也不计入"未送达"。`status` 照常列出这条问题，并注明"不弹通知"。
 - 用途：备份以后要重构，可能不再默认生成密钥（用户 2026-11-26 说明）。在那之前，实例用这项配置关掉 `backup_key` 的提醒，不用"确认已保管密钥"的命令去消除它。
