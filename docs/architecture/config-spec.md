@@ -53,7 +53,7 @@
 | `id` | 是 | 与目录名一致 |
 | `names` | 是 | `{internal: str, external: {scene: str}?, internal_scenes: [scene]?}`：对内名字、各场景的对外显示名；对内场景默认 `[owner_private]` |
 | `forbidden_names` | 否 | 对外场景中不允许出现的名字（出站检查使用），默认包含 `internal` |
-| `model` | 是 | `{plugin: id, config: {...}}` |
+| `model` | 是 | `{plugin: id, config: {...}}`；B23a 起可加 `fallbacks`（最多 2 项，model-backends-spec §9.1） |
 | `channels` | 是 | `[{plugin: id, account: 账号引用, config: {...}}]` |
 | `persona` | 是 | `{files: {layer: 相对 persona/ 的路径}, scenes: {scene: [layer, ...]}}`；每个已声明的场景都必须有映射 |
 | `permissions` | 是 | `{role: [tool 名称]}`：每种身份能用的能力；`owner` 可以写 `"*"` |
@@ -340,6 +340,8 @@ Issue #41（用户已确认）：conversations 中 channel、kind、platform_id 
 轻量判断的 `attention.judge.persona_chars` 默认 1500，`messages` 默认 20，分别控制场景人设字数和最近记录条数。非负整数可以设为零。`seconds` 默认 20 秒，须为正数，判断同时受批次剩余时间限制。
 
 `attention.judge.model`（U1c，webui-spec §14.3）：与伴侣 `model` 同结构的模型配置，或 `null`（默认，跟随聊天模型）。用于 `purpose = attention` 的全部调用。插件与聊天模型相同时，`config` 只需写不同的字段，其余沿用聊天模型的生效配置。
+
+B23a 起，`attention.judge.model` 和 `recollect.model` 也可以写 `fallbacks`；为 `null` 时使用聊天的整个顺序（model-backends-spec §9.1）。伴侣配置新增 `model_routing.cooldown_seconds`（§9.3）。
 
 单独选择的模型插件必须已启用且实现 `model`。轻量判断和回想使用同一个插件时，各自的绑定配置互相独立。跟随聊天模型时，配置中可以省略该绑定，或显式写 `null`。
 
