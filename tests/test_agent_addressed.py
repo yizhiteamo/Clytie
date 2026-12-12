@@ -71,6 +71,7 @@ async def test_addressed_from_text_mention_and_confirmed_receipt(tmp_path, monke
     await agent.receive(group(agent, reply_to=ref))
     await agent.drain()
     assert seen[-1] == Addressed(reply_to_self=True) and len(channel.sent) == 2
+    assert "看完觉得这次不用说话" not in str(model.requests[-1].messages)
     await agent.receive(event(agent))
     await finish(agent)
     assert len(channel.sent) == 3

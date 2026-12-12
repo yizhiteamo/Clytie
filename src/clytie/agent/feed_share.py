@@ -202,7 +202,8 @@ class FeedShares:
             return "timeout", ""
         if turn.finish != "stop" or turn.tool_calls or turn.error:
             return "error", ""
-        text = (await agent.clean_outbound_text(trace, turn.text or "")).strip()
+        text, _ = await agent.clean_outbound_text(trace, turn.text or "", target.kind)
+        text = text.strip()
         if not text:
             return "empty", ""
         if len(text) > 30:

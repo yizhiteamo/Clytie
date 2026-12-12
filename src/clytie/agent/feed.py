@@ -81,6 +81,8 @@ def audit(ledger, trace, kind, **facts):
 
 
 async def prepare_post(agent, trace, text, assets, token, *, writing_context=None):
+    if not text.strip():
+        raise ValueError("empty_text")
     config = agent.config["feed"]
     delivery = agent.kernel.delivery
     account, visibility = config["account"], config["visibility"]
@@ -105,7 +107,9 @@ async def prepare_post(agent, trace, text, assets, token, *, writing_context=Non
         turn = await agent.generate(trace, messages, [], target, token, rewrite=True)
         if turn.finish != "stop":
             raise ValueError("feed_rewrite_failed")
-        cleaned = await agent.clean_outbound_text(trace, turn.text or "")
+        cleaned, control = await agent.clean_outbound_text(trace, turn.text or "", "feed")
+        if control:
+            raise ValueError("empty_text")
         if not cleaned.strip():
             raise ValueError("feed_rewrite_failed")
         return cleaned.strip()
@@ -154,8 +158,6 @@ async def prepare_post(agent, trace, text, assets, token, *, writing_context=Non
             raise ValueError("outbound_blocked")
         if len(text) > limit:
             raise ValueError("feed_too_long")
-    if not text:
-        raise ValueError("empty_text")
     selected = assets[: features.max_images]
     await agent.kernel.persist(
         trace,
@@ -252,7 +254,7 @@ async def owner_tool(agent, trace, actor, call, images, token):
                 )
                 by_number = {images.numbers[key]: slot.asset for key, slot in images.slots.items()}
                 assets = [by_number[n] for n in numbers]
-            text = await agent.clean_outbound_text(trace, call.arguments["text"])
+            text, _ = await agent.clean_outbound_text(trace, call.arguments["text"], "feed")
             intent = await prepare_post(agent, trace, text, assets, token)
             intent = intent.model_copy(
                 update={"context_images": bool(numbers), "intent_id": intent_id}

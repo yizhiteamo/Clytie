@@ -83,6 +83,7 @@ from .policy import (
     Outbound,
     Protection,
     fast_cancel,
+    is_control_word,
     text_parts,
 )
 from .prefix_trace import PrefixTrace
@@ -1236,6 +1237,8 @@ class Agent:
             async with self._opening_record(event.conversation.conversation_id):
                 return await self._respond(batch, Respond(), paused, False)
         judgment = judgment or batch.get("stale_judgment")
+        if batch.get("stale_judgment") is not None:
+            batch["judged"] = True
         supplied = (event, [e.message for e in batch["events"]])
         origin = []
         if judgment is not None:
@@ -1276,6 +1279,7 @@ class Agent:
                     if batch.get("stale_judgment") is not None:
                         result = batch["stale_judgment"]
                     elif remaining > 0:
+                        batch["judged"] = True
                         result = await self.judgments.decide(
                             event.conversation,
                             tuple(batch["events"]),
@@ -1407,6 +1411,8 @@ class Agent:
                             queued["trace"]
                         )
                     queued["events"].extend(batch["events"])
+                    if batch.get("judged"):
+                        queued["judged"] = True
                     queued["respond"] = opinion if isinstance(opinion, Respond) else None
                     if note := batch.get("catch_up"):
                         prior = queued.get("catch_up")
@@ -1521,6 +1527,7 @@ class Agent:
                 mode=batch["mode"],
                 prepared_round=prepared,
                 respond=batch["respond"],
+                judged=batch.get("judged", False),
                 extra=batch["extra"],
                 catch_up=batch.get("catch_up"),
             )
@@ -2046,6 +2053,7 @@ class Agent:
         proactive=False,
         proactive_tools=False,
         direct=None,
+        judged=False,
         respond=None,
         prepared_round=None,
         catch_up=None,
@@ -2301,33 +2309,19 @@ class Agent:
                             photos,
                             result.first_frames,
                         )
-            writing_feed = isinstance(conversation, FeedScene)
-            if proactive:
-                text = await self.clean_outbound_text(trace, text)
-            if proactive and (
-                (writing_feed and not text.strip()) or (not text and not result_assets)
-            ):
-
-                def audit_proactive_decline():
-                    with self.ledger.transaction():
-                        row = self.ledger.get("record", trace)
-                        if row.get("proactive_result") == "superseded":
-                            return
-                        row["proactive_result"] = "declined"
-                        self.ledger.put("record", trace, row)
-                        self.ledger.audit(
-                            "feed.declined" if writing_feed else "proactive_declined",
-                            trace_id=trace,
-                        )
-
-                await self.kernel.persist(trace, audit_proactive_decline)
-                await self.finish(trace, "ok", [])
-                return
-            if writing_feed:
+            if isinstance(conversation, FeedScene):
+                text, _ = await self.clean_outbound_text(trace, text, "feed")
                 assets = [slot.asset for slot in images.products.values()]
-                intent = await prepare_post(
-                    self, trace, text, assets, token, writing_context=snapshot.source
-                )
+                try:
+                    intent = await prepare_post(
+                        self, trace, text, assets, token, writing_context=snapshot.source
+                    )
+                except ValueError as exc:
+                    if str(exc) != "empty_text":
+                        raise
+                    await self.kernel.persist(trace, self._decline_proactive, trace, True)
+                    await self.finish(trace, "ok", [])
+                    return
                 token.raise_if_cancelled()
                 outcomes = await self.finish(trace, "ok", [intent])
                 if outcomes.get(intent.intent_id) == "sent":
@@ -2345,6 +2339,7 @@ class Agent:
                 proactive=proactive,
                 respond=respond,
                 since=since,
+                judged=judged,
                 reply_refs=snapshot.reply_refs,
             )
             token.raise_if_cancelled()
@@ -2820,16 +2815,37 @@ class Agent:
             **kwargs,
         )
 
-    async def clean_outbound_text(self, trace, text):
+    def _decline_proactive(self, trace, writing_feed):
+        with self.ledger.transaction():
+            row = self.ledger.get("record", trace)
+            if row.get("proactive_result") == "superseded":
+                return
+            row["proactive_result"] = "declined"
+            self.ledger.put("record", trace, row)
+            self.ledger.audit(
+                "feed.declined" if writing_feed else "proactive_declined", trace_id=trace
+            )
+
+    async def clean_outbound_text(self, trace, text, conversation_kind, *, model_text=True):
         cleaned, count = strip_image_placeholders(text)
-        if count:
+        control = model_text and is_control_word(cleaned)
+        if count or control:
 
             def audit():
                 with self.ledger.transaction():
-                    self.ledger.audit("outbound.placeholder_stripped", trace_id=trace, count=count)
+                    if count:
+                        self.ledger.audit(
+                            "outbound.placeholder_stripped", trace_id=trace, count=count
+                        )
+                    if control:
+                        self.ledger.audit(
+                            "outbound.control_word",
+                            trace_id=trace,
+                            conversation_kind=conversation_kind,
+                        )
 
             await self.kernel.persist(trace, audit)
-        return cleaned
+        return (cleaned if cleaned.strip() and not control else ""), control
 
     async def outgoing(
         self,
@@ -2846,6 +2862,7 @@ class Agent:
         fallback=False,
         respond=None,
         since=None,
+        judged=False,
         reply_refs=None,
         task_ack=False,
     ):
@@ -2858,7 +2875,9 @@ class Agent:
                 text, selected = parse_reply(text, focus, refs)
                 if record["task_id"] and events and not task_ack:
                     selected = focus or events[-1].message.ref
-            text = await self.clean_outbound_text(trace, text)
+            text, control = await self.clean_outbound_text(
+                trace, text, conversation.kind, model_text=not fallback
+            )
             interleaved = 0
             if selected:
                 position = await self.kernel.persist(
@@ -2882,9 +2901,9 @@ class Agent:
                 trace_id=trace,
                 form="plain",
             )
-            return await self.host.behavior(self.cid, "after_generation", draft)
+            return await self.host.behavior(self.cid, "after_generation", draft), control
 
-        draft = await shape(text, reply_refs)
+        draft, control = await shape(text, reply_refs)
         hits = await self.outbound.check(
             text_parts(draft.parts), conversation.scene, spoken_names=spoken_names
         )
@@ -2917,7 +2936,7 @@ class Agent:
             try:
                 turn = await self.generate(trace, context, [], conversation, token, rewrite=True)
                 if turn.finish == "stop":
-                    draft = await shape(turn.text or "", rewrite_refs)
+                    draft, control = await shape(turn.text or "", rewrite_refs)
                     hits = await self.outbound.check(
                         text_parts(draft.parts), conversation.scene, spoken_names=spoken_names
                     )
@@ -2945,6 +2964,28 @@ class Agent:
             raise ValueError("outbound_blocked")
         if hits:
             self.log.info("outbound.style", trace_id=trace)
+        if (
+            not text_parts(draft.parts).strip()
+            and not result_assets
+            and not fallback
+            and not task_ack
+        ):
+            if proactive:
+                await self.kernel.persist(trace, self._decline_proactive, trace, False)
+            else:
+
+                def decline():
+                    with self.ledger.transaction():
+                        self.ledger.audit(
+                            "reply.declined",
+                            trace_id=trace,
+                            reason="control_word" if control else "empty",
+                            conversation_kind=conversation.kind,
+                            judged=judged,
+                        )
+
+                await self.kernel.persist(trace, decline)
+            return []
         if since is not None:
             recent = await self.kernel.persist(
                 trace, self.conversation_messages.messages_after, conversation, since

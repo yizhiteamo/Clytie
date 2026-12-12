@@ -207,6 +207,7 @@ async def test_share_lead_controlled_request_and_usage(setup_agent):
     "value,result,chars",
     [
         (" [图片 #5] ", "empty", 0),
+        ("【NO_REPLY】", "empty", 0),
         ("灯" * 31, "too_long", 31),
         ("fictional_internal", "blocked", 18),
         ("虚构禁语", "blocked", 4),
@@ -231,6 +232,9 @@ async def test_share_lead_fallback_and_safe_audit(setup_agent, value, result, ch
     [intent] = channel.sent
     assert text_parts(intent.parts) == "纸灯"
     check_lead(agent, intent.trace_id, result, chars)
+    if value == "【NO_REPLY】":
+        [row] = [r for r in agent.ledger.rows("audit") if r["kind"] == "outbound.control_word"]
+        assert row["conversation_kind"] == "group"
 
 
 @pytest.mark.parametrize("outcome", ["timeout", "silenced", "shutdown_before_send", "owner_absent"])
