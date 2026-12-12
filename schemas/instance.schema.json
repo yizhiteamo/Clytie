@@ -412,6 +412,7 @@
               "blocked",
               "auth_invalid",
               "quota_exhausted",
+              "model_route",
               "stop_killed",
               "platform_offline",
               "startup_stalled",

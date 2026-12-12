@@ -264,23 +264,12 @@ def companion_dependencies(report, companion_id, manifests) -> list[dict[str, st
                 }
             )
 
-    for selected, key, prefix in (
-        (config.get("model"), "model", "/model/config"),
-        (
-            config.get("attention", {}).get("judge", {}).get("model"),
-            "attention_model",
-            "/attention/judge/model/config",
-        ),
-        (
-            config.get("memory", {}).get("recollect", {}).get("model"),
-            "recollect_model",
-            "/memory/recollect/model/config",
-        ),
-    ):
-        if selected:
-            plugin_id = selected["plugin"]
-            role_plugins.add(plugin_id)
-            collect(plugin_id, configurations[key], prefix, key)
+    from .model_bindings import bindings, pointer
+
+    for selected, key, path in bindings(config):
+        plugin_id = selected["plugin"]
+        role_plugins.add(plugin_id)
+        collect(plugin_id, configurations[key], pointer(path) + "/config", key)
     for index, selected in enumerate(config.get("channels", ())):
         plugin_id = selected["plugin"]
         role_plugins.add(plugin_id)

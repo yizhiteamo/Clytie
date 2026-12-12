@@ -348,6 +348,16 @@ class _Reader:
                 except AssetDeclarationError as exc:
                     emit(exc.parts, exc.code, "invalid declaration", code=exc.code)
             for error in errors:
+                # For nullable model objects report the failing field, not the null branch.
+                if (
+                    error.validator == "anyOf"
+                    and isinstance(error.instance, dict)
+                    and "fallbacks" in error.instance
+                    and error.context
+                ):
+                    nested = [e for e in error.context if e.absolute_path != error.absolute_path]
+                    if nested:
+                        error = nested[0]
                 parts = tuple(error.absolute_path)
                 if (
                     len(parts) == 4
@@ -899,6 +909,7 @@ def load_home(
         for section in (
             "names",
             "agent",
+            "model_routing",
             "model_outage",
             "replies",
             "outbound",
@@ -1081,18 +1092,12 @@ def load_home(
                 except ValueError:
                     reader.issue(file, ("task_card", scene), "valid task card template", template)
         references: list[tuple[Any, tuple[Any, ...], Any, str]] = []
+        from .model_bindings import bindings
+
         model = data.get("model")
-        if isinstance(model, dict):
-            references.append((model.get("plugin"), ("model",), model.get("config"), "model"))
-        for position, kind in (
-            (("attention", "judge", "model"), "attention_model"),
-            (("memory", "recollect", "model"), "recollect_model"),
-        ):
-            selected = data
-            for component in position:
-                selected = _entries(selected).get(component)
-            if isinstance(selected, dict):
-                references.append((selected.get("plugin"), position, selected.get("config"), kind))
+        units = {key: (item, path) for item, key, path in bindings(data)}
+        for key, (item, path) in units.items():
+            references.append((item.get("plugin"), path, item.get("config"), key))
         channels = data.get("channels")
         feed = data.get("feed")
         if isinstance(feed, dict):
@@ -1221,13 +1226,15 @@ def load_home(
         }
         model_config = None
         separate_models = {"attention_model": None, "recollect_model": None}
+        separate_models.update({key: None for key in units if ":" in key})
+        validated_models = {}
         channel_configs: dict[int, Any] = {}
         for plugin_id, position, inline, kind in references:
             setting = plugin_settings.get(plugin_id, {}) if isinstance(plugin_id, str) else {}
             if kind != "plugins" and isinstance(setting, dict) and setting.get("enabled") is False:
                 reader.issue(
                     file,
-                    ("plugins", plugin_id, "enabled"),
+                    position + ("plugin",) if ":" in kind else ("plugins", plugin_id, "enabled"),
                     "referenced model/channel must be enabled",
                     False,
                 )
@@ -1271,17 +1278,25 @@ def load_home(
                 overrides.append((companion_config, file, ("plugins", plugin_id, "config")))
             base_merged = deep_merge(defaults, *(layer for layer, _, _ in overrides))
             merged_for_companion[plugin_id] = base_merged
-            if kind in separate_models:
+            if kind in units:
                 if plugin_id not in startup_bindings and _entries(setting).get("enabled") is None:
                     reader.issue(file, position + ("plugin",), "enabled model plugin", plugin_id)
-                if not plugin.get("contributes", {}).get("model"):
+                if (kind != "model" or model.get("fallbacks")) and not plugin.get(
+                    "contributes", {}
+                ).get("model"):
                     reader.issue(file, position + ("plugin",), "plugin implements model", plugin_id)
-                if (
-                    isinstance(model, dict)
-                    and model.get("plugin") == plugin_id
-                    and isinstance(model.get("config"), dict)
-                ):
-                    overrides.append((model["config"], file, ("model", "config")))
+                base, _, index = kind.partition(":")
+                first, first_path = units[base]
+                if first.get("plugin") == plugin_id:
+                    if (
+                        base != "model"
+                        and isinstance(model, dict)
+                        and model.get("plugin") == plugin_id
+                        and isinstance(model.get("config"), dict)
+                    ):
+                        overrides.append((model["config"], file, ("model", "config")))
+                    if index and isinstance(first.get("config"), dict):
+                        overrides.append((first["config"], file, first_path + ("config",)))
             if kind != "plugins" and isinstance(inline, dict):
                 overrides.append((inline, file, position + ("config",)))
             global_origins = []
@@ -1304,6 +1319,12 @@ def load_home(
                 global_origins=global_origins,
                 global_errors=global_errors,
             )
+            if kind in units:
+                from .model_bindings import validate_binding
+
+                validate_binding(
+                    reader, file, position, kind, plugin_id, plugin, merged, validated_models
+                )
             if kind in separate_models:
                 separate_models[kind] = merged
             elif kind == "model":
@@ -1362,6 +1383,9 @@ def load_home(
                     dialogue_notices.append(missing_upload_notice(companion_id, pid))
                 for permission in sorted(pending_permissions(setting, declared)):
                     dialogue_notices.append(permission_notice(companion_id, pid, permission))
+            from .model_bindings import model_routes
+
+            status["model_routes"] = model_routes(configurations[companion_id], enabled_manifests)
             catalog = build_ability_catalog(data, enabled_manifests)
             status["unpublished_private_abilities"] = sorted(catalog.hidden_private)
             status["unusable_private_abilities"] = sorted(

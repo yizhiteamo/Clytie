@@ -201,8 +201,9 @@ def _offline(home, cid, staging, clock, epoch, scope, documents, manifests, chec
     config = yaml.safe_load(documents[f"companions/{cid}/companion.yaml"])
     instance = yaml.safe_load(documents["clytie.local.yaml"])
     expected = set(config.get("plugins", {})) | set(instance.get("plugins", {}))
-    if config.get("model", {}).get("plugin"):
-        expected.add(config["model"]["plugin"])
+    from clytie.config.model_bindings import bindings
+
+    expected.update(b["plugin"] for b, _, _ in bindings(config) if b.get("plugin"))
     expected.update(c["plugin"] for c in config.get("channels", []))
     version_path = contained(home, base / "plugin-versions.json")
     operations = Operations(home, HostLog(), clock)

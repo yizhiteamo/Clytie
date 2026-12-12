@@ -13,9 +13,10 @@ _PRIVATE = re.compile(
 
 
 def bindings(config):
-    yield config.get("model", {})
-    yield config.get("attention", {}).get("judge", {}).get("model") or {}
-    yield config.get("memory", {}).get("recollect", {}).get("model") or {}
+    from .model_bindings import bindings as model_bindings
+
+    for binding, _, _ in model_bindings(config):
+        yield binding
     yield from config.get("channels", ())
 
 

@@ -20,7 +20,7 @@ _BINDINGS = (
 )
 
 
-def models_view(home, cid, *, source=None, running=True, report=None, manifests=None):
+def models_view(home, cid, *, source=None, running=True, report=None, manifests=None, live=None):
     identifier(cid)
     if source is None:
         source = atomic_read(contained(home, home / "companions" / cid / "companion.yaml"))
@@ -36,6 +36,10 @@ def models_view(home, cid, *, source=None, running=True, report=None, manifests=
     instance_plugins = thaw(report.instance.get("plugins", {}))
     chat = config["model"]
     audio = config.get("audio", {}).get("transcriber")
+    from clytie.config.model_bindings import live_routes
+
+    configured_routes = next(x for x in report.companions if x["id"] == cid)["model_routes"]
+    routes = live_routes(configured_routes, live)
     rows = []
     transcribers = []
 
@@ -68,6 +72,8 @@ def models_view(home, cid, *, source=None, running=True, report=None, manifests=
         rows.append(
             dict(
                 kind=kind,
+                fallbacks=routes.get(kind, routes["chat"])["backends"][1:],
+                backend_status=routes.get(kind, routes["chat"])["backends"][0]["status"],
                 purpose=purpose,
                 path=_pointer(path),
                 plugin_id=pid,
@@ -147,4 +153,6 @@ def models_view(home, cid, *, source=None, running=True, report=None, manifests=
             source="companion" if "transcriber" in raw.get("audio", {}) else "default",
         )
     )
+    for row in rows:
+        row.setdefault("fallbacks", [])
     return {"rows": rows, "transcribers": transcribers, "chat_plugin": chat["plugin"]}

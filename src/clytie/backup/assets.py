@@ -58,21 +58,10 @@ def validate_configuration(root, envelope, permissions, credentials, repo_root):
         units = {}
         for pid, value in configs["plugins"].items():
             units["plugins", pid] = (f"/plugins/{pid}/config", value)
-        for selection, unit, prefix in (
-            (config.get("model"), "model", "/model/config"),
-            (
-                config.get("attention", {}).get("judge", {}).get("model"),
-                "attention_model",
-                "/attention/judge/model/config",
-            ),
-            (
-                config.get("memory", {}).get("recollect", {}).get("model"),
-                "recollect_model",
-                "/memory/recollect/model/config",
-            ),
-        ):
-            if selection:
-                units[unit, selection["plugin"]] = (prefix, configs[unit])
+        from clytie.config.model_bindings import bindings, pointer
+
+        for selection, unit, path in bindings(config):
+            units[unit, selection["plugin"]] = (pointer(path) + "/config", configs[unit])
         for index, selection in enumerate(config.get("channels", ())):
             units[f"channel:{index}", selection["plugin"]] = (
                 f"/channels/{index}/config",

@@ -299,16 +299,13 @@ class PluginHost(MigrationMixin):
             for old_key in tuple(self.unit_configs):
                 if old_key[0] == cid:
                     self.unit_configs.pop(old_key)
-            model = config["model"]
-            self.unit_configs[cid, model["plugin"]] = [{"role": "model", "config": result["model"]}]
-            for selection, unit in (
-                (config.get("attention", {}).get("judge", {}).get("model"), "attention_model"),
-                (config.get("memory", {}).get("recollect", {}).get("model"), "recollect_model"),
-            ):
-                if selection:
-                    self.unit_configs.setdefault((cid, selection["plugin"]), []).append(
-                        {"role": "model", "account": unit, "config": result[unit]}
-                    )
+            from clytie.config.model_bindings import bindings
+
+            for selection, unit, _ in bindings(config):
+                account = {} if unit == "model" else {"account": unit}
+                self.unit_configs.setdefault((cid, selection["plugin"]), []).append(
+                    {"role": "model", **account, "config": result[unit]}
+                )
             for index, channel in enumerate(config["channels"]):
                 pid, ref = channel["plugin"], channel["account"]
                 self.unit_configs.setdefault((cid, pid), []).append(
@@ -1249,6 +1246,12 @@ class PluginHost(MigrationMixin):
             if point == "model" and method == "quota":
                 return "unknown"
             if point == "model" and method == "generate":
+                from clytie.sdk import PluginUnavailable
+
+                if isinstance(exc, PluginUnavailable):
+                    return ModelTurn(
+                        finish="error", usage={}, error={"code": exc.code, "message": ""}
+                    )
                 return ModelTurn(finish="error", usage=TokenUsage())
             if (point == "channel" and method in {"send", "react"}) or point == "notifier":
                 intent_id = (

@@ -697,3 +697,8 @@ backup.snapshot 的 capture 不得重入被捕获屏障暂停的本体存储队�
 
 - 配置 Schema 的 `x-ui` 新增键 `model: {purpose}` 和 `suggestions`（webui-spec §14.2）。`model` 只能标在字符串叶子上，不能和 `x-companion` 同标。
 - `suggestions` 最多 20 个字符串，每个最多 64 个字符。它只为页面提供选项，手填值仍按字段原有的 Schema 校验。没有使用新标注的插件可继续运行。决策记录见 ADR 0058。
+
+### SDK 0.38 后端暂时无法运行（B23a，2026-12-12）
+
+- 新增错误码 `unavailable`：后端现在根本无法运行，例如进程启动不了、本机服务没开、隔离检查没通过。可以出现在 `ModelTurn.error.code` 和 `PluginUnavailable(code)` 中。
+- 本体按 model-backends-spec §9.3 换下一个后端并冷却。原有错误码不变，现有插件不需要修改。决策记录见 ADR 0061。

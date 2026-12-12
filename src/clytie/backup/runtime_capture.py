@@ -363,8 +363,9 @@ async def capture_online(companion, work, epoch, *, scope="instance", check=None
         else []
     )
     expected = set(config.get("plugins", {})) | set(instance.get("plugins", {}))
-    if config.get("model", {}).get("plugin"):
-        expected.add(config["model"]["plugin"])
+    from clytie.config.model_bindings import bindings
+
+    expected.update(b["plugin"] for b, _, _ in bindings(config) if b.get("plugin"))
     expected.update(c["plugin"] for c in config.get("channels", []))
     expected.update(pid for owner, pid in host.runtimes if owner == cid)
     version_path = base / "plugin-versions.json"
