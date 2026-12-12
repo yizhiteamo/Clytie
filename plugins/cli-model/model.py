@@ -25,6 +25,7 @@ class Model:
         self.effort = effort
         self.gate = gate
         self.reader = None
+        self.verify = None
         self.image = None
         self.blocked = "check_required"
         self.warning = bool(profile and profile["agent"] and profile["runner"]["kind"] == "direct")
@@ -53,10 +54,6 @@ class Model:
         clock = self.ctx.clock
         if req.budget.deadline <= clock.now():
             return failure("deadline")
-        if self.reader:
-            self.reader.schedule()
-            if low := self.reader.low():
-                return failure("quota_exhausted", low)
         job = asyncio.create_task(self.invoke(req, cancel))
         cancelled = asyncio.create_task(cancel.wait())
         timer = asyncio.create_task(clock.sleep_until(req.budget.deadline))
@@ -73,6 +70,17 @@ class Model:
             await asyncio.gather(job, cancelled, timer, return_exceptions=True)
 
     async def invoke(self, req, cancel):
+        # Verification runs under the same cancellation and deadline as the request.
+        if self.verify is not None:
+            await self.verify()
+            if self.verify is not None:
+                return failure("unavailable")
+        if self.blocked:
+            return failure(self.blocked)
+        if self.reader:
+            self.reader.schedule()
+            if low := self.reader.low():
+                return failure("quota_exhausted", low)
         if self.gate.locked():
             wait = self.profile["wait_seconds"]
             if not wait:

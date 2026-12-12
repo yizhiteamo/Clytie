@@ -67,8 +67,12 @@ def key(name, model):
 
 
 def fingerprint(profile, model, version, image):
+    # Scheduling and subscription limits don't change the wire format or isolation.
+    checked_profile = {
+        k: v for k, v in profile.items() if k not in {"max_concurrent", "wait_seconds", "quota"}
+    }
     encoded = json.dumps(
-        [profile, model, version, image], ensure_ascii=False, sort_keys=True
+        [checked_profile, model, version, image], ensure_ascii=False, sort_keys=True
     ).encode()
     return hashlib.sha256(encoded).hexdigest()
 

@@ -720,3 +720,252 @@ async def test_unbound_status_does_not_launch(tmp_path):
         assert not ctx.subprocess.calls and not ctx.subprocess.handles
     finally:
         await unit.stop()
+
+
+class OfflineDocker:
+    image = "sha256:" + "a" * 64
+
+    def __init__(self):
+        self.ready = False
+        self.probes = self.versions = self.calls = 0
+
+    async def run(self, args, **kwargs):
+        assert args[0] == "docker" and not kwargs["inherit_env"]
+        if args[1] == "image":
+            self.probes += 1
+            if not self.ready:
+                return response("", 1)
+            return response(self.image)
+        assert args[1] == "run" and self.image in args
+        if "--version" in args:
+            self.versions += 1
+            return response("fixture version")
+        self.calls += 1
+        return response("fictional answer")
+
+
+def docker_profile():
+    return {**plain(), "runner": dict(kind="docker", image="fixture")}
+
+
+async def approve(
+    storage, raw, model="sample", version="fixture version", image=OfflineDocker.image
+):
+    resolved = plugin.profiles(dict(profiles=dict(test=raw)))["test"]
+    await storage.set(
+        checks.key("test", model),
+        dict(
+            scope="full",
+            passed=True,
+            fingerprint=checks.fingerprint(resolved, model, version, image),
+        ),
+    )
+
+
+async def environment_status(unit):
+    return (await unit.status({}))["json"]["profiles"]["test"]["environment"]
+
+
+async def test_pending_docker_recollect_falls_back_and_recovers(tmp_path):
+    import shutil
+
+    import yaml
+
+    from clytie.backup.coordination import run_sync
+    from clytie.memory.scheduler import RecollectionModel
+    from clytie.plugin_host.support import FileStorage
+    from clytie.sdk.testing import MockClock
+    from clytie.supervisor.companion import Companion
+
+    home = tmp_path / "home"
+    shutil.copytree(ROOT / "examples/home", home)
+    path = home / "companions/companion_a/companion.yaml"
+    config = yaml.safe_load(path.read_bytes())
+    # Both fake recollection backends are text-only.
+    raw = dict(
+        command=["fake", "{model}"], runner=dict(kind="docker", image="fixture"), context_chars=4096
+    )
+    config["plugins"]["cli-model"] = dict(enabled=True, config=dict(profiles=dict(test=raw)))
+    config.setdefault("memory", {})["recollect"] = dict(
+        enabled=False,
+        model=dict(
+            plugin="cli-model",
+            config=dict(profile="test", model="sample"),
+            fallbacks=[dict(plugin="fake-model", config={})],
+        ),
+    )
+    write_yaml(path, config)
+    report = load_home(home)
+    assert report.valid, report.errors
+    clock = MockClock()
+    companion = Companion(home, "companion_a", clock, repo_root=ROOT)
+    docker = OfflineDocker()
+    companion.host.backends = lambda *args: {"subprocess": docker}
+    storage = FileStorage(companion.host.snapshots.state_path("companion_a", "cli-model"), clock)
+    await approve(storage, raw)
+    try:
+        assert await companion.start()
+        agent = companion.agent
+        unit = companion.host.runtimes["companion_a", "cli-model"].plugin
+        assert await environment_status(unit) == "environment_pending"
+        model = RecollectionModel(agent)
+
+        async def request():
+            return await model.generate(sample_request(clock), CancelToken(), purpose="recollect")
+
+        assert (await request()).finish == "stop"
+        usage = (await run_sync(agent.ledger, lambda: audits(agent, "memory.recollect_model")))[-1]
+        assert usage["backend"] == "recollect_model:2"
+        assert usage["fallback_from"] == [dict(backend="recollect_model", code="unavailable")]
+        assert docker.probes == 1 and docker.calls == 0
+        docker.ready = True
+        clock.advance(299)
+        assert (await request()).finish == "stop"
+        assert docker.probes == 1 and docker.calls == 0
+        clock.advance(1)
+        assert (await request()).text == "fictional answer"
+        assert (await run_sync(agent.ledger, lambda: audits(agent, "memory.recollect_model")))[-1][
+            "backend"
+        ] == "recollect_model"
+        assert await environment_status(unit) == "verified"
+        assert (docker.probes, docker.versions, docker.calls) == (2, 1, 1)
+    finally:
+        await companion.stop()
+
+
+@pytest.mark.parametrize("changed", [False, True])
+async def test_pending_recheck_single_flight_and_mismatch(tmp_path, changed):
+    raw = docker_profile()
+    ctx = ctx_for(tmp_path, profiles={"test": raw}, profile="test", model="sample")
+    docker = ctx.subprocess = OfflineDocker()
+    await approve(ctx.storage, raw)
+    one, two = plugin.Plugin(), plugin.Plugin()
+    await one.start(ctx)
+    await two.start(ctx)
+
+    async def pair():
+        return await asyncio.gather(
+            *(
+                unit.create_model().generate(sample_request(ctx.clock), CancelToken())
+                for unit in (one, two)
+            )
+        )
+
+    try:
+        assert one.backend.features().context_chars == 60_000
+        assert await environment_status(one) == "environment_pending"
+        ctx.clock.advance(300)
+        assert all(t.error.code == "unavailable" for t in await pair())
+        assert docker.probes == 2
+        docker.ready = True
+        if changed:
+            docker.image = "sha256:" + "b" * 64
+        ctx.clock.advance(299)
+        assert all(t.error.code == "unavailable" for t in await pair())
+        assert docker.probes == 2 and docker.calls == 0
+        ctx.clock.advance(1)
+        first = await one.create_model().generate(sample_request(ctx.clock), CancelToken())
+        assert await environment_status(two) == ("check_required" if changed else "verified")
+        second = await two.create_model().generate(sample_request(ctx.clock), CancelToken())
+        turns = (first, second)
+        if changed:
+            assert all(t.error.code == "check_required" for t in turns)
+            assert await environment_status(one) == "check_required"
+            ctx.clock.advance(300)
+            assert all(t.error.code == "check_required" for t in await pair())
+            assert not docker.calls
+        else:
+            assert all(t.finish == "stop" for t in turns)
+            assert await environment_status(one) == "verified"
+            assert docker.calls == 2
+        assert docker.probes == 3 and docker.versions == 1
+    finally:
+        await one.stop()
+        await two.stop()
+
+
+@pytest.mark.parametrize(
+    "prior",
+    [None, dict(scope="full", passed=False), dict(scope="environment_and_bait", passed=True)],
+)
+async def test_offline_without_complete_pass_stays_disabled(tmp_path, prior):
+    ctx = ctx_for(tmp_path, profiles={"test": docker_profile()}, profile="test", model="sample")
+    ctx.subprocess = OfflineDocker()
+    if prior:
+        await ctx.storage.set(checks.key("test", "sample"), dict(prior, fingerprint="fictional"))
+    unit = plugin.Plugin()
+    await unit.start(ctx)
+    try:
+        with pytest.raises(PluginUnavailable) as error:
+            unit.create_model().features()
+        assert error.value.code == "check_required"
+        assert await environment_status(unit) == "check_required"
+        assert ctx.subprocess.calls == 0
+    finally:
+        await unit.stop()
+
+
+async def test_startup_version_timeout_defers_reader(tmp_path):
+    raw = {**docker_profile(), "quota": {"source": "codex_rate_limits"}}
+    ctx = ctx_for(tmp_path, profiles={"test": raw}, profile="test", model="sample")
+    await approve(ctx.storage, raw)
+    entered = asyncio.Event()
+
+    async def stalled(args, **kwargs):
+        if args[1] == "image":
+            return response(OfflineDocker.image)
+        if "--version" in args:
+            entered.set()
+            await asyncio.Event().wait()
+        assert args[1] == "kill"
+        return response("")
+
+    ctx.subprocess.run = stalled
+    unit = plugin.Plugin()
+    start = asyncio.create_task(unit.start(ctx))
+    await entered.wait()
+    ctx.clock.advance(7)
+    await start
+    try:
+        assert unit.backend.features().supports_tools
+        assert await environment_status(unit) == "environment_pending"
+        assert not ctx.subprocess.handles and await unit.backend.quota() == "unknown"
+        assert not list((ctx.storage.path / "exchange").iterdir())
+    finally:
+        await unit.stop()
+
+
+async def test_unisolated_agent_warning_once_per_start(tmp_path):
+    raw = plain(agent=True, allow_unisolated_agent=True, output="jsonl")
+    ctx = ctx_for(tmp_path, profiles={"test": raw}, profile="test", model="sample")
+    await approve(ctx.storage, raw, version="fictional", image=None)
+    for n in (1, 2):
+        first, other = plugin.Plugin(), plugin.Plugin()
+        await first.start(ctx)
+        await other.start(ctx)
+        try:
+            assert list(first.backend.features().warnings) == ["unisolated_agent"]
+            assert ctx.log.entries.count(("warning", "unisolated_agent", {"profile": "test"})) == n
+        finally:
+            await other.stop()
+            await first.stop()
+
+
+@pytest.mark.parametrize(
+    "field,value,stable",
+    [
+        ("max_concurrent", 3, True),
+        ("wait_seconds", 5, True),
+        ("quota", {"source": "codex_rate_limits", "min_remaining_ratio": 0.2}, True),
+        ("command", ["changed"], False),
+        ("errors", [], False),
+        ("runner", {"kind": "docker", "image": "replacement"}, False),
+    ],
+)
+def test_fingerprint_runtime_only_fields(field, value, stable):
+    p = profile()
+
+    def digest(settings):
+        return checks.fingerprint(settings, "sample", "version", "image")
+
+    assert (digest(p) == digest({**p, field: value})) is stable

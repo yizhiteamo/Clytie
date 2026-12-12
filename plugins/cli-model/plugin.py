@@ -13,6 +13,37 @@ from .quota import Reader, history
 from .runner import CheckFailed, clean_stale
 
 
+class Environment:
+    """Share a single version/image lookup per effective profile, never per request."""
+
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        self.retry_at = None
+        self.result = None
+
+    async def read(self, ctx, profile):
+        clock = ctx.clock
+        if self.result is not None or (
+            self.retry_at is not None and clock.monotonic() < self.retry_at
+        ):
+            return self.result
+        self.retry_at = clock.monotonic() + 300
+        # The host gives start() ten seconds including cancellation and cleanup.
+        probe = asyncio.create_task(environment(ctx, profile, {}, startup=True))
+        timer = asyncio.create_task(clock.sleep(6))
+        try:
+            await asyncio.wait([probe, timer], return_when=asyncio.FIRST_COMPLETED)
+            if probe.done():
+                self.result = probe.result()
+        except (CheckFailed, TimeoutError, OSError, ValueError):
+            pass
+        finally:
+            probe.cancel()
+            timer.cancel()
+            await asyncio.gather(probe, timer, return_exceptions=True)
+        return self.result
+
+
 class Plugin:
     # One host-loaded plugin class for all its bindings in this companion.
     shared = {}
@@ -30,8 +61,7 @@ class Plugin:
         name = cfg.get("profile")
         model = cfg.get("model")
         self.shared_key = (ctx.storage.path, name)
-        state = self.shared.setdefault(self.shared_key, {"refs": 0})
-        state["refs"] += 1
+        state = self.shared.setdefault(self.shared_key, {"bindings": set(), "environments": {}})
         p = self.profiles.get(name)
         self.backend = Model(
             ctx,
@@ -41,28 +71,48 @@ class Plugin:
             cfg.get("reasoning_effort"),
             state.setdefault("gate", asyncio.Semaphore(p["max_concurrent"] if p else 1)),
         )
+        state["bindings"].add(self.backend)
         if not p or not model or self.backend.blocked == "unisolated_agent":
-            return
-        try:
-            image, version = await environment(ctx, p, {}, startup=True)
-        except (CheckFailed, TimeoutError, OSError, ValueError):
-            self.backend.blocked = "unavailable"
             return
         saved = await ctx.storage.get(key(name, model))
         if (
             not saved
-            or not saved.get("passed")
+            or saved.get("passed") is not True
             or saved.get("scope") != "full"
-            or saved.get("fingerprint") != fingerprint(p, model, version, image)
+            or not saved.get("fingerprint")
         ):
             return
-        self.backend.image = image
+        # Pin the approval at startup. A later check must not activate a running binding.
+        self.expected = saved["fingerprint"]
+        self.probe = state["environments"].setdefault(fingerprint(p, "", "", None), Environment())
         self.backend.blocked = None
-        if p.get("quota"):
-            if "reader" not in state:
-                state["reader"] = Reader(ctx, name, p, image)
-                await state["reader"].load()
-            self.backend.reader = state["reader"]
+        self.backend.verify = self.verify
+        await self.verify()
+        if self.backend.warning and not self.backend.blocked and not state.get("warned"):
+            ctx.log.warning("unisolated_agent", profile=name)
+            state["warned"] = True
+
+    async def verify(self):
+        backend = self.backend
+        async with self.probe.lock:
+            if backend.verify is None:
+                return
+            result = await self.probe.read(self.ctx, backend.profile)
+            if result is None:
+                return
+            image, version = result
+            if fingerprint(backend.profile, backend.model, version, image) != self.expected:
+                backend.blocked = "check_required"
+            else:
+                backend.image = image
+                if backend.profile.get("quota"):
+                    state = self.shared[self.shared_key]
+                    if "reader" not in state:
+                        reader = Reader(self.ctx, backend.name, backend.profile, image)
+                        await reader.load()
+                        state["reader"] = reader
+                    backend.reader = state["reader"]
+            backend.verify = None
 
     def create_model(self):
         return self.backend
@@ -70,8 +120,8 @@ class Plugin:
     async def stop(self):
         if hasattr(self, "shared_key"):
             state = self.shared[self.shared_key]
-            state["refs"] -= 1
-            if not state["refs"]:
+            state["bindings"].discard(self.backend)
+            if not state["bindings"]:
                 del self.shared[self.shared_key]
                 if "reader" in state:
                     await state["reader"].stop()
@@ -117,7 +167,20 @@ class Plugin:
         for name, profile in self.profiles.items():
             last = await self.ctx.storage.get("checkpoint:" + name)
             snapshots = await history(self.ctx, name)
+            state = self.shared.get((self.ctx.storage.path, name), {})
+            environments = {}
+            for binding in state.get("bindings", ()):
+                if not binding.model:
+                    continue
+                # Another binding of this model may already have verified the shared probe.
+                if binding.verify is not None:
+                    environments.setdefault(binding.model, "environment_pending")
+                else:
+                    environments[binding.model] = binding.blocked or "verified"
             rows[name] = dict(
+                environment=next(iter(environments.values()), "unbound")
+                if len(set(environments.values())) <= 1
+                else environments,
                 quota=thaw(snapshots[-1]) if snapshots else "无",
                 last_error=await self.ctx.storage.get("last_error:" + name),
                 runner=profile["runner"]["kind"],
