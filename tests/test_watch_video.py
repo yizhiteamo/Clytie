@@ -7,13 +7,15 @@ from types import SimpleNamespace
 
 import pytest
 
+from clytie.agent.policy import text_parts
 from clytie.agent.video import WATCH, VideoService
+from clytie.kernel.task_card import render_task_card
 from clytie.sdk import MediaTooLarge, PluginUnavailable, VideoInfo, VideoReading
 from clytie.sdk.types import MediaContent, VideoPart
 
 from .test_agent import event, finish, make_agent
 from .test_agent_materials import context_text, tool_round
-from .test_task_ack import ack_audit
+from .test_task_ack import ack_audit, declare_heavy_echo, tool_turn
 
 PID = "fictional-video"
 TURN = {
@@ -202,6 +204,52 @@ async def test_wait_counts_and_serializes(tmp_path):
     assert s.taken == 1
     assert [(r["trace_id"], r["status"]) for r in audits(a)] == [(first, "ok"), (second, "timeout")]
     await finish(a)
+
+
+@pytest.mark.parametrize(
+    "minutes,statuses",
+    [(120, ["ok"]), (120, ["ok", "ok"]), (0, ["daily_limit"])],
+    ids=["single", "repeated", "daily-limit"],
+)
+async def test_video_only_omits_task_card_but_keeps_reactions(tmp_path, minutes, statuses):
+    turns = []
+    for index in range(len(statuses)):
+        turn = tool_round(WATCH.name, {"number": 1, "question": f"fictional-question-{index}"})
+        turn["tool_calls"][0]["call_id"] = f"watch-{index}"
+        turns.append(turn)
+    final = {"finish": "stop", "text": "fictional result"}
+    a, c, _, _ = await setup(tmp_path, *turns, final, daily_minutes=minutes)
+    try:
+        trace = await a.receive(video(a))
+        await a.drain()
+        assert a.ledger.get("record", trace)["task_id"]
+        assert [r["status"] for r in audits(a)] == statuses
+        assert [text_parts(i.parts) for i in c.sent] == [final["text"]]
+        assert any(i.trace_id == trace for i in c.reacts)
+    finally:
+        await finish(a)
+
+
+@pytest.mark.parametrize(
+    "turns",
+    [(TURN, tool_turn()), (tool_turn(), TURN), (tool_turn(),)],
+    ids=["video-first", "plugin-first", "plugin-only"],
+)
+async def test_heavy_plugin_keeps_task_card_with_or_without_video(tmp_path, turns):
+    final = {"finish": "stop", "text": "fictional result"}
+    a, c, _, _ = await setup(tmp_path, *turns, final)
+    declare_heavy_echo(a)
+    try:
+        trace = await a.receive(video(a) if TURN in turns else event(a))
+        await a.drain()
+        calls = [r["tool"] for r in a.ledger.rows("invocation") if r["trace_id"] == trace]
+        assert calls == [t["tool_calls"][0]["tool"] for t in turns]
+        task_id = a.ledger.get("record", trace)["task_id"]
+        card = render_task_card(a.config, task_id, 0, scene="owner_private")
+        [reply] = c.sent
+        assert [p.text for p in reply.parts] == [final["text"], "\n" + card]
+    finally:
+        await finish(a)
 
 
 @pytest.mark.parametrize("visible", [False, True])

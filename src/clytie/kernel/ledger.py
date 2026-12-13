@@ -750,6 +750,16 @@ class Ledger:
                 )
             return True
 
+    def has_other_tool(self, trace, tool):
+        return (
+            self.db.execute(
+                "SELECT 1 FROM invocation WHERE json_extract(data,'$.trace_id')=? "
+                "AND json_extract(data,'$.tool')<>? LIMIT 1",
+                (trace, tool),
+            ).fetchone()
+            is not None
+        )
+
     def find_invocation(self, key):
         encoded = encode(key)
         return next((r for r in self.rows("invocation") if r["idem_key"] == encoded), None)
