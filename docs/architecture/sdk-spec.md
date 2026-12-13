@@ -717,3 +717,9 @@ backup.snapshot 的 capture 不得重入被捕获屏障暂停的本体存储队�
 - 新扩展点 `video_reader`：`probe(video, *, cancel) -> VideoInfo`、`read(video, *, question, max_seconds, cancel) -> VideoReading`。新类型 `VideoFile`、`VideoInfo`、`VideoReading`。
 - 新权限 `video.upload`，需要确认，只能由实现 `video_reader` 的插件声明。
 - 都是新增，已有插件不用修改。规格见 video-spec 第 12 节，决策记录见 ADR 0063。
+
+### 模型请求的会话信息（B23e，版本号按实现顺序取下一个）
+
+- `ModelRequest` 新增 `session: ModelSession | None = None`。新类型 `ModelSession`：`key: str`（本体按伴侣、会话和用途生成的不透明标识，不含平台号码）、`epoch: str`（可见性版本）、`head_count: int`（`messages` 中前多少条是固定开头）、`stable_count: int`（前多少条是稳定部分，包括固定开头）。
+- 只在聊天用途（回复和主动开口）中由本体填写。和可见性有关的变化发生时，`epoch` 改变；具体列表见 model-backends-spec 第 12.7 节。
+- 不支持会话的模型插件忽略这个字段，行为不变。规格见 model-backends-spec 第 12.7 节，决策记录见 ADR 0064。
