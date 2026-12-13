@@ -161,6 +161,19 @@ def test_validation(changes, path):
             "auth_invalid",
         ),
         ("You’ve hit your usage limit.", "quota_exhausted"),
+        ("You've hit your usage limit.", "cli_failed"),
+        (
+            "Your access token could not be refreshed automatically. Please log out and sign in again.",
+            "cli_failed",
+        ),
+        (
+            "Your access token could not be refreshed. Please log out and sign in again.",
+            "auth_invalid",
+        ),
+        (
+            "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.",
+            "auth_invalid",
+        ),
         ("stream disconnected before completion: example", "transient"),
         ("auth limit", "cli_failed"),
     ],

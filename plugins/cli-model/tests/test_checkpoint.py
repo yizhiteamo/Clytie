@@ -73,6 +73,67 @@ def test_profile_error_paths(update, field):
     assert str(e.value).startswith("profiles.fixture." + field)
 
 
+def feature_output():
+    enabled = checks.codex.KNOWN_ENABLED | checks.codex.ALLOWED_ENABLED.keys()
+    assert set(checks.codex.DISABLED) & enabled == checks.codex.KNOWN_ENABLED
+    assert all(checks.codex.ALLOWED_ENABLED.values())
+    return "\n".join(
+        f"{key} under development {str(key in enabled).lower()}"
+        for key in sorted(set(checks.codex.DISABLED) | enabled)
+    )
+
+
+def test_features_allow_only_documented_switches():
+    report = {}
+    checks.check_switches(feature_output() + "\nfuture_flag experimental false", report)
+    assert report == {"known_enabled": ["daemon_updates", "unified_exec"]}
+    checks.check_switches(
+        feature_output().replace("item_ids under development true", "item_ids removed false"), {}
+    )
+
+
+@pytest.mark.parametrize(
+    "extra,reason",
+    [
+        (
+            "future_tool stable true\nanother_flag under development true",
+            "another_flag, future_tool",
+        ),
+        ("future_tool stable false\nfuture_tool stable true", "future_tool"),
+        ("web_search_request deprecated true", "web_search_request"),
+        ("future_flag experimental unknown", "future_flag"),
+    ],
+)
+def test_features_reject_unknown_enabled_or_ambiguous(extra, reason):
+    report = {}
+    with pytest.raises(runner.CheckFailed, match="^switch_mismatch$"):
+        checks.check_switches(feature_output() + "\n" + extra, report)
+    assert report["reason"] == reason
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "daemon_updates",
+        "unified_exec",
+        "skip_host_skill_discovery",
+        "config_tools",
+        "incremental_exec_tools",
+        "multi_environment_mcp",
+        "image_generation_animation",
+    ],
+)
+def test_features_check_mandatory_state(name):
+    enabled = name in checks.codex.KNOWN_ENABLED or name == "skip_host_skill_discovery"
+    before = f"{name} under development {str(enabled).lower()}"
+    report = {}
+    with pytest.raises(runner.CheckFailed, match="^switch_mismatch$"):
+        checks.check_switches(
+            feature_output().replace(before, f"{name} stable {str(not enabled).lower()}"), report
+        )
+    assert report["reason"] == name
+
+
 def test_bindings_and_expansion(tmp_path):
     with pytest.raises(ValueError, match="profile"):
         config.profiles({"profiles": {"fixture": profile()}, "profile": "absent"})
@@ -167,7 +228,7 @@ class FakeDocker:
             )
         if "features" in args:
             assert "unified_exec" in args and "shell_tool" in args
-            enabled = {"unified_exec", "skip_host_skill_discovery"}
+            enabled = {"unified_exec", "daemon_updates", "skip_host_skill_discovery", "item_ids"}
             if self.case == "extra":
                 enabled.add("shell_tool")
             if self.case == "missing":
@@ -177,7 +238,7 @@ class FakeDocker:
             return response(
                 "\n".join(
                     f"{key} stage {str(key in enabled).lower()}"
-                    for key in [*checks.codex.DISABLED, "skip_host_skill_discovery"]
+                    for key in [*checks.codex.DISABLED, "skip_host_skill_discovery", "item_ids"]
                 )
             )
         if "app-server" in args:
@@ -301,7 +362,9 @@ async def test_checkpoint_isolation_and_cleanup(tmp_path, case, expected, calls)
     assert len(ctx.subprocess.calls) == count
     assert status["json"]["profiles"]["fixture"]["checkpoint"] == saved
     if case not in ("version", "mount"):
-        assert saved["known_enabled"] == ([] if case == "missing" else ["unified_exec"])
+        assert saved["known_enabled"] == (
+            ["daemon_updates"] if case == "missing" else ["daemon_updates", "unified_exec"]
+        )
     if expected == "switch_mismatch":
         assert (
             saved["failed_step"] == 1
