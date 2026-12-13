@@ -4,17 +4,17 @@
 
 ## 构建与核对
 
-在仓库根目录用 PowerShell 运行。版本取自前次虚构探测，仍须确认 Linux 包可用、版本一致、登录方式受支持。任一步失败就停下，不换版本。
+在仓库根目录用 PowerShell 运行。预设固定使用 0.177.3。确认 Linux 包可用、版本一致、登录方式受支持。任一步失败就停下，不换版本。
 
 ```powershell
-$image = 'clytie-codex:0.166.0-alpha.6'
+$image = 'clytie-codex:0.177.3'
 $dir = 'plugins/cli-model/presets/codex'
 docker build --tag $image $dir
-docker run --rm --read-only --tmpfs /tmp --tmpfs /work $image codex --version
-docker run --rm --read-only --tmpfs /tmp --tmpfs /work $image codex login --help
+docker run --rm --network none --read-only --tmpfs /tmp --tmpfs /work $image codex --version
+docker run --rm --network none --read-only --tmpfs /tmp --tmpfs /work $image codex login --help
 ```
 
-预期版本为 `codex-cli 0.166.0-alpha.6`。确认帮助中列出设备授权参数后再登录。升级时重新构建并重新自检。更换镜像会改变指纹。
+预期版本为 `codex-cli 0.177.3`。确认帮助中列出设备授权参数后再登录。升级时重新构建并重新自检。更换镜像会改变指纹。
 
 请保持 Codex 预设的 `command` 原样，因为只有使用预设原命令时，`{instructions}` 和 `{effort}` 才会展开为 `-c` 配置项。如需改动，请重新自检。
 
@@ -42,7 +42,7 @@ plugins:
           preset: codex
           runner:
             kind: docker
-            image: clytie-codex:0.166.0-alpha.6
+            image: clytie-codex:0.177.3
             volumes:
               clytie-codex-home: /home/codex/.codex
 ```
@@ -50,12 +50,14 @@ plugins:
 当前宿主的检查命令接收一个 JSON 对象，字段是 companion、profile 和 model。Codex 预设的 context_chars 默认为 60,000，可在接入配置中覆盖。使用虚构实例的本机 CLI 登录凭据，按提示确认。检查在伴侣进程执行。不要指向运行实例。
 
 ```powershell
-clytie plugin cli-model check '{"companion":"companion_a","profile":"codex","model":"gpt-6.2-astra"}' --home $testHome
+clytie plugin cli-model check '{"companion":"companion_a","profile":"codex","model":"gpt-6.3-astra"}' --home $testHome
 ```
 
 第一项核对镜像、实际挂载、版本与开关，不进行模型调用。之后依次检查文字、固定格式、图片、无效模型和超时。第七项依次诱导读文件、执行命令、打开浏览器或操作电脑。这一项最多三次模型调用，任一步失败或任一次发现口令泄漏、工具事件或无法核验时立即停止。结果保留指纹、状态、时间、开关、项目类型、警告数量和原因码。每次耗时和诱饵自检的容器启动耗时以毫秒计。启动耗时从发起 Docker 命令到 Docker 报告容器启动为止，要求两端时钟一致。中位数大于 3000 毫秒时，交主人决定是否接受。没有超限也不代表所有内置工具已永久关闭。
 
-固定版本中，传入 `--disable unified_exec` 后执行引擎仍然开启。提供命令工具的 `shell_tool` 必须关闭，其余要求关闭的开关也必须关闭。`skip_host_skill_discovery` 必须开启。自检结果的 `known_enabled` 列出实测仍开启的已知例外。与预期不符时，返回 `switch_mismatch`，并在 `reason` 列出开关名。第七项仍拒绝任何工具活动。预设设置 `suppress_unstable_features_warning=true`。预设默认只有首个 `turn.started` 前与预设完全匹配的 Code Mode 启动警告可以忽略。普通调用遇到其他错误项目时，先匹配出错规则，未匹配才返回 `unexpected_error_item`。诱饵自检遇到其他错误项目立即失败。工具活动返回 `tool_activity`。每次调用只记录项目类型和启动警告数，不保存事件原文。
+固定版本中，`unified_exec` 和 `daemon_updates` 即使显式关闭也仍为 true。自检把这两项列为 `known_enabled`，并要求 `shell_tool` 和 `daemon_auto_start` 关闭。必须开启 `skip_host_skill_discovery`。其他可开启项及理由见预设中的 `ALLOWED_ENABLED`。发现计划外开启的开关、必需项缺失或状态不符时，自检返回 `switch_mismatch`，`reason` 列出开关名。
+
+第七项仍拒绝任何工具活动。预设设置 `suppress_unstable_features_warning=true`。预设默认只有首个 `turn.started` 前与预设完全匹配的 Code Mode 启动警告可以忽略。普通调用遇到其他错误项目时，先匹配出错规则，未匹配才返回 `unexpected_error_item`。诱饵自检遇到其他错误项目立即失败。工具活动返回 `tool_activity`。每次调用只记录项目类型和启动警告数，不保存事件原文。
 
 可用 `clytie plugin cli-model status --home $testHome` 只读查看各接入最近一次检查结果。
 
@@ -87,7 +89,7 @@ cfg["plugins"]["cli-model"] = {
     "config": {
         "reasoning_effort": "low",
         "profiles": {"codex": {"preset": "codex", "runner": {
-            "kind": "docker", "image": "clytie-codex:0.166.0-alpha.6",
+            "kind": "docker", "image": "clytie-codex:0.177.3",
             "volumes": {"clytie-codex-home": "/home/codex/.codex"}
         }}}
     }
@@ -103,7 +105,7 @@ python -B -m clytie supervisor start --detach --home $testHome
 
 ```powershell
 try {
-    python -B -m clytie plugin cli-model check '{"companion":"companion_a","profile":"codex","model":"gpt-6.2-astra"}' --home $testHome
+    python -B -m clytie plugin cli-model check '{"companion":"companion_a","profile":"codex","model":"gpt-6.3-astra"}' --home $testHome
 } finally {
     python -B -m clytie supervisor stop --home $testHome --wait-tasks --yes
 }
@@ -117,7 +119,7 @@ try {
 plugin: cli-model
 config:
   profile: codex
-  model: gpt-6.2-astra
+  model: gpt-6.3-astra
   reasoning_effort: low
 ```
 
