@@ -107,6 +107,8 @@ class Ledger:
     def __init__(self, path, companion_id, clock, *, readonly=False, coordination=None):
         self._visible_receipts = {}
         self._receipt_revision = 0
+        # In-memory only. A fresh process cannot reuse the old model sessions.
+        self.on_visibility_change = None
         self.path, self.companion_id, self.clock = path, companion_id, clock
         self.readonly = readonly
         self.coordination = coordination
@@ -228,12 +230,18 @@ class Ledger:
         ).fetchone()[0]
         return dict(inflight_tasks=inflight_tasks, sending=sending, chats=chats, tasks=tasks)
 
+    def invalidate_visibility(self, conversation_id):
+        if self.on_visibility_change:
+            self.on_visibility_change(conversation_id)
+
     def put(self, table, key, value):
         assert table in TABLES
         self.db.execute(
             f'INSERT INTO "{table}" VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data',
             (key, encode(value)),
         )
+        if table == "inbound" and value.get("reason") == "boundary_paused":
+            self.invalidate_visibility(value.get("conversation_id"))
 
     def audit(self, kind, *, trace_id=None, **data):
         self.db.execute(
@@ -1200,6 +1208,7 @@ class Ledger:
                     and event["message"]["parts"] is not None
                 ):
                     event["message"]["parts"] = None
+                    self.invalidate_visibility(event.get("conversation_id"))
                     self.put("inbound", event["event_id"], event)
                     self.db.execute(
                         "DELETE FROM inbound_media WHERE json_extract(data,'$.record_id')=?",
@@ -1210,6 +1219,7 @@ class Ledger:
                 dirty = False
                 if expired(intent["created_at"]) and intent["parts"] is not None:
                     intent["parts"] = None
+                    self.invalidate_visibility(intent.get("conversation_id"))
                     dirty = True
                 if (
                     expired(intent.get("error_written_at"))

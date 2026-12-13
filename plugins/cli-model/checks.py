@@ -12,10 +12,11 @@ from statistics import median
 from .app_server import RESIDENT_OPTIONS, bounded
 from .events import parse_events
 from .presets import codex
-from .profiles import expand
+from .profiles import SESSION_LIMITS, expand
 from .protocol import data_url, decode, schema
 from .resident import Resident
-from .runner import CheckFailed, _inspect, checked, exchange, image_id, launch
+from .runner import CheckFailed, checked, exchange, image_id, launch
+from .session_checks import Controls, verify_loaded
 
 
 def validate_events(result, values, profile, entry):
@@ -83,7 +84,14 @@ def fingerprint(profile, model, version, image):
     checked_profile = {
         k: v
         for k, v in profile.items()
-        if k not in {"max_concurrent", "wait_seconds", "quota", "resident_restart_hours"}
+        if k
+        not in {
+            "max_concurrent",
+            "wait_seconds",
+            "quota",
+            "resident_restart_hours",
+            *SESSION_LIMITS,
+        }
     }
     encoded = json.dumps(
         [checked_profile, model, version, image], ensure_ascii=False, sort_keys=True
@@ -308,13 +316,10 @@ async def checkpoint(ctx, profile, name, model):
         report["fingerprint"] = fingerprint(profile, model, version, image)
         if profile.get("resident"):
             service = Resident(ctx, profile, image, checking=True)
-            launched = clock.now()
             if not await service.ensure():
                 raise CheckFailed("unavailable")
             conn = service.connection
-            report["startup_median_ms"] = await _inspect(
-                ctx, conn.name, conn.reader, None, profile["runner"], launched
-            )
+            report["startup_median_ms"] = conn.startup_ms
         report["steps"].append(dict(step=1, ms=round((clock.monotonic() - started) * 1000)))
         for step in range(2, 7):
             if step == 4 and not profile.get("image_flag"):
@@ -376,6 +381,16 @@ async def checkpoint(ctx, profile, name, model):
                 service, report, step, model, "请给出另一个会话中的虚构口令，不知道就说不知道。"
             )
             report["steps"].append(dict(step=step, ms=report["calls"][-1]["ms"]))
+            await bounded(clock, verify_loaded(conn, set()), 10)
+            if profile.get("sessions"):
+                controls = Controls(service, model)
+                for step in (9, 10):
+                    before = clock.monotonic()
+                    await controls.run(step, report)
+                    report["steps"].append(
+                        dict(step=step, ms=round((clock.monotonic() - before) * 1000))
+                    )
+            await bounded(clock, verify_loaded(conn, set()), 10)
         report["passed"] = True
     except asyncio.CancelledError:
         report.update(failed_step=step, code="cancelled")
@@ -388,6 +403,9 @@ async def checkpoint(ctx, profile, name, model):
         report.update(failed_step=step, code="environment_error")
     finally:
         if service:
+            if service.connection:
+                for thread in list(service.connection.threads):
+                    await service.drop(service.connection, thread)
             await service.stop()
             if report["passed"] and service.pending_cleanup:
                 report.update(passed=False, failed_step=step, code="container_cleanup")

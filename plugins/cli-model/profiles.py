@@ -8,6 +8,12 @@ from .presets import codex
 
 FIELDS = {"{model}", "{effort}", "{instructions}", "{workdir}", "{schema}", "{images}", "{input}"}
 NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
+SESSION_LIMITS = {
+    "session_cap_ratio": (2, 1, 10),
+    "session_max_chars": (150_000, 10_000, 500_000),
+    "session_idle_minutes": (30, 1, 1440),
+    "max_sessions": (20, 1, 100),
+}
 
 
 def validate_selectors(selectors, require):
@@ -110,6 +116,19 @@ def profiles(config):
                 raw.get("resident") and type(hours) is int and 1 <= hours <= 72,
                 "resident_restart_hours",
             )
+        for key, (default, low, high) in SESSION_LIMITS.items():
+            if key in raw:
+                value = raw[key]
+                numeric = type(value) is int or (
+                    key == "session_cap_ratio" and type(value) is float
+                )
+                require(raw.get("resident") and numeric and low <= value <= high, key)
+            if raw.get("resident"):
+                profile.setdefault(key, default)
+        if "sessions" in raw:
+            require(raw.get("resident") and type(raw["sessions"]) is bool, "sessions")
+            if not raw["sessions"]:
+                profile.pop("sessions")  # Preserve approvals for the default mode.
         if raw.get("resident"):
             profile.setdefault("resident_restart_hours", 6)
             require(

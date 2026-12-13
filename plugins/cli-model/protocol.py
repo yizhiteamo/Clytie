@@ -33,7 +33,7 @@ def schema(names):
     return object_schema(result={"anyOf": choices})
 
 
-async def prepare(req, folder, profile, assets, cancel, log):
+async def prepare(req, folder, profile, assets, cancel, log, *, rows=None):
     instructions = []
     lines = []
     images = []
@@ -52,12 +52,19 @@ async def prepare(req, folder, profile, assets, cancel, log):
     if skipped:
         log.info("cli_model.images_omitted", count=skipped)
     first = True
-    for msg in req.messages:
+    for index, msg in enumerate(req.messages):
+        before = len(lines)
+        first_image = len(images)
         cancel.raise_if_cancelled()
-        if first and msg.role == "system":
+        header = first and msg.role == "system" if rows is None else index < req.session.head_count
+        if header:
+            if msg.role != "system":
+                raise CheckFailed("invalid_request")
             if any(p.type != "text" for p in msg.parts):
                 raise CheckFailed("invalid_request")
             instructions.append("".join(p.text for p in msg.parts))
+            if rows is not None:
+                rows.append((instructions[-1], []))
             continue
         first = False
         parts = []
@@ -101,6 +108,8 @@ async def prepare(req, folder, profile, assets, cancel, log):
             + "".join(parts)
         )
         lines.extend("[工具调用] " + dump(call.model_dump(mode="json")) for call in msg.tool_calls)
+        if rows is not None:
+            rows.append(("\n".join(lines[before:]), images[first_image:]))
     if req.tools:
         lines.append("按输出格式给出下一步：回复，或者调用这些工具 " + dump(names))
     if folder is None:

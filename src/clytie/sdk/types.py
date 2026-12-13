@@ -410,12 +410,34 @@ class Budget(SDKModel):
     max_tool_rounds: int = 4
 
 
+class ModelSession(SDKModel):
+    """Opaque conversation and visibility scope, with prefix lengths in messages."""
+
+    key: str = Field(min_length=1)
+    epoch: str = Field(min_length=1)
+    head_count: int = Field(ge=0, strict=True)
+    stable_count: int = Field(ge=0, strict=True)
+
+    @model_validator(mode="after")
+    def check_prefix(self):
+        if self.head_count > self.stable_count:
+            raise ValueError("head_count exceeds stable_count")
+        return self
+
+
 class ModelRequest(SDKModel):
+    session: ModelSession | None = None
     callable_tools: FrozenList[str] | None = None
     messages: FrozenList[ChatMessage] = Field(default_factory=FrozenList)
     tools: FrozenList[ToolSpec] = Field(default_factory=FrozenList)
     budget: Budget
     trace_id: TraceId
+
+    @model_validator(mode="after")
+    def check_session(self):
+        if self.session and self.session.stable_count > len(self.messages):
+            raise ValueError("stable_count exceeds messages")
+        return self
 
 
 class TokenUsage(SDKModel):

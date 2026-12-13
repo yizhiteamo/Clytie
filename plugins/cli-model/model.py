@@ -8,6 +8,7 @@ from clytie.sdk.types import ModelFeatures, ModelTurn
 from .profiles import expand
 from .protocol import decode, prepare
 from .runner import CheckFailed, exchange, launch
+from .sessions import Prompt, Row
 
 
 def failure(code, quota=None):
@@ -111,9 +112,28 @@ class Model:
         stats = dict(mode="resident", item_types=[], startup_warnings=0) if self.resident else {}
         try:
             if self.resident:
-                instructions, text, images, names = await prepare(
-                    req, None, self.profile, self.ctx.assets, cancel, self.ctx.log
-                )
+                rows = [] if req.session and self.profile.get("sessions") else None
+                try:
+                    instructions, text, images, names = await prepare(
+                        req, None, self.profile, self.ctx.assets, cancel, self.ctx.log, rows=rows
+                    )
+                    prompt = (
+                        Prompt(
+                            req,
+                            self.model,
+                            self.effort,
+                            instructions,
+                            [Row(*r) for r in rows],
+                            names,
+                        )
+                        if rows is not None
+                        else None
+                    )
+                except BaseException:
+                    conn = self.resident.connection
+                    if conn and rows is not None:
+                        await conn.sessions.preparation_failed(req.session, stats)
+                    raise
                 turn = await self.resident.call(
                     self.model,
                     self.effort,
@@ -122,6 +142,7 @@ class Model:
                     images,
                     names if req.tools else None,
                     stats,
+                    prompt=prompt,
                     wait=self.profile["wait_seconds"] - (started - queued),
                 )
                 if self.reader and self.reader.latest:

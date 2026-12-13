@@ -14,6 +14,7 @@ from .types import (
     FeedStats,
     ForwardedMessage,
     ForwardPart,
+    ModelSession,
     ProactiveOutcome,
     ProactiveSubmission,
     Transcript,
@@ -23,7 +24,7 @@ from .types import (
 )
 from .video_reader import VideoReader
 
-__version__ = "0.40.0"
+__version__ = "0.41.0"
 __all__ = [
     "BackupEntry",
     "BackupProvider",
@@ -38,6 +39,7 @@ __all__ = [
     "FeedStats",
     "ForwardedMessage",
     "ForwardPart",
+    "ModelSession",
     "Transcriber",
     "AudioTooLong",
     "MediaTooLarge",

@@ -100,11 +100,12 @@ def docker_args(name, folder, runner):
         args.extend(["--mount", f"type=volume,src={volume},dst={target}"])
     if folder is None:
         for directory in RESIDENT_TMPFS:
-            args.extend(["--tmpfs", f"{directory}:rw,mode=1777"])
+            size = 256 if directory == RESIDENT_TMPFS[0] else 64
+            args.extend(["--tmpfs", f"{directory}:rw,mode=1777,size={size}m"])
     return args
 
 
-def verify_mounts(mounts, folder, runner):
+def verify_mounts(mounts, folder, runner, *, sessions=False):
     tmpfs = {"/tmp", "/work"}
     if folder is None:
         tmpfs.update(RESIDENT_TMPFS)
@@ -136,6 +137,8 @@ def verify_mounts(mounts, folder, runner):
             raise CheckFailed("unexpected_mount")
     if not set(expected) <= seen or (folder is not None and "/exchange" not in seen):
         raise CheckFailed("missing_mount")
+    if sessions and not set(RESIDENT_TMPFS) <= seen:
+        raise CheckFailed("missing_mount")
 
 
 async def command(ctx, args, seconds=10, data=None):
@@ -158,7 +161,7 @@ async def image_id(ctx, runner):
     return value
 
 
-async def _inspect(ctx, name, job, folder, runner, started):
+async def _inspect(ctx, name, job, folder, runner, started, *, sessions=False):
     # Inspect the actual container while it is alive. Never request Config.Env.
     limit = ctx.clock.monotonic() + 15
     while not job.done() and ctx.clock.monotonic() < limit:
@@ -169,15 +172,23 @@ async def _inspect(ctx, name, job, folder, runner, started):
                 "container",
                 "inspect",
                 "--format",
-                "{{json .Mounts}}\n{{.State.StartedAt}}",
+                "{{json .Mounts}}\n{{.State.StartedAt}}"
+                + ("\n{{json .HostConfig.Tmpfs}}" if sessions else ""),
                 name,
             ],
             seconds=5,
         )
         if not reply.returncode:
-            data, at = checked(reply).strip().splitlines()
+            data, at, *extra = checked(reply).strip().splitlines()
             if not at.startswith("0001-"):
-                verify_mounts(json.loads(data), folder, runner)
+                mounts = json.loads(data)
+                if sessions:
+                    # Docker may list --tmpfs only in HostConfig.
+                    targets = {m["Destination"] for m in mounts if m.get("Type") == "tmpfs"}
+                    for path in (json.loads(extra[0]) if extra else {}) or {}:
+                        if path not in targets:
+                            mounts.append(dict(Type="tmpfs", Destination=path))
+                verify_mounts(mounts, folder, runner, sessions=sessions)
                 # Docker uses RFC3339 with up to nine fractional digits.
                 at = re.sub(r"(\.\d{6})\d+", r"\1", at).replace("Z", "+00:00")
                 ms = round((datetime.fromisoformat(at) - started).total_seconds() * 1000)

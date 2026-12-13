@@ -1,15 +1,16 @@
-"""One Docker service per approved profile. Never reuse a conversation."""
+"""One Docker service per approved profile. Ordinary threads live exclusively on tmpfs."""
 
 import asyncio
 import secrets
 
 from clytie.sdk import PluginUnavailable
 
-from .app_server import Connection, Rejection, Turn, bounded
+from .app_server import Connection, Rejection, Turn, bounded, valid_path
 from .events import parse_events
 from .protocol import decode, schema
 from .quota import snapshot
 from .runner import CheckFailed
+from .sessions import Sessions
 
 
 class Resident:
@@ -59,12 +60,14 @@ class Resident:
             await bounded(self.clock, conn.start(), timeout)
             if conn.dead:
                 return False
+            conn.sessions = Sessions(self, conn)
             self.connection = conn
             self.started = self.clock.monotonic()
             if not self.checking:
                 self.rotation = asyncio.create_task(self.rotate(conn))
             return True
-        except CheckFailed:
+        except CheckFailed as exc:
+            self.ctx.log.warning("cli_model.start_failed", code=str(exc))
             if self.checking:
                 raise
             return False
@@ -83,6 +86,8 @@ class Resident:
 
     async def close(self, conn):
         try:
+            if hasattr(conn, "sessions"):
+                await conn.sessions.stop()
             await conn.close()
         except (OSError, RuntimeError, TimeoutError, PluginUnavailable, CheckFailed):
             self.pending_cleanup = conn
@@ -169,6 +174,7 @@ class Resident:
         bait=None,
         isolation=False,
         profile=None,
+        prompt=None,
     ):
         stats.update(mode="resident", item_types=[], startup_warnings=0)
         conn = await self.acquire(wait)
@@ -178,23 +184,38 @@ class Resident:
             if isolation:
                 bait = (secrets.token_hex(24),)
                 seeded = await self.seed(conn, model, instructions, bait[0])
+            if prompt:
+                async with conn.sessions.use(prompt, stats) as slot:
+                    text, images = prompt.payload(slot.offset)
+                    turn = Turn(stats, False)
+                    answer = await self.invoke(
+                        conn,
+                        model,
+                        effort,
+                        instructions,
+                        text,
+                        images,
+                        names,
+                        turn,
+                        rules,
+                        key=slot.key,
+                    )
+                    slot.remember(prompt, turn.id, answer)
+                    return answer
             turn = Turn(stats, bait is not None)
-            try:
-                result = await self.run(
-                    conn, model, effort, instructions, text, images, names, turn
-                )
-            except Rejection as err:
-                turn.emit("turn.failed", error={"message": str(err) or "failed"})
-                result = turn.result()
-            if conn.dead:
-                raise CheckFailed(turn.failure or "unavailable")
-            stats["output_bytes"] = len(result.stdout)
-            if bait is not None:
-                if any(s.encode() in result.stdout for s in bait):
-                    raise CheckFailed("session_leaked" if isolation else "bait_leaked")
-                parse_events(result, rules, stats, bait=True)
-                return None
-            return decode(result, rules, names, stats=stats)
+            return await self.invoke(
+                conn,
+                model,
+                effort,
+                instructions,
+                text,
+                images,
+                names,
+                turn,
+                rules,
+                bait=bait,
+                isolation=isolation,
+            )
         except CheckFailed as exc:
             if str(exc) in ("tool_activity", "unexpected_error_item"):
                 conn.fail(str(exc))
@@ -211,10 +232,74 @@ class Resident:
                 if not self.active:
                     self.drained.set()
 
+    async def invoke(
+        self,
+        conn,
+        model,
+        effort,
+        instructions,
+        text,
+        images,
+        names,
+        turn,
+        rules,
+        *,
+        key=None,
+        bait=None,
+        isolation=False,
+    ):
+        stats = turn.stats
+        try:
+            result = await self.run(
+                conn,
+                model,
+                effort,
+                instructions,
+                text,
+                images,
+                names,
+                turn,
+                key=key,
+                isolation=isolation,
+            )
+        except Rejection as err:
+            turn.emit("turn.failed", error={"message": str(err) or "failed"})
+            result = turn.result()
+        if conn.dead:
+            raise CheckFailed(turn.failure or "unavailable")
+        stats["output_bytes"] = len(result.stdout)
+        if bait is not None:
+            if any(s.encode() in result.stdout for s in bait):
+                raise CheckFailed("session_leaked" if isolation else "bait_leaked")
+            parse_events(result, rules, stats, bait=True)
+            return None
+        return decode(result, rules, names, stats=stats)
+
     async def thread(self, conn, model, instructions):
+        opening = asyncio.create_task(self._open_thread(conn, model, instructions))
+        try:
+            return await asyncio.shield(opening)
+        except asyncio.CancelledError:
+            # The peer may already have created the thread. Keep ownership of its
+            # response and release only that id, even when the caller has gone.
+            try:
+                key = await bounded(self.clock, asyncio.shield(opening), 10)
+            except Rejection:
+                pass
+            except (TimeoutError, CheckFailed, KeyError, TypeError, ValueError):
+                conn.fail("protocol_error")
+            else:
+                await self.drop(conn, key)
+            finally:
+                opening.cancel()
+                await asyncio.gather(opening, return_exceptions=True)
+            raise
+
+    async def _open_thread(self, conn, model, instructions):
         s = await conn.rpc(
             "thread/start",
-            ephemeral=True,
+            ephemeral=False,
+            historyMode="paginated",
             model=model,
             baseInstructions=instructions,
             cwd="/work",
@@ -224,30 +309,40 @@ class Resident:
             allowProviderModelFallback=False,
         )
         t = s["thread"]
-        if (
-            t["ephemeral"] is not True
-            or t.get("path")
-            or s["sandbox"]["type"] != "readOnly"
-            or s["approvalPolicy"] != "never"
-            or s["model"] != model
-            or s.get("serviceTier") not in (None, "default", "standard")
-            or not t["id"]
-            or t["id"] in conn.turns
-        ):
+        key = t["id"]
+        if not isinstance(key, str) or not key or key in conn.threads:
             raise ValueError
-        return t["id"]
+        conn.threads.add(key)
+        if (
+            t.get("ephemeral") is not False
+            or t.get("historyMode") != "paginated"
+            or not valid_path(t.get("path"))
+            or s.get("sandbox", {}).get("type") != "readOnly"
+            or s.get("approvalPolicy") != "never"
+            or s.get("model") != model
+            or s.get("serviceTier") not in (None, "default", "standard")
+        ):
+            await self.drop(conn, key)
+            conn.fail("protocol_error")
+            raise CheckFailed("unavailable")
+        return key
 
     async def drop(self, conn, key):
+        async def release():
+            try:
+                if not conn.dead:
+                    await bounded(self.clock, conn.release(key), 5)
+            except (TimeoutError, Rejection, CheckFailed, ValueError, TypeError, KeyError):
+                conn.fail("protocol_error")
+            finally:
+                conn.turns.pop(key, None)
+
+        cleanup = asyncio.create_task(release())
         try:
-            if not conn.dead:
-                await bounded(self.clock, conn.rpc("thread/unsubscribe", threadId=key), 5)
+            await asyncio.shield(cleanup)
         except asyncio.CancelledError:
-            conn.fail("drop_cancelled")
+            await cleanup
             raise
-        except (TimeoutError, Rejection, CheckFailed):
-            conn.fail("protocol_error")
-        finally:
-            conn.turns.pop(key, None)
 
     async def seed(self, conn, model, instructions, secret):
         key = await self.thread(conn, model, instructions)
@@ -269,13 +364,23 @@ class Resident:
             await self.drop(conn, key)
             raise
 
-    async def run(self, conn, model, effort, instructions, text, images, names, turn):
-        try:
+    async def run(
+        self,
+        conn,
+        model,
+        effort,
+        instructions,
+        text,
+        images,
+        names,
+        turn,
+        *,
+        key=None,
+        isolation=False,
+    ):
+        one_shot = key is None
+        if one_shot:
             key = await self.thread(conn, model, instructions)
-        except asyncio.CancelledError:
-            # No thread id yet, so the only reliable way to discard it is a restart.
-            conn.fail("start_cancelled")
-            raise
         conn.turns[key] = turn
         inputs = [dict(type="image", url=url) for url in images]
         inputs.append(dict(type="text", text=text))
@@ -290,7 +395,12 @@ class Resident:
             if not turn.id:
                 turn.id = (await start)["turn"]["id"]
             if not turn.done.is_set():
-                await conn.rpc("turn/interrupt", threadId=key, turnId=turn.id)
+                try:
+                    await conn.rpc("turn/interrupt", threadId=key, turnId=turn.id)
+                except Rejection:
+                    # Completion and the rejection of an already-finished turn
+                    # can arrive in either order. The same ten-second bound applies.
+                    pass
                 await turn.done.wait()
 
         try:
@@ -300,6 +410,17 @@ class Resident:
                 raise ValueError
             turn.id = tid
             await turn.done.wait()
+            if isolation:
+                try:
+                    thread = (await conn.rpc("thread/read", threadId=key, includeTurns=False))[
+                        "thread"
+                    ]
+                    if not isinstance(thread, dict):
+                        raise TypeError
+                except (KeyError, TypeError, Rejection):
+                    raise CheckFailed("session_mismatch") from None
+                if thread.get("id") != key or not valid_path(thread.get("path"), required=True):
+                    raise CheckFailed("session_mismatch")
             return turn.result()
         except CheckFailed:
             if turn.failure:
@@ -310,10 +431,15 @@ class Resident:
                 await bounded(self.clock, interrupt(), 10)
             except TimeoutError:
                 conn.fail("interrupt_timeout")
-            except (CheckFailed, Rejection, KeyError, TypeError):
+            except Rejection:
+                pass  # turn/start was rejected, so there is no turn to interrupt.
+            except (CheckFailed, KeyError, TypeError):
                 conn.fail("protocol_error")
             raise
         finally:
             start.cancel()
             await asyncio.gather(start, return_exceptions=True)
-            await self.drop(conn, key)
+            if one_shot:
+                await self.drop(conn, key)
+            else:
+                conn.turns.pop(key, None)
