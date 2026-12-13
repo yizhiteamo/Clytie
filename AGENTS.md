@@ -172,7 +172,7 @@ Codex 向用户报告进度时固定为四项，每项一两句，总共不超�
 | `docs/architecture/forward-spec.md` | B19 看合并转发和分享卡片：`forward` 消息段（SDK 0.33）、取出转发内容、上下文展开、转发里的图片、分享卡片 |
 | `docs/architecture/video-spec.md` | B25 看视频：探测结论、分层、她怎样判断要不要看、B25a 规格（SDK 0.40、`video_reader`、`core_watch_video`、`video.upload`、`openai-video`）、B25b 链接 |
 | `docs/architecture/model-outage-spec.md` | B21 模型连不上时的回复：同一次回复中重试、`model_unreachable`、断网期间只提示一次、提示自己写或按人设生成、恢复后补回 |
-| `docs/architecture/model-backends-spec.md` | B23 模型后端与命令行入口：用途路由与自动退回、命令行后端 `cli-model`、Codex 预设与 Docker 隔离、试用顺序 |
+| `docs/architecture/model-backends-spec.md` | B23 模型后端与命令行入口：用途路由与自动退回、命令行后端 `cli-model`、Codex 预设与 Docker 隔离、试用顺序；B23c 试用的配置、统计和进入下一步的标准 |
 | `docs/architecture/runtime-services-spec.md` | 阶段二运行时服务：插件凭据、生产 HTTP/WebSocket |
 | `docs/architecture/backup-spec.md` | A4.3 备份与维护：在线快照、保留与容量、副本、恢复切换、旧实例与密钥 |
 | `docs/architecture/api-spec.md` | A4.2 本机 API、登录、审计、CLI、后台运行与插件路由 |
