@@ -161,9 +161,10 @@
 
 ```python
 class VideoFile(SDKModel):
-    path: Path          # 本体给出的只读临时文件
+    path: Path  # 本体给出的只读临时文件
     media_type: str
     size_bytes: int
+
 
 class VideoInfo(SDKModel):
     duration_s: float
@@ -171,12 +172,14 @@ class VideoInfo(SDKModel):
     height: int | None = None
     has_audio: bool | None = None
 
+
 class VideoReading(SDKModel):
-    text: str           # 带时间点的描述，最多 2000 字
-    watched_s: float    # 实际交给模型的时长（截断后的长度）
+    text: str  # 带时间点的描述，最多 2000 字
+    watched_s: float  # 实际交给模型的时长（截断后的长度）
     usage: TokenUsage | None = None
-    rounds: int = 0     # 与服务商往返的次数
-    frames: int = 0     # 发出的画面帧数
+    rounds: int = 0  # 与服务商往返的次数
+    frames: int = 0  # 发出的画面帧数
+
 
 class VideoReader(Protocol):
     async def probe(self, video: VideoFile, *, cancel: CancelToken) -> VideoInfo: ...
