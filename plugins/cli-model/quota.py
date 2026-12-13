@@ -64,6 +64,10 @@ async def query(ctx, profile, image):
             finally:
                 if name:
                     await command(ctx, ["docker", "kill", name])
+    return snapshot(ctx, raw)
+
+
+def snapshot(ctx, raw):
     windows = []
     for key in ("primary", "secondary"):
         value = raw.get(key)
@@ -98,7 +102,8 @@ async def history(ctx, name, *, prune=False):
 
 
 class Reader:
-    def __init__(self, ctx, name, profile, image):
+    def __init__(self, ctx, name, profile, image, resident=None):
+        self.resident = resident
         self.ctx, self.name, self.profile, self.image = ctx, name, profile, image
         self.latest = self.task = self.at = None
 
@@ -120,7 +125,9 @@ class Reader:
     async def refresh(self):
         ctx = self.ctx
         timer = asyncio.create_task(ctx.clock.sleep(20))
-        job = asyncio.create_task(query(ctx, self.profile, self.image))
+        job = asyncio.create_task(
+            self.resident.quota() if self.resident else query(ctx, self.profile, self.image)
+        )
         try:
             await asyncio.wait([job, timer], return_when=asyncio.FIRST_COMPLETED)
             if not job.done():

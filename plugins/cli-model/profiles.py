@@ -96,6 +96,28 @@ def profiles(config):
             )
         runner = profile["runner"]
         kind = runner["kind"]
+        if "resident" in raw:
+            require(
+                type(raw["resident"]) is bool
+                and raw.get("preset") == "codex"
+                and codex.SUPPORTS_RESIDENT
+                and kind == "docker",
+                "resident",
+            )
+        if "resident_restart_hours" in raw:
+            hours = raw["resident_restart_hours"]
+            require(
+                raw.get("resident") and type(hours) is int and 1 <= hours <= 72,
+                "resident_restart_hours",
+            )
+        if raw.get("resident"):
+            profile.setdefault("resident_restart_hours", 6)
+            require(
+                all(t == codex.HOME for t in runner.get("volumes", {}).values()), "runner.volumes"
+            )
+        else:
+            # The absent and explicit false cases retain existing approvals.
+            profile.pop("resident", None)
         if kind == "wrapper":
             require(runner.get("prefix") and runner["prefix"][0].strip(), "runner.prefix")
         if kind == "docker":

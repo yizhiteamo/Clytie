@@ -1,5 +1,10 @@
 # 变更记录
 
+## B23d Codex 常驻服务
+
+- `cli-model` 的 Codex 预设在 Docker 下可选常驻模式。每次调用使用独立临时会话，额度由常驻服务读取。默认仍为每次新建容器。
+- 常驻模式增加串会话自检。状态显示容器运行时长和最近重建原因。
+
 ## B25a 按需看聊天里的视频（SDK 0.40.0）
 
 - 平台可声明 supports_video_fetch，视频段可带 duration_s。新增 video_reader、VideoFile、VideoInfo、VideoReading 和需要确认的 video.upload 权限。

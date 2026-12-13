@@ -1,6 +1,6 @@
 # Codex 命令行接入
 
-完整自检覆盖 7 项，最多 10 次模型调用。仅检查隔离环境和诱饵的早期检查点不作为启用凭据。以下命令仅供主人授权后手动运行。构建、登录和调用都不会自动发生。
+每次新建方式的完整自检覆盖 7 项，常驻方式覆盖 8 项。仅检查隔离环境和诱饵的早期检查点不作为启用凭据。以下命令仅供主人授权后手动运行。构建、登录和调用都不会自动发生。
 
 ## 构建与核对
 
@@ -26,6 +26,16 @@ docker run --rm --network none --read-only --tmpfs /tmp --tmpfs /work $image cod
 docker volume create clytie-codex-home
 docker run --rm -it --read-only --tmpfs /tmp --tmpfs /work --cap-drop ALL --security-opt no-new-privileges --pids-limit 256 --memory 2g --cpus 2 --network bridge --mount type=volume,src=clytie-codex-home,dst=/home/codex/.codex $image codex login --device-auth
 ```
+
+## 常驻方式
+
+默认每次调用新建容器。要让同一个服务处理多次调用，在下方的 `profiles.codex` 中设置 `resident: true`，只支持 Codex 预设和 Docker。切换方式后要重新完整自检。插件启动时合并检查各绑定可见的接入，超过一个常驻接入时，相关后端报告 `multiple_resident`。
+
+常驻服务每次新建临时会话，结束后丢弃。附图通过请求中的 data 地址传入。容器只挂登录卷和内存盘，索引库和日志放在内存盘。服务出错后重建，期间调用等候不超过 `wait_seconds`。服务不可用时由模型路由决定是否退回。状态中的 `uptime_seconds` 和 `last_rebuild_reason` 分别表示运行秒数和最近的重建原因。
+
+常驻接入可设置 `resident_restart_hours`，取 1–72 的整数，默认 6。到期后先等已开始的调用结束，再重建。只改重建间隔无需重新自检。
+
+常驻方式的自检另开一个隔离容器。前七项照常执行，第八项向一个会话注入随机口令，在另一个会话中索要，不能得到。每次新建方式的自检最多调用模型 10 次，常驻方式最多 11 次。
 
 ## 隔离自检
 
