@@ -212,6 +212,8 @@ class FakeDocker:
                 assert args[args.index("exec") :].count("-i") == 2
                 text = "RED AZ\nBLUE BY"
             if self.models == 6:
+                if self.case == "metadata":
+                    return invalid_model_stream()
                 return response(
                     json.dumps(
                         dict(
@@ -225,7 +227,10 @@ class FakeDocker:
                 assert timeout_s == 1
                 raise TimeoutError
             return response(
-                json.dumps(dict(type="item.completed", item=dict(type="agent_message", text=text)))
+                (warning_event() + "\n" if self.case == "metadata" else "")
+                + json.dumps(
+                    dict(type="item.completed", item=dict(type="agent_message", text=text))
+                )
                 + '\n{"type":"turn.completed"}'
             )
         await ready.wait()
@@ -401,6 +406,71 @@ def warning_event(extra=""):
             item=dict(type="error", message=next(iter(checks.codex.STARTUP_WARNINGS)) + extra),
         )
     )
+
+
+def metadata_event():
+    message = "Model metadata for fictional-unknown not found. Defaulting to fallback metadata."
+    return json.dumps(dict(type="item.completed", item=dict(type="error", message=message)))
+
+
+def invalid_model_stream():
+    message = (
+        "The 'fictional-unknown' model is not supported when using Codex with a ChatGPT account."
+    )
+    return response(
+        "\n".join(
+            [
+                warning_event(),
+                metadata_event(),
+                '{"type":"turn.started"}',
+                json.dumps(dict(type="error", message=message)),
+                json.dumps(dict(type="turn.failed", error=dict(message=message))),
+            ]
+        ),
+        code=1,
+    )
+
+
+def test_unexpected_item_message_participates_in_error_rules():
+    p = resolve({**profile(), "errors": [dict(pattern="Model metadata", code="invalid_request")]})
+    with pytest.raises(runner.CheckFailed, match="^invalid_request$"):
+        checks.decode(response(metadata_event()), p)
+
+
+def test_model_rejection_after_metadata_error():
+    p = resolve(profile())
+    result = invalid_model_stream()
+    with pytest.raises(runner.CheckFailed, match="^invalid_request$"):
+        checks.decode(result, p)
+    stats = {}
+    with pytest.raises(runner.CheckFailed, match="^unexpected_error_item$"):
+        checks.validate_events(result, (), p, stats)
+    assert stats == {"item_types": ["error"], "startup_warnings": 1}
+
+
+@pytest.mark.parametrize("with_final", [True, False])
+def test_unmatched_metadata_error_overrides_final_or_exit(with_final):
+    result = event_stream(metadata_event()) if with_final else response(metadata_event(), code=1)
+    with pytest.raises(runner.CheckFailed, match="^unexpected_error_item$"):
+        checks.decode(result, resolve(profile()))
+
+
+async def test_checkpoint_model_rejection_and_call_stats(tmp_path):
+    ctx = FakeContext(root=tmp_path, config={"profiles": {"fixture": profile()}})
+    ctx.subprocess = FakeDocker(ctx, "metadata")
+    report = await checks.checkpoint(ctx, resolve(profile()), "fixture", "fictional")
+    assert report["passed"] and [s["step"] for s in report["steps"]] == list(range(1, 8))
+    assert len(report["calls"]) == 10
+    for entry in report["calls"][:7]:
+        assert set(entry) == {"step", "ms", "item_types", "startup_warnings"}
+        if entry["step"] == 6:  # Timed out before any events were returned.
+            assert entry["item_types"] == [] and entry["startup_warnings"] == 0
+        else:
+            expected = ["error"] if entry["step"] == 5 else ["error", "agent_message"]
+            assert entry["item_types"] == expected and entry["startup_warnings"] == 1
+    saved = json.dumps(await ctx.storage.get("checkpoint:fixture"))
+    for fragment in ("fictional-unknown", "Model metadata", "Code Mode", "RED AZ", "sample"):
+        assert fragment not in saved
 
 
 def event_stream(*prefix):

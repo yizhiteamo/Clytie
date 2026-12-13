@@ -167,7 +167,7 @@ async def exercise(ctx, profile, model, image, report, step):
                 images=images,
             )
             before = ctx.clock.monotonic()
-            entry = {"step": step}
+            entry = {"step": step, "item_types": [], "startup_warnings": 0}
             report["calls"].append(entry)
             try:
                 result, _ = await launch(
@@ -182,7 +182,7 @@ async def exercise(ctx, profile, model, image, report, step):
                     }
                 else:
                     profile_for_check = profile
-                return decode(result, profile_for_check, names)
+                return decode(result, profile_for_check, names, stats=entry)
             finally:
                 entry["ms"] = round((ctx.clock.monotonic() - before) * 1000)
 

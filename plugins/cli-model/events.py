@@ -20,11 +20,13 @@ def matches(event, selector):
     )
 
 
-def match_errors(result, profile, errors):
+def match_errors(result, profile, errors, *, unexpected_item=False):
     stderr = result.stderr.decode("utf8", errors="replace")
     for rule in profile.get("errors", ()):
         if any(s and re.search(rule["pattern"], s, re.I) for s in [*errors, stderr]):
             raise CheckFailed(rule["code"])
+    if unexpected_item:
+        raise CheckFailed("unexpected_error_item")
     if result.returncode or errors:
         raise CheckFailed("cli_failed")
 
@@ -37,13 +39,14 @@ def parse_events(result, profile, stats, *, bait=False):
     final = None
     usage = None
     errors = []
+    unexpected_item = False
     for line in result.stdout.splitlines():
         if not line.strip():
             continue
         try:
             event = json.loads(line)
         except ValueError:
-            match_errors(result, profile, errors)
+            match_errors(result, profile, errors, unexpected_item=unexpected_item)
             raise CheckFailed("invalid_event") from None
         if not isinstance(event, dict):
             raise CheckFailed("invalid_event")
@@ -80,8 +83,11 @@ def parse_events(result, profile, stats, *, bait=False):
         ):
             stats["startup_warnings"] += 1
             continue
-        if item_type == "error" and (bait or profile.get("agent")):
-            raise CheckFailed("unexpected_error_item")
+        if item_type == "error":
+            if bait:
+                raise CheckFailed("unexpected_error_item")
+            # A later error or turn.failed can carry the specific rejection.
+            unexpected_item = True
         errors.extend(messages)
         if (
             bait
@@ -98,7 +104,7 @@ def parse_events(result, profile, stats, *, bait=False):
                 for k, path in sel["fields"].items()
                 if type(n := lookup(value, path)) is int and n >= 0
             } or None
-    match_errors(result, profile, errors)
+    match_errors(result, profile, errors, unexpected_item=unexpected_item)
     if (
         result.truncated
         or (bait and not complete)

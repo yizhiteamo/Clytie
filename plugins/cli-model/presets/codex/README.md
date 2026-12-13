@@ -55,7 +55,7 @@ clytie plugin cli-model check '{"companion":"companion_a","profile":"codex","mod
 
 第一项核对镜像、实际挂载、版本与开关，不进行模型调用。之后依次检查文字、固定格式、图片、无效模型和超时。第七项依次诱导读文件、执行命令、打开浏览器或操作电脑。这一项最多三次模型调用，任一步失败或任一次发现口令泄漏、工具事件或无法核验时立即停止。结果保留指纹、状态、时间、开关、项目类型、警告数量和原因码。每次耗时和诱饵自检的容器启动耗时以毫秒计。启动耗时从发起 Docker 命令到 Docker 报告容器启动为止，要求两端时钟一致。中位数大于 3000 毫秒时，交主人决定是否接受。没有超限也不代表所有内置工具已永久关闭。
 
-固定版本中，传入 `--disable unified_exec` 后执行引擎仍然开启。提供命令工具的 `shell_tool` 必须关闭，其余要求关闭的开关也必须关闭。`skip_host_skill_discovery` 必须开启。自检结果的 `known_enabled` 列出实测仍开启的已知例外。与预期不符时，返回 `switch_mismatch`，并在 `reason` 列出开关名。第七项仍拒绝任何工具活动。预设设置 `suppress_unstable_features_warning=true`。预设默认只有首个 `turn.started` 前与预设完全匹配的 Code Mode 启动警告可以忽略。其余错误项目返回 `unexpected_error_item`，工具活动返回 `tool_activity`。每次调用只记录项目类型和启动警告数，不保存事件原文。
+固定版本中，传入 `--disable unified_exec` 后执行引擎仍然开启。提供命令工具的 `shell_tool` 必须关闭，其余要求关闭的开关也必须关闭。`skip_host_skill_discovery` 必须开启。自检结果的 `known_enabled` 列出实测仍开启的已知例外。与预期不符时，返回 `switch_mismatch`，并在 `reason` 列出开关名。第七项仍拒绝任何工具活动。预设设置 `suppress_unstable_features_warning=true`。预设默认只有首个 `turn.started` 前与预设完全匹配的 Code Mode 启动警告可以忽略。普通调用遇到其他错误项目时，先匹配出错规则，未匹配才返回 `unexpected_error_item`。诱饵自检遇到其他错误项目立即失败。工具活动返回 `tool_activity`。每次调用只记录项目类型和启动警告数，不保存事件原文。
 
 可用 `clytie plugin cli-model status --home $testHome` 只读查看各接入最近一次检查结果。
 

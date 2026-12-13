@@ -110,13 +110,13 @@ def reject_constant(value):
     raise ValueError("not JSON")
 
 
-def decode(result, profile, names=None):
+def decode(result, profile, names=None, *, stats=None):
     try:
         if profile["output"] == "text":
             match_errors(result, profile, [])
             text, usage = result.stdout.decode(), None
         else:
-            text, usage = parse_events(result, profile, {})
+            text, usage = parse_events(result, profile, stats if stats is not None else {})
         if result.truncated or not text.strip():
             raise ValueError
         if names is not None:
