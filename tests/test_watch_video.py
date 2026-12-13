@@ -79,6 +79,7 @@ async def setup(tmp_path, *turns, duration=80, deadline=600, visible=True, **con
             return await original(cid, pid, point, key, *args, **options)
         assert point == key == "video_reader"
         file, token, *rest = args
+        assert file.path.parent == a.host.home / "run" / "tmp" / "video" / cid
         assert (
             file.path.read_bytes() == b"fictional" and not file.path.stat().st_mode & stat.S_IWUSR
         )
@@ -328,14 +329,18 @@ async def test_disabled_unavailable_and_out_of_window(tmp_path):
     await a.receive(video(a))
     await a.drain()
     assert "[视频]" in context_text(m.requests[-1]) and WATCH not in m.requests[-1].tools
-    folder = a.video.folder
+    folder = a.host.home / "run" / "tmp" / "video" / a.cid
     folder.mkdir(parents=True, exist_ok=True)
     stale = folder / ("a" * 32 + ".video")
     stale.write_bytes(b"fictional")
     keep = folder / "other"
     keep.write_bytes(b"keep")
+    old = a.host.home / "tmp" / "video" / a.cid / stale.name
+    old.parent.mkdir(parents=True, exist_ok=True)
+    old.write_bytes(b"fictional")
     VideoService(a)
     assert not stale.exists() and keep.exists()
+    assert old.read_bytes() == b"fictional"
     await finish(a)
 
 

@@ -7,7 +7,7 @@ import stat
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from clytie.plugin_host.material_images import tool_deadline
-from clytie.plugin_host.snapshots import contained
+from clytie.plugin_host.snapshots import contained, identifier
 from clytie.sdk import MediaTooLarge, PluginUnavailable
 from clytie.sdk.types import Denial, Invocation, Material, Plan, ToolResult, ToolSpec, VideoFile
 
@@ -99,7 +99,8 @@ class VideoService:
         self.lock = asyncio.Lock()
         self.config = agent.config.get("video", {})
         self.reader = self.config.get("reader")
-        self.folder = contained(agent.host.home, agent.host.home / "tmp" / "video" / agent.cid)
+        home = agent.host.home
+        self.folder = contained(home, home / "run" / "tmp" / "video" / identifier(agent.cid))
         if self.folder.is_dir():
             for path in self.folder.iterdir():
                 if re.fullmatch(r"[a-f0-9]{32}\.video", path.name):

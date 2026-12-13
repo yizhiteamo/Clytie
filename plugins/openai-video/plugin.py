@@ -329,14 +329,15 @@ class Plugin:
                         )
                         frames += count
                         last = frames >= MAX_FRAMES or result == LIMIT
-                    items.append(
-                        {
-                            "type": call["type"] + "_output",
-                            "execution": "client",
-                            "call_id": call["call_id"],
-                            "output": result,
-                        }
-                    )
+                    response_item = {
+                        "type": call["type"] + "_output",
+                        "execution": "client",
+                        "call_id": call["call_id"],
+                        "output": result,
+                    }
+                    if call["type"] == "video_read_call":
+                        response_item["status"] = "completed"
+                    items.append(response_item)
         except Exception as exc:
             if isinstance(exc, ValueError) and str(exc) == "unreadable":
                 raise

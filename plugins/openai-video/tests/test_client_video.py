@@ -105,12 +105,15 @@ async def test_client_metadata_frames_audio_and_usage(tmp_path):
     assert first["tools"] == [{"type": "video_read", "execution": "client"}]
     assert first["input"][0]["content"][1]["type"] == "input_video_reference"
     assert second["input"][1] == reasoning
+    assert second["input"][-1]["type"] == "video_metadata_call_output"
+    assert "status" not in second["input"][-1]
     assert second["input"][-1]["output"] == dict(
         duration_seconds=3, width=800, height=600, source_fps=30, has_audio=True
     )
     assert last["input"][: len(second["input"])] == second["input"]
     media = last["input"][-1]
     assert media["type"] == "video_read_call_output" and media["execution"] == "client"
+    assert media["status"] == "completed"
     assert [x["timestamp_seconds"] for x in media["output"]["frames"]] == [1, 1.5, 2, 2.5]
     assert media["output"]["frames"][0]["image_url"].startswith("data:image/jpeg;base64,")
     assert media["output"]["audio"]["start_seconds"] == 1 and media["output"]["audio"][
