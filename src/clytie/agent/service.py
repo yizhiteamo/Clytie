@@ -3082,7 +3082,17 @@ class Agent:
             for assets in result_assets:
                 for parts in asset_part_groups(assets, features):
                     intents.append(self.intent(record, parts, kind=kind))
-        if record["task_id"] and intents and not proactive and not task_ack:
+        # record.tool 只记下首次升级为任务的工具；看视频后还可能调用其他能力。
+        if (
+            record["task_id"]
+            and intents
+            and not proactive
+            and not task_ack
+            and (
+                record["tool"] != WATCH.name
+                or await self.kernel.persist(trace, self.ledger.has_other_tool, trace, WATCH.name)
+            )
+        ):
             start = (
                 record.get("execution_started_at")
                 or record.get("started_at")
