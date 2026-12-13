@@ -15,7 +15,7 @@ class Channel(Protocol):
 
     async fetch_media(part: MediaPart, cancel) -> MediaContent 可取回媒体内容。
     supports_media_fetch 表示支持取图，supports_audio_fetch 表示支持取语音。
-    取语音时传入关键字 max_bytes，超过上限时抛 MediaTooLarge。
+    supports_video_fetch 表示支持按需取视频。取语音或视频时传入关键字 max_bytes，超过上限时抛 MediaTooLarge。
     supports_history 为真时，另提供 async history(conversation_id, *, after, limit, cancel)
     返回按发送时间排列的 EventEnvelope 列表。以上方法均为可选扩展。
     """

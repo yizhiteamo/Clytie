@@ -22,6 +22,8 @@ SELECTIONS = {
     "/attention/judge/model": "attention_model",
     "/memory/recollect/model": "recollect_model",
 }
+VIDEO_READER = "/video/reader"
+DAILY_MINUTES = "/video/daily_minutes"
 TRANSCRIBER = "/audio/transcriber"
 REPLY_DEFAULTS = {
     "/replies/source": "custom",
@@ -126,7 +128,7 @@ def _simple(value, source):
 
 def _index(page, config):
     fields = {}
-    for row in [*page["rows"], *page["transcribers"]]:
+    for row in [*page["rows"], *page["transcribers"], *page["video_readers"]]:
         for field in row.get("fields", []):
             fields[field["path"]] = field
     for selector in SELECTIONS:
@@ -134,6 +136,11 @@ def _index(page, config):
         pid = raw.get("plugin") if isinstance(raw, dict) else None
         fields[selector] = _simple(pid, "default" if raw is RESET else "companion")
         fields[selector + "/plugin"] = _simple(pid, "companion" if pid else "default")
+    for path, default in ((VIDEO_READER, None), (DAILY_MINUTES, 120)):
+        value = _get(config, _parts(path), RESET)
+        fields[path] = _simple(
+            default if value is RESET else value, "default" if value is RESET else "companion"
+        )
     raw = _get(config, _parts(TRANSCRIBER), RESET)
     fields[TRANSCRIBER] = _simple(
         None if raw is RESET else raw, "default" if raw is RESET else "companion"
@@ -241,6 +248,12 @@ def _model_edits(cid, page, raw, edits, manifests, report):
         field = allowed.get(path)
         if not field or not field["editable"]:
             raise APIError("config_not_editable", result={"reason": (field or {}).get("reason")})
+        if path == DAILY_MINUTES and value is not RESET and (type(value) is not int or value < 0):
+            raise _invalid(cid, path)
+        if path == VIDEO_READER and value is not None and value is not RESET:
+            reader = next((x for x in page["video_readers"] if x["id"] == value), None)
+            if not reader or reader.get("reason"):
+                raise _invalid(cid, path, (reader or {}).get("reason") or "reader_unavailable")
         if path == TRANSCRIBER and value is not None and value is not RESET:
             option = options.get(value) if isinstance(value, str) else None
             if not option or not option["enabled"] or option.get("reason"):

@@ -134,8 +134,32 @@ class SettingsAPI(FictionalAPI):
                     fields=[],
                 )
             )
+            rows.append(
+                dict(
+                    kind="video_reader",
+                    purpose="看视频",
+                    path="/video/reader",
+                    plugin_id=None,
+                    daily_minutes=120,
+                    source="default",
+                    effect="restart_required",
+                    fields=[],
+                )
+            )
             return dict(
                 rows=rows,
+                video_readers=[
+                    dict(
+                        id="example-video",
+                        name="示例视频",
+                        enabled=True,
+                        reason=None,
+                        effect="restart_required",
+                        fields=[
+                            field("/plugins/example-video/config/model", "视频模型", "example-v")
+                        ],
+                    )
+                ],
                 chat_plugin="fake-model",
                 transcribers=[
                     dict(
@@ -243,6 +267,16 @@ async def test_model_settings_and_notice_confirmation(tmp_path):
                 .closest("fieldset").querySelector('button[aria-label="恢复默认 模型名"]').click()""")
             await choose(tab, "回想模型来源", "follow")
             await choose(tab, "转写插件", "example-speech")
+            await choose(tab, "看视频插件", "example-video")
+            await tab.until("q('select[aria-label=视频模型]')")
+            await choose(tab, "看视频插件", "")
+            await tab.until("!q('select[aria-label=视频模型]')")
+            await choose(tab, "看视频插件", "example-video")
+            await tab.script("""{
+                const row = document.querySelector('select[aria-label="看视频插件"]').closest("fieldset");
+                const input = row.querySelector('input[type="number"]');
+                input.value="0"; input.dispatchEvent(new Event("input"));
+            }""")
             await tab.click('button[aria-label="恢复默认 质量"]')
             await choose(tab, "配色模型", "example-new")
             await tab.script("""{
@@ -272,6 +306,8 @@ async def test_model_settings_and_notice_confirmation(tmp_path):
                     "/model/config/model": "example-new",
                     "/attention/judge/model/plugin": "fake-model",
                     "/audio/transcriber": "example-speech",
+                    "/video/reader": "example-video",
+                    "/video/daily_minutes": 0,
                     "/memory/recollect/model": None,
                     "/attention/judge/model/config/model": "example-a",
                     "/plugins/core/config/palette": "example-new",

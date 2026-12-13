@@ -149,6 +149,7 @@ class Companion:
             if notice["companion_id"] == self.cid and notice["code"] in {
                 "tool_scope_role_unavailable",
                 "audio_upload_undeclared",
+                "video_upload_undeclared",
             }:
                 self.log.warning(notice["code"], **notice)
         self.config = thaw(report.instance.get("supervisor", {}))
@@ -356,6 +357,11 @@ class Companion:
             return {}
         notices = set(self.agent.boundary.warnings) | self._memory_notices
         notices.update(self.agent.appearance_warnings)
+        if any(
+            state.get("reason") == "ffmpeg_unavailable"
+            for state in self.host.states.get(self.cid, {}).values()
+        ):
+            notices.add("video_reader_unavailable")
         if any(not c.channel.features().supports_history for c in self.catch_up.values()):
             notices.add("catch_up.unsupported")
         failed = sum(c.failed for c in self.catch_up.values())

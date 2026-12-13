@@ -4,7 +4,12 @@ import yaml
 
 from clytie.config import _default_config, _pointer, load_home, thaw
 from clytie.config.model_fields import _MISSING, _at, model_fields
-from clytie.config.permissions import approved_permissions, can_transcribe, pending_permissions
+from clytie.config.permissions import (
+    approved_permissions,
+    can_transcribe,
+    can_watch_video,
+    pending_permissions,
+)
 from clytie.plugin_host.snapshots import atomic_read, contained, identifier
 
 from .auth import APIError
@@ -42,6 +47,7 @@ def models_view(home, cid, *, source=None, running=True, report=None, manifests=
     routes = live_routes(configured_routes, live)
     rows = []
     transcribers = []
+    readers = []
 
     def layers_for(pid, schema):
         defaults, _ = _default_config(schema, manifests[pid].path)
@@ -91,7 +97,8 @@ def models_view(home, cid, *, source=None, running=True, report=None, manifests=
         data = manifest.data
         enabled = configured(config, pid)
         is_transcriber = bool(data["contributes"].get("transcriber"))
-        if not enabled and not is_transcriber:
+        is_reader = bool(data["contributes"].get("video_reader"))
+        if not enabled and not is_transcriber and not is_reader:
             continue
         schema = thaw(data["config"])
         prefix = ("plugins", pid, "config")
@@ -107,7 +114,12 @@ def models_view(home, cid, *, source=None, running=True, report=None, manifests=
             else []
         )
         effect = ("hot" if data.get("hot_reload") else "restart_required") if running else "stopped"
-        if is_transcriber:
+        for matches, choices, check, media in (
+            (is_reader, readers, can_watch_video, "video"),
+            (is_transcriber, transcribers, can_transcribe, "audio"),
+        ):
+            if not matches:
+                continue
             setting = config.get("plugins", {}).get(pid, {})
             declared = set(data.get("permissions", ()))
             reason = None
@@ -115,9 +127,9 @@ def models_view(home, cid, *, source=None, running=True, report=None, manifests=
                 reason = "not_enabled"
             elif pending_permissions(setting, declared):
                 reason = "permission_pending"
-            elif not can_transcribe(declared, approved_permissions(setting)):
-                reason = "audio_upload_undeclared"
-            transcribers.append(
+            elif not check(declared, approved_permissions(setting)):
+                reason = f"{media}_upload_undeclared"
+            choices.append(
                 dict(
                     id=pid,
                     name=data["name"],
@@ -127,7 +139,7 @@ def models_view(home, cid, *, source=None, running=True, report=None, manifests=
                     effect=effect,
                 )
             )
-        elif enabled and not data["contributes"].get("model"):
+        if not (is_reader or is_transcriber) and enabled and not data["contributes"].get("model"):
             grouped = {}
             for field in fields:
                 grouped.setdefault(field["purpose"], []).append(field)
@@ -156,6 +168,27 @@ def models_view(home, cid, *, source=None, running=True, report=None, manifests=
             source="companion" if "transcriber" in raw.get("audio", {}) else "default",
         )
     )
+    video = config.get("video", {})
+    reader = video.get("reader")
+    active = next((choice for choice in readers if choice["id"] == reader), None)
+    rows.append(
+        dict(
+            kind="video_reader",
+            purpose="看视频",
+            path="/video/reader",
+            plugin_id=reader,
+            follow_chat=False,
+            effect="restart_required" if running else "stopped",
+            fields=active["fields"] if active else [],
+            source="companion" if "reader" in raw.get("video", {}) else "default",
+            daily_minutes=video.get("daily_minutes", 120),
+        )
+    )
     for row in rows:
         row.setdefault("fallbacks", [])
-    return {"rows": rows, "transcribers": transcribers, "chat_plugin": chat["plugin"]}
+    return {
+        "rows": rows,
+        "transcribers": transcribers,
+        "video_readers": readers,
+        "chat_plugin": chat["plugin"],
+    }

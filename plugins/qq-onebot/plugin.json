@@ -4,9 +4,9 @@
   "name": "QQ OneBot 平台",
   "summary": "正向文本 WebSocket、可信账号核验与明确发送收据。",
   "category": "channel",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "requires": {
-    "sdk": ">=0.33,<1.0"
+    "sdk": ">=0.40,<1.0"
   },
   "dependencies": {},
   "conflicts": [],
@@ -68,13 +68,17 @@
   "config": {
     "x-ui": {"groups": [
       {"title": "连接", "keys": ["url", "connect_timeout_s", "request_timeout_s", "heartbeat_timeout_s", "reconnect_delays", "queue_limit", "retcode_classes"]},
-      {"title": "收取消息", "keys": ["history", "history_page_size", "inbound_audio", "inbound_media", "max_message_bytes"]},
+      {"title": "收取消息", "keys": ["history", "history_page_size", "inbound_audio", "inbound_video", "inbound_media", "max_message_bytes"]},
       {"title": "发出消息", "keys": ["max_text_chars", "max_images_per_message", "emoji_ids", "react_remove", "media_limits"]}
     ]},
     "type": "object",
     "properties": {
       "history": {
         "x-ui": {"label": "补收历史消息", "help": "重连后读取掉线期间错过的消息。"},
+        "type": "boolean", "default": false
+      },
+      "inbound_video": {
+        "x-ui": {"label": "接收视频", "help": "允许按需取得视频，供看视频插件使用。"},
         "type": "boolean", "default": false
       },
       "inbound_audio": {

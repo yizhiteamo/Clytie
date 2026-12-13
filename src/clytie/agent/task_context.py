@@ -72,6 +72,8 @@ class TaskHistory:
             previous = self.previous_time
             next_label = self.next_label
             image_numbers = snapshot.images.numbers.copy()
+            videos = snapshot.images.videos
+            registered = videos.copy() if videos is not None else None
             kept = []
             size = 0
             clipped = False
@@ -86,10 +88,9 @@ class TaskHistory:
                 )
                 previous = item.display_time
                 offsets = [(len(lead) + offset, slot) for offset, slot in item.offsets]
+                selected_videos = [(len(lead) + pos, key, slot) for pos, key, slot in item.videos]
                 body, positions = snapshot.images.history_placeholders(
-                    lead + item.body,
-                    offsets,
-                    image_numbers,
+                    lead + item.body, offsets, image_numbers, selected_videos, registered, single
                 )
                 clipped |= len(body) > single
                 text = body[:single]
@@ -101,6 +102,8 @@ class TaskHistory:
                 kept.append((chat(item.role, text), positions, item.key))
             else:
                 break
+        if videos is not None:
+            videos.update(registered)
         self.next_label = next_label
         self.previous_time = previous
         note = HEADING + ("\n更早的省略了" if omitted or start or clipped else "")

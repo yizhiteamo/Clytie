@@ -117,7 +117,7 @@ def _inbound_part(ctx, segment, expected, reference):
     if kind in {"image", "video"}:
         raw = data.get("url")
         if not isinstance(raw, str) or not raw:
-            raw = data.get("file")
+            raw = (data.get("file_id") if kind == "video" else None) or data.get("file")
         if isinstance(raw, str) and raw:
             cls = ImagePart if kind == "image" else VideoPart
             return cls(raw_ref=raw), 0

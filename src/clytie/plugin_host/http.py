@@ -11,12 +11,13 @@ import aiohttp
 import truststore
 from yarl import URL
 
+from clytie.sdk import MediaTooLarge
 from clytie.sdk.types import HttpResponse
 
 media_download_limit = ContextVar("media_download_limit", default=None)
 
 
-class ResponseTooLarge(ValueError):
+class ResponseTooLarge(ValueError, MediaTooLarge):
     """The streamed response exceeded the requested byte budget."""
 
 

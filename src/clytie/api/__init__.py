@@ -36,6 +36,14 @@ def local_status(home: str | Path | None = None, *, repo_root: Path | None = Non
         if not isinstance(runtime, dict):
             runtime = {}
         effective = report.plugin_configs.get(companion["id"])
+        if "video_reader_unavailable" in (runtime.get("warnings") or []):
+            notices.append(
+                {
+                    "companion_id": companion["id"],
+                    "code": "video_reader_unavailable",
+                    "message": "找不到 ffmpeg，暂时不能看视频",
+                }
+            )
         outage = model_outage_status(runtime.get("model_outage"))
         companions.append(
             {

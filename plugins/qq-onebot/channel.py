@@ -5,7 +5,13 @@ import json
 from collections import OrderedDict
 from urllib.parse import urlsplit
 
-from clytie.sdk import Cancelled, CancelToken, ChannelUnavailable, CredentialUnavailable
+from clytie.sdk import (
+    Cancelled,
+    CancelToken,
+    ChannelUnavailable,
+    CredentialUnavailable,
+    MediaTooLarge,
+)
 from clytie.sdk.immutable import thaw
 from clytie.sdk.types import (
     ChannelFeatures,
@@ -84,6 +90,7 @@ class OneBotChannel:
             supports_react_remove=self._reaction_enabled and self._remove_enabled,
             supports_quote=True,
             supports_media_fetch=True,
+            supports_video_fetch=self._config.get("inbound_video", False),
             supports_audio_fetch=self._config.get("inbound_audio", False),
             supports_membership=True,
             supports_card=False,
@@ -97,8 +104,27 @@ class OneBotChannel:
             if not self._config.get("inbound_audio", False) or self._stop.is_set():
                 raise ValueError("unsupported")
             return await self._audio.fetch(raw, cancel, max_bytes)
+        if part.type == "video":
+            if not self._config.get("inbound_video", False) or self._stop.is_set():
+                raise ValueError("unsupported")
+            try:
+                if raw and "://" not in raw and not any(c in raw for c in "\\:"):
+                    raw = await self._audio.video(raw, max_bytes, cancel)
+                    cancel.raise_if_cancelled()
+                    if isinstance(raw, MediaContent):
+                        return raw
+                if not isinstance(raw, str):
+                    raise ValueError("failed")
+                return await self._download(raw, cancel, max_bytes)
+            except (MediaTooLarge, Cancelled):
+                raise
+            except Exception:
+                raise ValueError("failed") from None
         if part.type != "image" or not raw or "://" not in raw:
             raise ValueError("unsupported")
+        return await self._download(raw, cancel)
+
+    async def _download(self, raw, cancel, max_bytes=None):
         if "\\" in raw or any(ord(ch) < 33 or ord(ch) == 127 for ch in raw):
             raise ValueError("failed")
         url = urlsplit(raw)
@@ -111,10 +137,20 @@ class OneBotChannel:
             or url.password is not None
             or host not in {item.lower() for item in allowed}
         ):
-            if host and host.isascii() and all(ch.isalnum() or ch in ".-" for ch in host):
+            if (
+                max_bytes is None
+                and host
+                and host.isascii()
+                and all(ch.isalnum() or ch in ".-" for ch in host)
+            ):
                 self.ctx.log.warning("media.host_denied", hostname=host)
             raise ValueError("failed")
-        response = await self.ctx.http.request("GET", raw, timeout_s=15, follow_redirects=False)
+        options = {"max_bytes": max_bytes} if max_bytes is not None else {}
+        response = await self.ctx.http.request(
+            "GET", raw, timeout_s=15, follow_redirects=False, **options
+        )
+        if max_bytes is not None and len(response.body) > max_bytes:
+            raise MediaTooLarge()
         cancel.raise_if_cancelled()
         if not 200 <= response.status < 300:
             raise ValueError("failed")

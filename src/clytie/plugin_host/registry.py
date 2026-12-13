@@ -28,6 +28,8 @@ from clytie.sdk.types import (
     ReplyDraft,
     ToolResult,
     Transcript,
+    VideoInfo,
+    VideoReading,
 )
 
 
@@ -54,6 +56,7 @@ FACTORIES = {
     "model": {"generate": True, "features": False, "quota": True},
     "embedder": {"embed": True},
     "transcriber": {"transcribe": True},
+    "video_reader": {"probe": True, "read": True},
     "tool": {"idempotency_key": False, "prepare": True, "execute": True},
     "memory.retriever": {"search": True},
     "memory.reranker": {"rerank": True},
@@ -119,6 +122,11 @@ def assemble(runtime, *, role=None, primary=True, scope="companion"):
                         raise TypeError("features must return its SDK type")
             if point == "embedder" and implementation.dimension != declaration["dimension"]:
                 raise ValueError("embedder dimension does not match manifest")
+            if point == "video_reader":
+                inspect.signature(implementation.probe).bind(None, cancel=None)
+                inspect.signature(implementation.read).bind(
+                    None, question="", max_seconds=1, cancel=None
+                )
             if point == "transcriber":
                 inspect.signature(implementation.transcribe).bind(
                     None, **transcriber_options(manifest, None, 60, None)
@@ -131,7 +139,7 @@ def assemble(runtime, *, role=None, primary=True, scope="companion"):
             Registration(point, key, declaration, implementation, runtime.priority, manifest.id)
         )
 
-    for point in ("channel", "model", "embedder", "transcriber", "notifier"):
+    for point in ("channel", "model", "embedder", "transcriber", "video_reader", "notifier"):
         if point not in contributions or (scope == "instance" and point != "notifier"):
             continue
         if point in {"channel", "model"} and role is not None and role != point:
@@ -205,6 +213,8 @@ def validate_result(point, method, result):
         ("backup.snapshot", "capture"): BackupView,
         ("model", "generate"): ModelTurn,
         ("transcriber", "transcribe"): Transcript,
+        ("video_reader", "probe"): VideoInfo,
+        ("video_reader", "read"): VideoReading,
         ("channel", "send"): Receipt,
         ("channel", "react"): Receipt,
         ("notifier", "notify"): Receipt,

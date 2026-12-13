@@ -3,6 +3,7 @@
 CONSENT_DESCRIPTIONS = {
     "appearance.read": "参考图会随画图请求发给画图服务商",
     "media.inbound.read": "别人发来的图片会随请求发给画图等服务商",
+    "video.upload": "视频的画面和声音会发给看视频的服务商",
     "audio.upload": "语音、她的名字和转写提示词会发给转写服务商",
 }
 
@@ -28,13 +29,20 @@ def can_transcribe(declared, granted):
     )
 
 
-def missing_upload_notice(cid, pid):
+def can_watch_video(declared, granted):
+    return not requires_upload(declared) or (
+        "video.upload" in declared and "video.upload" in granted
+    )
+
+
+def missing_upload_notice(cid, pid, media="audio"):
+    purpose = "看视频" if media == "video" else "转写"
     return {
-        "code": "audio_upload_undeclared",
+        "code": f"{media}_upload_undeclared",
         "companion_id": cid,
         "plugin_id": pid,
-        "permission": "audio.upload",
-        "message": f"插件 {pid} 会联网，但没有申请 audio.upload，不能用来转写。需要插件先申请这项权限，再由你确认",
+        "permission": f"{media}.upload",
+        "message": f"插件 {pid} 会联网，但没有申请 {media}.upload，不能用来{purpose}。需要插件先申请这项权限，再由你确认",
     }
 
 

@@ -19,6 +19,7 @@ LABELS = {
     "stop_killed": "安全停止超时，已强制停止",
     "platform_offline": "平台已离线",
     "model_outage": "模型连接中断",
+    "video_reader_unavailable": "找不到 ffmpeg，暂时不能看视频",
     "safety_belt": "触发了群聊安全带",
     "plugin_permission_pending": "有权限等你确认",
     "applied_not_saved": "改动已生效，但没有保存",
@@ -66,7 +67,14 @@ def _item(record, level):
         )
         action = {"type": "cli", "command": "clytie status"}
     if kind == "plugin_permission_pending":
-        if record["key"].split(":")[3:] == ["undeclared"]:
+        suffix = record["key"].split(":")[3:]
+        if suffix == ["video_undeclared"]:
+            text = missing_upload_notice(cid, detail, "video")["message"]
+            if level == "act":
+                action = {"type": "cli", "command": "clytie status"}
+        elif suffix == ["video"]:
+            text = permission_notice(cid, detail, "video.upload")["message"]
+        elif suffix == ["undeclared"]:
             text = missing_upload_notice(cid, detail)["message"]
             if level == "act":
                 action = {"type": "cli", "command": "clytie status"}
@@ -158,11 +166,16 @@ class Board:
         elapsed = {}
         now = self.clock.now()
         for cid, row in rows.items():
+            if "video_reader_unavailable" in (row.get("warnings") or []):
+                keys.add(f"video_reader_unavailable:{cid}")
             if outage := row.get("model_outage"):
                 duration = now - datetime.fromisoformat(outage["started_at"])
                 if duration > timedelta(minutes=10):
                     elapsed[f"model_outage:{cid}"] = duration // timedelta(minutes=1)
-        self._sync(self._select(PROBLEMS | {"undelivered", "model_outage"}), keys | elapsed.keys())
+        self._sync(
+            self._select(PROBLEMS | {"undelivered", "model_outage", "video_reader_unavailable"}),
+            keys | elapsed.keys(),
+        )
         for key, minutes in elapsed.items():
             self.active[key]["minutes"] = minutes
 
@@ -170,10 +183,23 @@ class Board:
         keys = set()
         audio = set()
         for notice in notices:
-            if notice["code"] not in {"plugin_permission_pending", "audio_upload_undeclared"}:
+            if notice["code"] not in {
+                "plugin_permission_pending",
+                "audio_upload_undeclared",
+                "video_upload_undeclared",
+            }:
                 continue
             key = f"plugin_permission_pending:{notice['companion_id']}:{notice['plugin_id']}"
-            if notice["code"] == "plugin_permission_pending":
+            if notice["permission"] == "video.upload":
+                keys.add(
+                    key
+                    + (
+                        ":video"
+                        if notice["code"] == "plugin_permission_pending"
+                        else ":video_undeclared"
+                    )
+                )
+            elif notice["code"] == "plugin_permission_pending":
                 keys.add(key)
                 if notice["permission"] == "audio.upload":
                     audio.add(key)

@@ -8,6 +8,7 @@ from clytie.sdk.types import ChatMessage, MessageRef, TextPart
 
 from . import reply_references
 from .chat_time import history_stamp
+from .video import number_videos
 
 
 def chat(role, text, *, breakpoint=False):
@@ -34,6 +35,7 @@ class Line:
     quote_start: int | None = None
     media_at: int | None = None
     deferred_task: bool = False
+    videos: list = field(default_factory=list)
 
     @property
     def position(self):
@@ -122,13 +124,26 @@ def render_window(history, batch, *, group, number, limits, refs, images, catch_
     messages, authors, tails, tail_offsets = [], [], [], []
     positions = {}
     tail_length = 0
+    tail_videos = []
+    video_numbers = images.videos if images else None
     has_media = False
     refs.clear()
     boundary = next((line for line in reversed(ordered) if line.role != "assistant"), None)
     for line in ordered:
         lead = prefixes[line.key]
         text = lead + line.body
-        head = chat(line.role, text[:single], breakpoint=line is boundary)
+        visible_offsets = [
+            (len(lead) + pos, slot)
+            for pos, slot in line.offsets
+            if len(lead) + pos + len("[图片]") <= single
+        ]
+        videos = [
+            (len(lead) + pos, key, part)
+            for pos, key, part in line.videos
+            if len(lead) + pos + len("[视频]") <= single
+        ]
+        body, visible_offsets = number_videos(text[:single], visible_offsets, videos, video_numbers)
+        head = chat(line.role, body, breakpoint=line is boundary)
         positions[line.key] = len(messages) + 1
         if line.media_at is not None and (
             line.key in batch_ids or len(lead) + line.media_at < single
@@ -144,11 +159,6 @@ def render_window(history, batch, *, group, number, limits, refs, images, catch_
         if line.key in numbers:
             refs[str(numbers[line.key])] = MessageRef.model_validate(line.ref)
         if images:
-            visible_offsets = [
-                (len(lead) + pos, slot)
-                for pos, slot in line.offsets
-                if len(lead) + pos + len("[图片]") <= single
-            ]
             images.register(head, visible_offsets)
             kind = "self" if line.role == "assistant" else "in"
             images.lines.append(
@@ -170,10 +180,20 @@ def render_window(history, batch, *, group, number, limits, refs, images, catch_
                 elif at < single < at + len("[图片]"):
                     tail_offsets.append((start_at + len(tail), slot))
                     tail += "[图片]"
+            for pos, key, part in line.videos:
+                at = len(lead) + pos
+                if at >= single:
+                    tail_videos.append((start_at + at - single, key, part))
+                elif at < single < at + len("[视频]"):
+                    tail_videos.append((start_at + len(tail), key, part))
+                    tail += "[视频]"
             tails.append(heading + tail)
             tail_length = start_at + len(tail)
     if tails:
-        continuation = chat("user", "\n".join(tails))
+        tail, tail_offsets = number_videos(
+            "\n".join(tails), tail_offsets, tail_videos, video_numbers
+        )
+        continuation = chat("user", tail)
         messages.append(continuation)
         if images:
             images.continuation = True

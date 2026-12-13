@@ -6,6 +6,7 @@ import base64
 import re
 from datetime import datetime, timezone
 from enum import Enum
+from pathlib import Path
 from typing import Annotated, Literal
 
 from pydantic import (
@@ -178,6 +179,7 @@ class AudioPart(MediaPart):
 
 
 class VideoPart(MediaPart):
+    duration_s: float | None = Field(default=None, ge=0)
     type: Literal["video"] = "video"
 
 
@@ -423,6 +425,29 @@ class TokenUsage(SDKModel):
     output_tokens: int | None = None
 
 
+class VideoFile(SDKModel):
+    """仅在当前观看期间可读，不得修改或保留副本。"""
+
+    path: Path
+    media_type: str
+    size_bytes: int = Field(ge=0)
+
+
+class VideoInfo(SDKModel):
+    duration_s: float = Field(gt=0)
+    width: int | None = Field(default=None, gt=0)
+    height: int | None = Field(default=None, gt=0)
+    has_audio: bool | None = None
+
+
+class VideoReading(SDKModel):
+    text: str = Field(min_length=1, max_length=2000)
+    watched_s: float = Field(gt=0)
+    usage: TokenUsage | None = None
+    rounds: int = Field(default=0, ge=0)
+    frames: int = Field(default=0, ge=0)
+
+
 class QuotaWindow(SDKModel):
     name: str
     remaining_ratio: float = Field(ge=0, le=1)
@@ -627,6 +652,7 @@ class ChannelFeatures(SDKModel):
     supports_history: bool = False
     supports_media_fetch: bool = False
     supports_audio_fetch: bool = False
+    supports_video_fetch: bool = False
     max_text_chars: int
     max_images_per_message: int = Field(default=1, ge=1, strict=True)
     supports_react: bool

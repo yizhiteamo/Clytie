@@ -96,6 +96,8 @@ def _tool_scope_notices(companion_id, data, audiences):
     permissions = _entries(data.get("permissions"))
     for tool, scope in _entries(data.get("tool_scopes")).items():
         notice = {"companion_id": companion_id, "tool": tool}
+        if tool == "core_watch_video":
+            continue
         if tool not in audiences:
             yield {**notice, "code": "tool_scope_unavailable"}
             continue
@@ -1181,6 +1183,12 @@ def load_home(
                 "at most 20 hints, 32 characters each and 200 total",
                 {"count": len(hints), "longest": max(lengths), "total": sum(lengths)},
             )
+        video_reader = _entries(data.get("video")).get("reader")
+        if isinstance(video_reader, str):
+            position = ("video", "reader")
+            plugin, _, state = manifest(video_reader, file, position)
+            if state == "found" and "video_reader" not in plugin["contributes"]:
+                reader.issue(file, position, "plugin implements video_reader", video_reader)
         transcriber = _entries(data.get("audio")).get("transcriber")
         if isinstance(transcriber, str):
             position = ("audio", "transcriber")
@@ -1397,6 +1405,12 @@ def load_home(
                     and "audio.upload" not in declared
                 ):
                     dialogue_notices.append(missing_upload_notice(companion_id, pid))
+                if (
+                    pid == video_reader
+                    and requires_upload(declared)
+                    and "video.upload" not in declared
+                ):
+                    dialogue_notices.append(missing_upload_notice(companion_id, pid, "video"))
                 for permission in sorted(pending_permissions(setting, declared)):
                     dialogue_notices.append(permission_notice(companion_id, pid, permission))
             from .model_bindings import model_routes

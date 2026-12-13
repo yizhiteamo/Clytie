@@ -146,6 +146,8 @@ def _checked_changes(home, root, cid, raw):
     def public_edit(item, edit, selected, previous):
         path = edit["path"]
         values = (edit["before"], edit["after"])
+        if item["target"] == "core" and path == "/video/daily_minutes":
+            return all(type(value) is int and value >= 0 for value in values)
         if not all(value is None or isinstance(value, str) for value in values):
             return False
         if item["target"] == "plugin":
@@ -155,6 +157,8 @@ def _checked_changes(home, root, cid, raw):
             return values == (None, None)
         if path == "/replies/source":
             return all(value in {"custom", "generated"} for value in values)
+        if path == "/video/reader":
+            return all(contributes(value, "video_reader") for value in values)
         if path == "/audio/transcriber":
             return all(contributes(value, "transcriber") for value in values)
         for prefix in bindings:

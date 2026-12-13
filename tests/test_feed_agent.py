@@ -1183,3 +1183,13 @@ async def test_feed_task_keeps_submission_pending_while_owner_chats(setup_agent,
         release_all.set()
         await agent.drain()
     assert agent.ledger.feed_result("social-feed", trace).status == "sent"
+
+
+async def test_feed_never_offers_watch_video(setup_agent):
+    agent, c, model = await setup_agent(stop("虚构动态"), video={"reader": "example-reader"})
+    features = c.features().model_copy(update={"supports_video_fetch": True})
+    c.features = lambda: features
+    agent.host.allows_video = lambda *_: True
+    await submit(agent, tools=True)
+    await agent.drain()
+    assert "core_watch_video" not in {s.name for s in model.requests[-1].tools}

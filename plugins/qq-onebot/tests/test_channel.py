@@ -1760,3 +1760,82 @@ async def test_forward_deadline_includes_blocked_write(tmp_path):
         await stream.aclose()
         await channel.close()
     assert ctx.clock.pending_sleep_count == 0
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "disabled",
+        "direct",
+        "base64",
+        "url",
+        "path",
+        "host",
+        "redirect",
+        "expired",
+        "decoded",
+        "frame",
+        "account",
+        "http_large",
+    ],
+)
+async def test_video_fetch(tmp_path, mode):
+    from unittest.mock import AsyncMock
+
+    from clytie.sdk.types import HttpResponse, VideoPart
+
+    url = "https://fictional.invalid/v"
+    data = {"base64": base64.b64encode(b"clip").decode()}
+    if mode == "url":
+        data = {"url": url}
+    if mode == "host":
+        data = {"url": "https://disallowed.invalid/v"}
+    if mode == "path":
+        data = {"file": "fictional-path"}
+    if mode in {"decoded", "frame"}:
+        data = {"base64": "YWFh" * (2 if mode == "decoded" else 300_000)}
+    ws = Protocol(
+        account="1000000009" if mode == "account" else "1000000001",
+        reply={"status": "ok", "data": data},
+    )
+    ctx, c, _ = make(
+        tmp_path,
+        inbound_video=mode != "disabled",
+        inbound_media={"allowed_hosts": ["fictional.invalid"]},
+    )
+    ctx.websocket.connections.clear()
+    ctx.websocket.connections.append(ws)
+    ctx.http.request = AsyncMock(
+        return_value=HttpResponse(
+            status={"redirect": 302, "expired": 403}.get(mode, 200),
+            body=b"clip" if mode != "http_large" else b"large",
+            headers={},
+        )
+    )
+    direct = mode in {"direct", "redirect", "expired", "http_large"}
+    part = VideoPart(raw_ref=url if direct else "fictional-id")
+    assert c.features().supports_video_fetch == (mode != "disabled")
+    read = c.fetch_media(part, CancelToken(), max_bytes=4)
+    if mode in {"direct", "url", "base64"}:
+        assert (await read).data == b"clip"
+    elif mode in {"decoded", "frame", "http_large"}:
+        with pytest.raises(MediaTooLarge):
+            await read
+    else:
+        with pytest.raises(ValueError, match="^unsupported$" if mode == "disabled" else "^failed$"):
+            await read
+    if direct or mode == "disabled":
+        assert not ctx.websocket.opened
+    else:
+        assert ws.closed and ws.max_message_bytes == 1024**2 + 8
+        assert [a["action"] for a in ws.actions] == (
+            ["get_login_info"] if mode == "account" else ["get_login_info", "get_file"]
+        )
+        if mode != "account":
+            assert ws.actions[-1]["params"] == {"file_id": "fictional-id"}
+    if direct or mode == "url":
+        ctx.http.request.assert_awaited_once_with(
+            "GET", url, timeout_s=15, follow_redirects=False, max_bytes=4
+        )
+    else:
+        ctx.http.request.assert_not_awaited()

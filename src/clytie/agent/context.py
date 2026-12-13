@@ -33,6 +33,7 @@ from .reply_references import RULE as REPLY_RULE
 from .reply_references import ReplyReferences
 from .reply_window import Line, render_window
 from .task_context import current_tasks
+from .video import source as video_source
 from .voice_context import VOICE_REMINDER, VoiceProjection
 
 PART = TypeAdapter(MessagePart)
@@ -268,7 +269,9 @@ class Context:
                 latest[actor_id] = (instant, name)
         return {actor_id: name for actor_id, (_, name) in latest.items()}
 
-    def render_parts(self, parts, names, *, positions=None, judgment=False, forwarded=None):
+    def render_parts(
+        self, parts, names, *, positions=None, judgment=False, forwarded=None, videos=None
+    ):
         """Keep numbered image positions separate from literal text in the message."""
 
         def plain(items, index):
@@ -312,6 +315,8 @@ class Context:
                 text = f"[{label}{index + 1}]"
             else:
                 text = plain(parts, index)
+                if part.type == "video" and videos is not None:
+                    videos.append((pos, index, part))
                 if part.type == "image" and positions is not None:
                     positions.append((pos, index, -1))
             rendered.append(text)
@@ -328,11 +333,19 @@ class Context:
             ),
         )
 
-    def render_with_images(self, parts, media, key, at, rank, prefix, outgoing=False, *, render):
+    def render_with_images(
+        self, parts, media, key, at, rank, prefix, outgoing=False, *, render, sender=None
+    ):
         positions = []
         forwarded = []
-        text = render(parts, positions=positions, forwarded=forwarded)
+        videos = []
+        text = render(parts, positions=positions, forwarded=forwarded, videos=videos)
         offsets = MediaLayout()
+        if not outgoing and sender and videos:
+            offsets.videos = [
+                (len(prefix) + pos, video_source(key, index), (part, actor_label(sender)))
+                for pos, index, part in videos
+            ]
         if forwarded or positions:
             offsets.media_at = len(prefix) + min(
                 forwarded[:1] + [pos for pos, _, _ in positions[:1]]
@@ -397,6 +410,7 @@ class Context:
                         row["received_at"],
                         image_rank,
                         prefix,
+                        sender=Actor.model_validate(row["message"]["sender"]),
                         render=render_parts,
                     )
                     offsets.add_quote(extra)
@@ -745,19 +759,23 @@ class Context:
             result.append(message("system", extra))
             return result
         material_offsets = []
-        reference = (materials or Materials()).render(
-            ledger,
-            conversation,
-            self,
-            agent.clock.now(),
-            agent.config.get("context", {}),
-            memory_trace,
-            image_offsets=material_offsets
-            if main_reply and images and agent.features.supports_images
-            else None,
-        )
-        if reference:
-            reference_index = len(result)
+
+        def render_materials():
+            return (materials or Materials()).render(
+                ledger,
+                conversation,
+                self,
+                agent.clock.now(),
+                agent.config.get("context", {}),
+                memory_trace,
+                videos=images.videos if images else None,
+                image_offsets=material_offsets
+                if main_reply and images and agent.features.supports_images
+                else None,
+            )
+
+        reference_index = len(result)
+        if not main_reply and (reference := render_materials()):
             result.append(message("user", reference))
         groups = {}
         for row in ledger.rows("intent"):
@@ -844,6 +862,12 @@ class Context:
             )
             if task_history is not None:
                 task_history.start(window, labels.refs)
+            if images and images.videos:
+                remaining = await run_sync(agent.ledger, agent.video.remaining)
+                status = "今天看视频的额度用完了" if remaining < 10 else "可观看本次编号的视频"
+                result[1] = message("system", capability_state + "\ncore_watch_video: " + status)
+            if reference := render_materials():
+                result.insert(reference_index, message("user", reference))
             state = result[1:]
             reminder = agent.boundary.reminder(window.authors)
             if reminder:
@@ -992,6 +1016,7 @@ class Context:
             2,
             item.display_prefix,
             item.role == "assistant",
+            sender=item.sender,
             render=render,
         )
         return item, item.display_prefix + text, item.prefix + text_parts(query_parts), offsets
@@ -1048,6 +1073,7 @@ class Context:
             quote_authors,
             quote_start,
             offsets.media_at,
+            videos=offsets.videos,
             deferred_task=bool(task and history_time(task["created_at"]) < at),
         )
 
@@ -1168,7 +1194,7 @@ class Context:
             prefix = f"{msg.sender.role} {actor_label(msg.sender)}："
             parts = voice.parts(event.event_id, msg.parts)
             text, offsets = self.render_with_images(
-                parts, ledger.media, event.event_id, at, 0, prefix, render=render
+                parts, ledger.media, event.event_id, at, 0, prefix, render=render, sender=msg.sender
             )
             batch.append(
                 await line(
