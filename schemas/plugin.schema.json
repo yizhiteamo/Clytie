@@ -661,6 +661,7 @@
             "factory"
           ]
         },
+        "video_reader": {"$ref": "#/properties/contributes/properties/transcriber"},
         "transcriber": {
           "type": "object",
           "properties": {
@@ -1010,6 +1011,7 @@
           "appearance.read",
           "media.inbound.read",
           "audio.upload",
+          "video.upload",
           "subprocess",
           "gpu"
         ]
@@ -1100,6 +1102,10 @@
     "config"
   ],
   "allOf": [
+    {
+      "if": {"properties": {"permissions": {"contains": {"const": "video.upload"}}}},
+      "then": {"properties": {"contributes": {"required": ["video_reader"]}}}
+    },
     {
       "if": {"properties": {"permissions": {"contains": {"const": "audio.upload"}}}},
       "then": {"properties": {"contributes": {"required": ["transcriber"]}}}

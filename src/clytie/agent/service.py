@@ -16,6 +16,7 @@ from clytie.abilities import (
     role_has_permission,
     scope_allows_role,
     tool_access,
+    video_scope,
 )
 from clytie.backup.coordination import run_sync
 from clytie.config import thaw
@@ -94,6 +95,7 @@ from .reply_references import parse_reply
 from .routing import Call, Cursor, Routing
 from .safety_belt import SafetyBelt
 from .task_context import TaskHistory
+from .video import WATCH, VideoService
 from .vision import ImageFetcher, detach_media
 
 CANCEL_TASK = ToolSpec(
@@ -395,6 +397,7 @@ class Agent:
         self.ledger, self.clock, self.cid = kernel.ledger, kernel.clock, kernel.ledger.companion_id
         self.log = kernel.log
         self.proactive_pause = ProactivePause(host.home, self.cid, self.clock)
+        self.video = VideoService(self)
         self.feed_shares = FeedShares(self)
         kernel.delivery.share_guard = self.feed_shares.delivery_reason
         self.conversation_messages = ConversationMessages(self.ledger, config.get("names", {}))
@@ -466,13 +469,16 @@ class Agent:
         self.plugin_models = PluginModels(self)
         kernel.config = config
         kernel.permissions = lambda actor, tool: (
-            self.reason(actor, tool)
+            tool == WATCH.name
+            or self.reason(actor, tool)
             not in {"permission", "disabled", "start_failed", "migrating", "model_no_tools"}
         )
         kernel.quota = lambda actor, tool: (
             not self.protection.active
             or (actor is not None and actor.role == "owner")
-            or not self.declarations().get(tool, (None, {}))[1].get("heavy")
+            or (
+                tool != WATCH.name and not self.declarations().get(tool, (None, {}))[1].get("heavy")
+            )
         )
         kernel.conversation_scenes.update(
             {key: value["scene"] for key, value in instance.get("conversations", {}).items()}
@@ -631,6 +637,7 @@ class Agent:
         return build_ability_catalog(
             self.config,
             {pid: manifest.data for pid, manifest in self.host.manifests.items()},
+            allows_video=lambda pid: self.host.allows_video(self.cid, pid),
             allows_transcription=lambda pid: self.host.allows_transcription(self.cid, pid),
         )
 
@@ -728,7 +735,11 @@ class Agent:
         return None
 
     def scope_allows(self, actor, tool, conversation):
-        scope = self.config.get("tool_scopes", {}).get(tool)
+        scope = (
+            video_scope(self.config)
+            if tool == WATCH.name
+            else self.config.get("tool_scopes", {}).get(tool)
+        )
         if scope is None:
             return True
         return (
@@ -1667,6 +1678,8 @@ class Agent:
         model_tools = specs
         if stable_tools and not isinstance(conversation, FeedScene):
             model_tools = self.scene_tools(hide_private=hide_private, dialogue=dialogue)
+            if WATCH in specs:
+                model_tools.append(WATCH)
         request = ModelRequest(
             messages=messages,
             tools=model_tools,
@@ -1990,6 +2003,12 @@ class Agent:
             images = ImageContext(
                 limit, step=vision.get("image_step"), extra=vision.get("max_extra_images", 20)
             )
+            if (
+                not proactive
+                and not isinstance(conversation, FeedScene)
+                and self.video.available(actor, conversation)
+            ):
+                images.videos = {}
             reply_refs = {}
             task_history = TaskHistory()
             context = await self.context.build(
@@ -2028,6 +2047,8 @@ class Agent:
                     conversation,
                     number=conversation.kind == "group" and not proactive,
                 )
+        if images.videos and self.video.available(actor, conversation):
+            specs.append(WATCH)
         if (
             materials.has_summary
             and not isinstance(conversation, FeedScene)
@@ -2060,7 +2081,7 @@ class Agent:
         snapshot.prompt_task_ack = False
         if not exhausted and self.task_reactions_hidden(conversation, actor, events, proactive):
             callable_names = {spec.name for spec in specs}
-            snapshot.prompt_task_ack = any(
+            snapshot.prompt_task_ack = WATCH.name in callable_names or any(
                 name in callable_names and declaration.get("heavy")
                 for name, (_, declaration) in self.declarations().items()
             )
@@ -2212,7 +2233,9 @@ class Agent:
                 if self.task_reactions_hidden(conversation, actor, events, proactive):
                     declarations = self.declarations()
                     if any(
-                        call.tool in declarations and declarations[call.tool][1].get("heavy")
+                        call.tool == WATCH.name
+                        or call.tool in declarations
+                        and declarations[call.tool][1].get("heavy")
                         for call in turn.tool_calls
                     ):
                         ack_reason = ack_reason or "not_accepted"
@@ -2305,9 +2328,9 @@ class Agent:
                                 "。编号只用于发动态时选图，回复里不要写编号，图片会自动发出。"
                             )
                     budget = self.config.get("context", {}).get("material_budget_chars", 6000)
-                    if len(content) > budget and call.tool != RECALL.name:
+                    if len(content) > budget and call.tool not in {RECALL.name, WATCH.name}:
                         content = content[:budget] + "[已截断]"
-                    if result.material:
+                    if result.material and call.tool != WATCH.name:
                         content = NOTICE + "\n" + content
                     if isinstance(result, HostedToolResult) and result.rejected_images:
                         warning = f"有 {result.rejected_images} 张图没能加载"
@@ -2521,7 +2544,11 @@ class Agent:
         on_accepted=None,
     ):
         declaration = self.declarations().get(call.tool)
-        heavy = declaration is not None and declaration[1].get("heavy", False)
+        heavy = (
+            call.tool == WATCH.name
+            or declaration is not None
+            and declaration[1].get("heavy", False)
+        )
         result = await self._execute_tool(
             trace,
             conversation,
@@ -2589,7 +2616,7 @@ class Agent:
         if spec is None:
             if call.tool in self.declarations():
                 reason = self.reason(permission_actor, call.tool, conversation) or "permission"
-            elif any(s.name == call.tool for s in self.core_tools()):
+            elif call.tool == WATCH.name or any(s.name == call.tool for s in self.core_tools()):
                 reason = "permission"
             else:
                 reason = "unknown_tool"
@@ -2624,6 +2651,8 @@ class Agent:
                 content=invalid_argument_location(schema, invalid),
                 error={"code": "invalid_arguments", "message": ""},
             )
+        if call.tool == WATCH.name:
+            return await self.video.run(trace, conversation, actor, call, images, on_accepted)
         if call.tool.startswith("core_"):
             if call.tool == self_config.ADJUST.name:
                 return await self_config.execute(self, trace, conversation, call, arguments, token)

@@ -481,7 +481,7 @@
           },
           "approved_permissions": {
             "type": "array",
-            "items": {"enum": ["appearance.read", "media.inbound.read", "audio.upload"]},
+            "items": {"enum": ["appearance.read", "media.inbound.read", "audio.upload", "video.upload"]},
             "uniqueItems": true
           },
           "priority": {
@@ -655,6 +655,18 @@
       "type": "object",
       "properties": {
         "casual": {"type": "boolean", "default": true}
+      },
+      "additionalProperties": false
+    },
+    "video": {
+      "type": "object",
+      "properties": {
+        "reader": {"type": ["string", "null"], "minLength": 1, "default": null},
+        "max_seconds": {"type": "integer", "minimum": 10, "default": 1200},
+        "daily_minutes": {"type": "integer", "minimum": 0, "default": 120},
+        "daily_count": {"type": "integer", "minimum": 1, "default": 100},
+        "max_mb": {"type": "integer", "minimum": 1, "default": 200},
+        "timeout_s": {"type": "integer", "minimum": 1, "default": 600}
       },
       "additionalProperties": false
     },

@@ -4,6 +4,7 @@ import {display, effects, origin, outcomes} from "./config.js";
 const reasons = {
   not_enabled:"请先到插件详情启用这个插件。",
   permission_pending:"请先到插件详情确认权限。",
+  video_upload_undeclared:"插件没有声明上传视频的权限。",
   audio_upload_undeclared:"插件没有声明上传语音的权限。",
   readonly:"此字段只读。", complex_field:"请在配置文件中修改。",
 };
@@ -117,19 +118,31 @@ function models(data, form) {
         render();
       });
       render();
-    } else if (row.kind === "transcriber") {
-      const choices = [["", "不转写"], ...data.transcribers.map(t => [t.id, t.name || t.id])];
-      const picker = select("转写插件", choices, row.plugin_id);
+    } else if (row.kind === "transcriber" || row.kind === "video_reader") {
+      const video = row.kind === "video_reader";
+      const plugins = video ? data.video_readers : data.transcribers;
+      const choices = [["", video ? "不看视频" : "不转写"], ...plugins.map(t => [t.id, t.name || t.id])];
+      const picker = select(video ? "看视频插件" : "转写插件", choices, row.plugin_id);
       body.insertBefore(picker, summary);
+      if (video) {
+        const label = el("label", "", "每天最多看几分钟");
+        const minutes = el("input");
+        minutes.type = "number";
+        minutes.min = "0";
+        minutes.value = row.daily_minutes;
+        minutes.addEventListener("input", () => form.write("/video/daily_minutes", minutes.valueAsNumber, row.daily_minutes));
+        label.append(minutes);
+        body.insertBefore(label, summary);
+      }
       function render() {
-        const active = data.transcribers.find(t => t.id === picker.value);
+        const active = plugins.find(t => t.id === picker.value);
         summary.textContent = [layer(row.source, true), effects[row.effect],
           reasons[active?.reason] || active?.reason].filter(Boolean).join(" · ");
         fields.replaceChildren(fieldsGrid(active?.fields, form, !!active?.reason));
         if (active?.fields?.length) fields.prepend(el("p", "small muted", "插件配置 · " + effects[active.effect]));
       }
       picker.addEventListener("change", () => {
-        for (const t of data.transcribers) for (const f of t.fields) form.clear(f.path);
+        for (const t of plugins) for (const f of t.fields) form.clear(f.path);
         form.write(row.path, picker.value || null, row.plugin_id);
         render();
       });
@@ -296,7 +309,7 @@ export function settingsEditor(context, page, data, reload, outcome, plugins) {
       if (!container.isConnected) return;
       const lines = plan.items.map(item => {
         const changes = item.changes.map(c => {
-          const core = page === "replies" || c.path === "/audio/transcriber" || c.path.endsWith("/model/plugin");
+          const core = page === "replies" || c.path === "/audio/transcriber" || c.path.startsWith("/video/") || c.path.endsWith("/model/plugin");
           return c.path + "\n" + display(c.before) + "（" + layer(c.before_source, core) + "） → " +
             display(c.after) + "（" + layer(c.after_source, core) + "）";
         });

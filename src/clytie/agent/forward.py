@@ -8,10 +8,12 @@ class MediaLayout:
     """Structured positions in one message, including any visible quote."""
 
     images: list = field(default_factory=list)
+    videos: list = field(default_factory=list)
     media_at: int | None = None
 
     def add_quote(self, quote):
         self.images.extend(quote.images)
+        self.videos.extend(quote.videos)
         if self.media_at is None:
             self.media_at = quote.media_at
 

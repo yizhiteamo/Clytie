@@ -4,12 +4,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from clytie.config.permissions import approved_permissions, can_transcribe
+from clytie.config.permissions import approved_permissions, can_transcribe, can_watch_video
 
 ROLE_NAMES = {"owner": "主人", "peer": "另一位伴侣", "member": "认识的人", "stranger": "其他人"}
 SCENES = {"private": "私聊里", "group": "群里"}
 HEADING = "你会做的事（要用到能力的事，以这里和本轮的能力状态为准）："
 OVERVIEW_LIMIT = 1500
+
+
+def video_scope(config):
+    return config.get("tool_scopes", {}).get(
+        "core_watch_video", {"private": ["owner"], "group": ["owner", "member", "stranger"]}
+    )
 
 
 def role_has_permission(config, declaration, role):
@@ -151,7 +157,7 @@ class AbilityCatalog:
         return _fit(lines)
 
 
-def build_ability_catalog(config, manifests, *, allows_transcription=None):
+def build_ability_catalog(config, manifests, *, allows_transcription=None, allows_video=None):
     settings = config.get("plugins", {})
     enabled = {
         key for key, entry in settings.items() if not key.startswith("x-") and entry.get("enabled")
@@ -173,6 +179,31 @@ def build_ability_catalog(config, manifests, *, allows_transcription=None):
     )
     entries = []
     names, private_names, unusable_names = set(), set(), set()
+    reader = config.get("video", {}).get("reader")
+    manifest = manifests.get(reader, {})
+    if (
+        reader in enabled
+        and "video_reader" in manifest.get("contributes", {})
+        and (
+            allows_video(reader)
+            if allows_video
+            else can_watch_video(
+                manifest.get("permissions", ()), approved_permissions(settings.get(reader, {}))
+            )
+        )
+    ):
+        scope = video_scope(config)
+        access = RoleAccess(
+            *(
+                frozenset(role for role in ROLE_NAMES if scope_allows_role(scope, role, kind))
+                for kind in ("private", "group")
+            )
+        )
+        key = "core_watch_video"
+        entries.append(_Ability(reader, key, "看视频", "能看别人发来的视频", "", access))
+        names.add(key)
+        if access.private:
+            private_names.add(key)
     for pid in sorted(manifests.keys() & enabled):
         manifest = manifests[pid]
         if top := manifest.get("ability"):

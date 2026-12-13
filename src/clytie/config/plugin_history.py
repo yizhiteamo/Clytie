@@ -61,8 +61,18 @@ class _Entry(BaseModel):
 
 
 class _PageChange(_Change):
-    before: str | None
-    after: str | None
+    before: str | int | None
+    after: str | int | None
+
+    @model_validator(mode="after")
+    def check_page_value(self):
+        for value in (self.before, self.after):
+            if self.path == "/video/daily_minutes":
+                if type(value) is not int or value < 0:
+                    raise ValueError("invalid_daily_minutes")
+            elif value is not None and not isinstance(value, str):
+                raise ValueError("invalid_configuration_value")
+        return self
 
 
 class _PageItem(BaseModel):

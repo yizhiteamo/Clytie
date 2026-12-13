@@ -1,5 +1,10 @@
 # 变更记录
 
+## B25a 按需看聊天里的视频（SDK 0.40.0）
+
+- 平台可声明 supports_video_fetch，视频段可带 duration_s。新增 video_reader、VideoFile、VideoInfo、VideoReading 和需要确认的 video.upload 权限。
+- 新增 openai-video 插件。模型页可选择看视频插件和每日时长。默认不取视频。
+
 ## B23b 命令行模型接入（SDK 0.39.0）
 
 - 新增 `cli-model` 和固定版本的 Codex 容器预设。接入须通过主人手动运行的完整自检，重启后才可用。

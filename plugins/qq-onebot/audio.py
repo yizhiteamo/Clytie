@@ -49,7 +49,7 @@ def _mp3_header(data):
     )
 
 
-def record_content(result, max_bytes):
+def decoded_content(result, max_bytes):
     if not isinstance(result, dict) or result.get("status") != "ok":
         raise ValueError("failed")
     fields = result.get("data")
@@ -64,6 +64,11 @@ def record_content(result, max_bytes):
         raise ValueError("failed") from None
     if len(data) > max_bytes:
         raise MediaTooLarge()
+    return data
+
+
+def record_content(result, max_bytes):
+    data = decoded_content(result, max_bytes)
     if data.startswith(b"RIFF") and data[8:12] == b"WAVE":
         media_type = "audio/wav"
     elif data.startswith(b"OggS"):
@@ -76,7 +81,7 @@ def record_content(result, max_bytes):
 
 
 async def _action(ws, action, params, cancel):
-    # 每条短连接只核号、取一次语音。事件和其他回包不进入主连接的分发流程。
+    # 每条短连接只核号、取一次媒体。事件和其他回包不进入主连接的分发流程。
     await ws.send_text(json.dumps({"action": action, "params": params, "echo": action}))
     while True:
         raw = await ws.receive(cancel)
@@ -94,7 +99,15 @@ class RecordFetcher:
         self._slots = asyncio.Semaphore(2)
         self._active = set()
 
-    async def _exchange(self, file, max_bytes, cancel):
+    async def video(self, file, max_bytes, cancel):
+        job = asyncio.create_task(self._exchange(file, max_bytes, cancel, video=True))
+        self._active.add(job)
+        try:
+            return await job
+        finally:
+            self._active.discard(job)
+
+    async def _exchange(self, file, max_bytes, cancel, *, video=False):
         async with self._slots:
             credential_value = await self.ctx.credentials.account_secret()
             expected = self.ctx.identity.self_account()
@@ -106,7 +119,7 @@ class RecordFetcher:
                 self.ctx.config["url"],
                 headers=headers,
                 timeout_s=min(self.ctx.config.get("connect_timeout_s", 10), 10),
-                max_message_bytes=4 * ((max_bytes + 2) // 3) + 8192,
+                max_message_bytes=4 * ((max_bytes + 2) // 3) + (1024**2 if video else 8192),
             )
             try:
                 login = await _action(ws, "get_login_info", {}, cancel)
@@ -117,6 +130,15 @@ class RecordFetcher:
                     or str(identity.get("user_id")) != expected
                 ):
                     raise ValueError("failed")
+                if video:
+                    result = await _action(ws, "get_file", {"file_id": file}, cancel)
+                    fields = result.get("data")
+                    if result.get("status") != "ok" or not isinstance(fields, dict):
+                        raise ValueError("failed")
+                    if fields.get("base64"):
+                        data = await asyncio.to_thread(decoded_content, result, max_bytes)
+                        return MediaContent(data=data, media_type="application/octet-stream")
+                    return fields.get("url")
                 result = await _action(
                     ws, "get_record", {"file": file, "out_format": "mp3"}, cancel
                 )

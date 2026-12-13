@@ -19,6 +19,7 @@ from clytie.config.permissions import (
     CONSENT_DESCRIPTIONS,
     approved_permissions,
     can_transcribe,
+    can_watch_video,
     pending_permissions,
     permission_notice,
 )
@@ -252,6 +253,15 @@ class PluginHost(MigrationMixin):
             {"plugins": plugins or {}, "instance": instance_plugins or {}}
         )
         self.private_scenes[companion_id] = tuple(private_scenes)
+
+    def allows_video(self, companion_id, plugin_id):
+        runtime = self.runtimes.get((companion_id, plugin_id))
+        return bool(
+            runtime
+            and self.is_active(companion_id, plugin_id)
+            and "video_reader" in runtime.manifest.data["contributes"]
+            and can_watch_video(runtime.manifest.data["permissions"], runtime.granted_permissions)
+        )
 
     def allows_transcription(self, companion_id, plugin_id):
         runtime = self.runtimes.get((companion_id, plugin_id))
@@ -1113,6 +1123,8 @@ class PluginHost(MigrationMixin):
         )
         if registration is None or registration.implementation is None:
             raise PluginFailure("not_assembled")
+        if point == "video_reader" and not self.allows_video(companion_id, plugin_id):
+            raise PluginFailure("permission_denied")
         if point == "transcriber" and not self.allows_transcription(companion_id, plugin_id):
             raise PluginFailure("permission_denied")
         if point == "channel" and method == "events":
@@ -1141,7 +1153,7 @@ class PluginHost(MigrationMixin):
     async def _invoke(
         self, runtime, registration, point, args, method, scene, conversation_id=None
     ):
-        if point in {"schedule", "event_subscriber", "transcriber"} or (
+        if point in {"schedule", "event_subscriber", "transcriber", "video_reader"} or (
             point == "service" and not registration.declaration.get("context")
         ):
             scene = "public_group"
@@ -1158,7 +1170,13 @@ class PluginHost(MigrationMixin):
                     if method
                     else registration.implementation
                 )
-                if point == "transcriber":
+                if point == "video_reader":
+                    video, cancel, *options = args
+                    kwargs = {"cancel": cancel}
+                    if method == "read":
+                        kwargs.update(question=options[0], max_seconds=options[1])
+                    result = function(video, **kwargs)
+                elif point == "transcriber":
                     audio, *options = args
                     result = function(audio, **transcriber_options(runtime.manifest, *options))
                 else:
@@ -1224,6 +1242,13 @@ class PluginHost(MigrationMixin):
                     raise TypeError("reranker shape does not match request")
                 return result
         except Exception as exc:
+            if point == "video_reader":
+                from clytie.sdk import PluginUnavailable
+
+                if isinstance(exc, PluginUnavailable):
+                    raise
+                if isinstance(exc, ValueError) and str(exc) in {"unreadable", "model_error"}:
+                    raise
             if point == "transcriber" and isinstance(exc, AudioTooLong):
                 raise
             self._failure(runtime, point, exc)

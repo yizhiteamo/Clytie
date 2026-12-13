@@ -9,6 +9,7 @@ import yaml
 
 from clytie.agent.appearance import load_appearance
 from clytie.api.auth import APIError
+from clytie.api.model_page import models_view
 from clytie.api.plugin_config import view
 from clytie.api.self_config import latest
 from clytie.appearance import AppearanceFiles
@@ -482,3 +483,41 @@ async def test_select_transcriber_requires_enable_and_grant(api):
     assert (await apply(api, await plan(api, {"/audio/transcriber": None})))[
         "result"
     ] == "restart_required"
+
+
+async def test_select_video_reader_requires_enable_and_grant(api):
+    path = config_path(api)
+    config = yaml.safe_load(path.read_bytes())
+    pid = "test-reader"
+    plugin(
+        api.home,
+        pid,
+        contributes={"video_reader": {"factory": "build"}},
+        permissions=["network.public", "video.upload"],
+    )
+    for setting, reason in [
+        ({"enabled": False}, "not_enabled"),
+        ({"enabled": True}, "permission_pending"),
+    ]:
+        config["plugins"][pid] = {**setting, "config": {}}
+        write_yaml(path, config)
+        with pytest.raises(APIError, match="config_invalid") as exc:
+            await plan(api, {"/video/reader": pid})
+        assert exc.value.result["errors"][0]["code"] == reason
+    config["plugins"][pid]["approved_permissions"] = ["video.upload"]
+    write_yaml(path, config)
+    assert (await apply(api, await plan(api, {"/video/reader": pid, "/video/daily_minutes": 0})))[
+        "result"
+    ] == "restart_required"
+
+    def reader():
+        return next(
+            row for row in models_view(api.home, CID)["rows"] if row["kind"] == "video_reader"
+        )
+
+    assert reader()["plugin_id"] == pid
+    assert reader()["daily_minutes"] == 0
+    assert (await apply(api, await plan(api, {"/video/reader": None})))[
+        "result"
+    ] == "restart_required"
+    assert reader()["plugin_id"] is None

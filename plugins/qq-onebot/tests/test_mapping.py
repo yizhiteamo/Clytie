@@ -391,3 +391,10 @@ async def test_outbound_everyone_mention_rejects_even_a_mapped_actor(mapping, ct
     part = MentionPart(actor_id="owner", is_self=is_self, everyone=True)
     with pytest.raises(ValueError, match="^invalid_request$"):
         await mapping.encode_parts(ctx, intent([part]), {})
+
+
+def test_video_duration_unknown(mapping, ctx):
+    result, count = mapping.normalize_event(
+        ctx, event([segment("video", file="fictional-id", duration_s=12)]), "1000000000"
+    )
+    assert not count and result.message.parts[0].duration_s is None

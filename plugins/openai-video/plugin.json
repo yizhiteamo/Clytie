@@ -1,0 +1,99 @@
+{
+  "schema_version": 1,
+  "id": "openai-video",
+  "name": "看视频",
+  "summary": "在本机截取视频的画面和声音，交给模型描述。",
+  "category": "model",
+  "version": "0.1.0",
+  "requires": {
+    "sdk": ">=0.40,<1.0"
+  },
+  "dependencies": {},
+  "conflicts": [],
+  "entry": "plugin:Plugin",
+  "priority": 100,
+  "contributes": {
+    "video_reader": {
+      "factory": "create_reader"
+    }
+  },
+  "permissions": [
+    "network",
+    "subprocess",
+    "video.upload"
+  ],
+  "config": {
+    "type": "object",
+    "properties": {
+      "base_url": {
+        "type": "string",
+        "minLength": 1,
+        "x-ui": {
+          "label": "服务地址",
+          "help": "只填可信的服务地址。画面、声音和凭据会发往这里。"
+        },
+        "default": "https://api.openai.com/v1"
+      },
+      "api_key_ref": {
+        "type": "string",
+        "minLength": 1,
+        "x-ui": {
+          "label": "视频凭据",
+          "help": "填实例中已授权本插件读取的凭据引用名。",
+          "readonly": true
+        }
+      },
+      "model": {
+        "type": "string",
+        "minLength": 1,
+        "x-ui": {
+          "label": "视频模型",
+          "help": "需要支持 Responses 本机视频读取工具。",
+          "model": {
+            "purpose": "看视频"
+          },
+          "suggestions": [
+            "gpt-6.3-astra"
+          ]
+        },
+        "default": "gpt-6.3-astra"
+      },
+      "reasoning_effort": {
+        "type": "string",
+        "minLength": 1,
+        "x-ui": {
+          "label": "推理强度",
+          "help": "填服务商支持的推理强度。"
+        },
+        "default": "low"
+      },
+      "ffmpeg": {
+        "type": "string",
+        "minLength": 1,
+        "x-ui": {
+          "label": "ffmpeg",
+          "help": "在本机截取画面和声音的程序路径。"
+        },
+        "default": "ffmpeg"
+      },
+      "ffprobe": {
+        "type": "string",
+        "minLength": 1,
+        "x-ui": {
+          "label": "ffprobe",
+          "help": "在本机读取视频信息的程序路径。"
+        },
+        "default": "ffprobe"
+      }
+    },
+    "required": [
+      "api_key_ref"
+    ],
+    "additionalProperties": false
+  },
+  "data": {
+    "version": 1,
+    "on_uninstall": "keep"
+  },
+  "failure_default": {}
+}
