@@ -45,20 +45,29 @@ def bait(ctx):
 
 
 def check_switches(output, report):
-    # Compare only the switches the preset controls, including the required opt-in.
     expected = {name: "false" for name in codex.DISABLED}
     expected.update(dict.fromkeys(codex.KNOWN_ENABLED, "true"))
     expected["skip_host_skill_discovery"] = "true"
     states = {}
     for line in output.splitlines():
         parts = line.split()
-        if parts and parts[0] in expected:
-            key = parts[0]
-            states[key] = parts[-1].lower() if key not in states else "duplicate"
+        if not parts:
+            continue
+        key = parts[0]
+        states[key] = parts[-1].lower() if key not in states else "duplicate"
     report["known_enabled"] = sorted(k for k in codex.KNOWN_ENABLED if states.get(k) == "true")
-    wrong = sorted(k for k, v in expected.items() if states.get(k) != v)
+    wrong = {k for k, v in expected.items() if states.get(k) != v}
+    for name, value in states.items():
+        if value not in ("true", "false"):
+            wrong.add(name)
+        elif (
+            value == "true"
+            and name not in codex.KNOWN_ENABLED
+            and name not in codex.ALLOWED_ENABLED
+        ):
+            wrong.add(name)
     if wrong:
-        report["reason"] = ", ".join(wrong)
+        report["reason"] = ", ".join(sorted(wrong))
         raise CheckFailed("switch_mismatch")
 
 
