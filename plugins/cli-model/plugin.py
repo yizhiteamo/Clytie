@@ -10,6 +10,7 @@ from .checks import checkpoint, environment, fingerprint, key
 from .model import Model
 from .profiles import profiles
 from .quota import Reader, history
+from .resident import Resident
 from .runner import CheckFailed, clean_stale
 
 
@@ -52,6 +53,15 @@ class Plugin:
         self.task = None
         self.session = None
 
+    def resident_names(self):
+        return {
+            name
+            for (path, _), state in self.shared.items()
+            if path == self.ctx.storage.path
+            for binding in state["bindings"]
+            for name in binding.resident_profiles
+        }
+
     async def start(self, ctx):
         self.ctx = ctx
         self.profiles = profiles(thaw(ctx.config))
@@ -72,6 +82,23 @@ class Plugin:
             state.setdefault("gate", asyncio.Semaphore(p["max_concurrent"] if p else 1)),
         )
         state["bindings"].add(self.backend)
+        self.backend.resident_profiles = {
+            key for key, value in self.profiles.items() if value.get("resident")
+        }
+        residents = self.resident_names()
+        if len(residents) > 1:
+            peers = [other for (path, _), other in self.shared.items() if path == ctx.storage.path]
+            for peer in peers:
+                for b in peer["bindings"]:
+                    if b.name in residents and b.profile and b.profile.get("resident"):
+                        b.blocked = "multiple_resident"
+                        b.verify = None
+                if "resident" in peer:
+                    if "reader" in peer:
+                        await peer.pop("reader").stop()
+                    await peer.pop("resident").stop()
+            if p and p.get("resident"):
+                return
         if not p or not model or self.backend.blocked == "unisolated_agent":
             return
         saved = await ctx.storage.get(key(name, model))
@@ -97,6 +124,7 @@ class Plugin:
         async with self.probe.lock:
             if backend.verify is None:
                 return
+            before = self.ctx.clock.monotonic()
             result = await self.probe.read(self.ctx, backend.profile)
             if result is None:
                 return
@@ -105,10 +133,20 @@ class Plugin:
                 backend.blocked = "check_required"
             else:
                 backend.image = image
+                state = self.shared[self.shared_key]
+                if backend.profile.get("resident"):
+                    if "resident" not in state:
+                        state["resident"] = Resident(self.ctx, backend.profile, image)
+                    backend.resident = state["resident"]
+                    # The host bounds the entire plugin start, including the image probe.
+                    remaining = 8 - (self.ctx.clock.monotonic() - before)
+                    if not await backend.resident.ensure(timeout=max(0, min(6, remaining))):
+                        return
                 if backend.profile.get("quota"):
-                    state = self.shared[self.shared_key]
                     if "reader" not in state:
-                        reader = Reader(self.ctx, backend.name, backend.profile, image)
+                        reader = Reader(
+                            self.ctx, backend.name, backend.profile, image, backend.resident
+                        )
                         await reader.load()
                         state["reader"] = reader
                     backend.reader = state["reader"]
@@ -125,6 +163,8 @@ class Plugin:
                 del self.shared[self.shared_key]
                 if "reader" in state:
                     await state["reader"].stop()
+                if "resident" in state:
+                    await state["resident"].stop()
             del self.shared_key
         if self.task is not None:
             self.task.cancel()
@@ -164,6 +204,7 @@ class Plugin:
 
     async def status(self, request):
         rows = {}
+        residents = self.resident_names()
         for name, profile in self.profiles.items():
             last = await self.ctx.storage.get("checkpoint:" + name)
             snapshots = await history(self.ctx, name)
@@ -173,7 +214,9 @@ class Plugin:
                 if not binding.model:
                     continue
                 # Another binding of this model may already have verified the shared probe.
-                if binding.verify is not None:
+                if binding.verify is not None or (
+                    not binding.blocked and binding.resident and not binding.resident.connection
+                ):
                     environments.setdefault(binding.model, "environment_pending")
                 else:
                     environments[binding.model] = binding.blocked or "verified"
@@ -187,6 +230,15 @@ class Plugin:
                 agent=profile["agent"],
                 checkpoint=thaw(last) if last is not None else None,
             )
+            if name in residents:
+                service = state.get("resident")
+                rows[name]["resident"] = (
+                    service.status()
+                    if service
+                    else dict(uptime_seconds=None, last_rebuild_reason=None)
+                )
+                if len(residents) > 1:
+                    rows[name]["environment"] = "multiple_resident"
         return {"status": 200, "json": {"profiles": rows}}
 
     async def status_cli(self, args, api):

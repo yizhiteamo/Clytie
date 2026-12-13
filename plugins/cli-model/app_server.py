@@ -1,0 +1,289 @@
+"""Codex stdio transport. A single reader demultiplexes replies and thread events."""
+
+import asyncio
+import json
+import re
+import secrets
+
+from clytie.sdk import CancelToken, PluginUnavailable
+from clytie.sdk.types import ProcessResult
+
+from .presets import codex
+from .runner import CheckFailed, docker_args, kill_container
+
+COMPACT_LIMIT = 1_000_000
+RESIDENT_OPTIONS = [
+    *codex.OPTIONS,
+    'sandbox_mode="read-only"',
+    f"model_auto_compact_token_limit={COMPACT_LIMIT}",
+    'sqlite_home="/tmp/db"',
+    'log_dir="/tmp/log"',
+]
+
+
+def arguments(name, profile, image):
+    args = docker_args(name, None, profile["runner"])
+    return [
+        *args,
+        image,
+        profile["command"][0],
+        "app-server",
+        "--stdio",
+        "--strict-config",
+        *(arg for key in codex.DISABLED for arg in ("--disable", key)),
+        "--enable",
+        "skip_host_skill_discovery",
+        *(arg for opt in RESIDENT_OPTIONS for arg in ("-c", opt)),
+    ]
+
+
+async def bounded(clock, coro, seconds):
+    work = asyncio.create_task(coro)
+    alarm = asyncio.create_task(clock.sleep(seconds))
+    try:
+        await asyncio.wait((work, alarm), return_when=asyncio.FIRST_COMPLETED)
+        if not work.done():
+            raise TimeoutError
+        return work.result()
+    finally:
+        work.cancel()
+        alarm.cancel()
+        await asyncio.gather(work, alarm, return_exceptions=True)
+
+
+def message(value):
+    if isinstance(value, dict):
+        return str(value.get("message") or "")
+    return str(value or "")
+
+
+class Turn:
+    """Normalize v2 notifications to the existing preset's JSONL selector contract."""
+
+    def __init__(self, stats, bait):
+        self.stats = stats
+        self.bait = bait
+        self.events = []
+        self.usage = {}
+        self.id = None
+        self.started = False
+        self.done = asyncio.Event()
+        self.failure = None
+
+    def emit(self, kind, **fields):
+        self.events.append(dict(type=kind, **fields))
+
+    def receive(self, method, params):
+        if self.id and params.get("turnId") not in (None, self.id):
+            raise ValueError
+        if method == "thread/tokenUsage/updated":
+            raw = params["tokenUsage"]["last"]
+            self.usage = {
+                snake: raw.get(camel)
+                for snake, camel in [
+                    ("input_tokens", "inputTokens"),
+                    ("cached_input_tokens", "cachedInputTokens"),
+                    ("cache_write_input_tokens", "cacheWriteInputTokens"),
+                    ("output_tokens", "outputTokens"),
+                ]
+            }
+        elif method in ("turn/started", "turn/completed"):
+            turn = params["turn"]
+            if self.id and self.id != turn["id"]:
+                raise ValueError
+            self.id = turn["id"]
+            if method == "turn/started":
+                self.started = True
+                self.emit("turn.started")
+            else:
+                if turn["status"] == "completed":
+                    self.emit("turn.completed", usage=self.usage)
+                else:
+                    self.emit(
+                        "turn.failed", error={"message": message(turn.get("error")) or "failed"}
+                    )
+                self.done.set()
+        elif method in ("item/started", "item/updated", "item/completed"):
+            item = params["item"]
+            kind = item["type"]
+            # The server echoes the user input; it is not generated activity.
+            if kind == "userMessage":
+                return
+            if kind == "agentMessage":
+                kind = "agent_message"
+            if kind not in ("agent_message", "reasoning", "error"):
+                self.tool(kind)
+            if kind not in self.stats["item_types"]:
+                self.stats["item_types"].append(kind)
+            if (
+                kind == "error"
+                and self.bait
+                and (self.started or item.get("message") not in codex.STARTUP_WARNINGS)
+            ):
+                raise CheckFailed("unexpected_error_item")
+            self.emit(method.replace("/", "."), item={**item, "type": kind})
+        elif method == "error":
+            self.emit("error", message=message(params.get("error")) or "failed")
+        elif (
+            method in ("warning", "configWarning")
+            and params.get("message") in codex.STARTUP_WARNINGS
+        ):
+            self.emit("item.completed", item={"type": "error", "message": params["message"]})
+
+    def tool(self, name):
+        safe = name if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name) else "unknown"
+        self.stats["item_types"].append(safe)
+        raise CheckFailed("tool_activity")
+
+    def result(self):
+        if self.failure:
+            raise CheckFailed(self.failure)
+        return ProcessResult(
+            stdout=b"\n".join(json.dumps(e, ensure_ascii=False).encode() for e in self.events),
+            returncode=0,
+            stderr=b"",
+            truncated=False,
+        )
+
+
+class Connection:
+    def __init__(self, ctx, profile, image, on_failure):
+        self.ctx = ctx
+        self.name = "clytie-cli-" + secrets.token_hex(16)
+        self.args = arguments(self.name, profile, image)
+        self.on_failure = on_failure
+        self.seq = 0
+        self.pending = {}
+        self.turns = {}
+        self.writer = asyncio.Lock()
+        self.handle = self.reader = None
+        self.dead = False
+
+    async def start(self):
+        self.handle = await self.ctx.subprocess.start(self.args)
+        self.reader = asyncio.create_task(self.read())
+        await self.rpc(
+            "initialize",
+            clientInfo={"name": "cli_model", "version": "1.0"},
+            capabilities={"experimentalApi": True},
+        )
+        await self.write({"method": "initialized"})
+        settings = (await self.rpc("config/read", includeLayers=False)).get("config")
+        if (
+            not isinstance(settings, dict)
+            or settings.get("model_auto_compact_token_limit") != COMPACT_LIMIT
+            or settings.get("sqlite_home") != "/tmp/db"
+            or settings.get("log_dir") != "/tmp/log"
+            or settings.get("service_tier") not in (None, "default", "standard")
+        ):
+            raise CheckFailed("environment_mismatch")
+
+    def fail(self, reason):
+        if self.dead:
+            return
+        self.dead = True
+        for future in self.pending.values():
+            if not future.done():
+                future.set_result(None)
+        for turn in self.turns.values():
+            turn.failure = turn.failure or "unavailable"
+            turn.done.set()
+        self.on_failure(self, reason)
+
+    async def close(self):
+        self.fail("stopped")
+        if self.reader:
+            self.reader.cancel()
+            await asyncio.gather(self.reader, return_exceptions=True)
+        try:
+            if self.handle:
+                await self.handle.stop(timeout_s=1)
+        finally:
+            if self.handle:
+                await kill_container(self.ctx, self.name)
+
+    async def write(self, obj):
+        async with self.writer:
+            if self.dead:
+                raise CheckFailed("unavailable")
+            try:
+                await self.handle.write((json.dumps(obj, ensure_ascii=False) + "\n").encode())
+            except (PluginUnavailable, RuntimeError, OSError, ValueError):
+                self.fail("exit")
+                raise CheckFailed("unavailable") from None
+
+    async def rpc(self, method, **params):
+        self.seq += 1
+        key = self.seq
+        future = self.pending[key] = asyncio.get_running_loop().create_future()
+        try:
+            await self.write(
+                {"id": key, "method": method, **({"params": params} if params else {})}
+            )
+            reply = await future
+            if reply is None:
+                raise CheckFailed("unavailable")
+            if "error" in reply:
+                raise Rejection(message(reply["error"]))
+            return reply["result"]
+        finally:
+            self.pending.pop(key, None)
+
+    async def read(self):
+        cancel = CancelToken()
+        try:
+            while line := await self.handle.read_line(cancel):
+                self.dispatch(json.loads(line))
+            self.fail("exit")
+        except CheckFailed as exc:
+            self.fail(str(exc))
+        except (PluginUnavailable, RuntimeError, OSError):
+            self.fail("exit")
+        except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+            self.fail("protocol_error")
+
+    def dispatch(self, event):
+        if "method" not in event:
+            if not isinstance(event.get("result"), dict) and not isinstance(
+                event.get("error"), dict
+            ):
+                raise ValueError
+            key = event["id"]
+            if type(key) is not int or not 1 <= key <= self.seq:
+                raise ValueError
+            if (future := self.pending.get(key)) and not future.done():
+                future.set_result(event)
+            return
+        method = event["method"]
+        params = event.get("params") or {}
+        turn = self.turns.get(params.get("threadId"))
+        try:
+            if "id" in event or method.startswith(
+                (
+                    "item/command",
+                    "item/fileChange",
+                    "item/mcp",
+                    "item/plan",
+                    "item/autoApproval",
+                    "turn/plan",
+                    "turn/diff",
+                    "tool/",
+                )
+            ):
+                if turn:
+                    turn.tool(method.split("/")[-1])
+                raise CheckFailed("tool_activity")
+            if method == "thread/compacted":
+                raise ValueError
+            if turn:
+                turn.receive(method, params)
+            elif method.startswith(("item/", "turn/")):
+                raise ValueError
+        except CheckFailed as exc:
+            if turn:
+                turn.failure = str(exc)
+            raise
+
+
+class Rejection(Exception):
+    """RPC error text stays in memory for matching, never in logs."""

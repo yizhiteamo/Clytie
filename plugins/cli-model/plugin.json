@@ -16,7 +16,7 @@
     "cli_commands": [
       {
         "name": "check",
-        "help": "检查命令行隔离环境和诱饵，完整自检最多使用十次模型调用",
+        "help": "检查命令行隔离环境和诱饵，每次新建最多十次模型调用，常驻方式最多十一次",
         "args": {
           "type": "object",
           "additionalProperties": false,
@@ -110,6 +110,15 @@
               "enum": [
                 "codex"
               ]
+            },
+            "resident": {
+              "type": "boolean",
+              "default": false
+            },
+            "resident_restart_hours": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 72
             },
             "agent": {
               "type": "boolean"
@@ -357,7 +366,20 @@
           },
           "required": [
             "runner"
-          ]
+          ],
+          "dependentSchemas": {
+            "resident": {
+              "required": ["preset"],
+              "properties": {
+                "preset": {"const": "codex"},
+                "runner": {"properties": {"kind": {"const": "docker"}}}
+              }
+            },
+            "resident_restart_hours": {
+              "required": ["resident"],
+              "properties": {"resident": {"const": true}}
+            }
+          }
         },
         "x-ui": {
           "label": "命令行接入",

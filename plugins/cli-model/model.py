@@ -25,6 +25,7 @@ class Model:
         self.effort = effort
         self.gate = gate
         self.reader = None
+        self.resident = None
         self.verify = None
         self.image = None
         self.blocked = "check_required"
@@ -77,10 +78,13 @@ class Model:
                 return failure("unavailable")
         if self.blocked:
             return failure(self.blocked)
+        if self.resident and self.resident.ready.is_set() and not await self.resident.ensure():
+            return failure("unavailable")
         if self.reader:
             self.reader.schedule()
             if low := self.reader.low():
                 return failure("quota_exhausted", low)
+        queued = self.ctx.clock.monotonic()
         if self.gate.locked():
             wait = self.profile["wait_seconds"]
             if not wait:
@@ -104,7 +108,25 @@ class Model:
         code = None
         result = None
         images = []
+        stats = dict(mode="resident", item_types=[], startup_warnings=0) if self.resident else {}
         try:
+            if self.resident:
+                instructions, text, images, names = await prepare(
+                    req, None, self.profile, self.ctx.assets, cancel, self.ctx.log
+                )
+                turn = await self.resident.call(
+                    self.model,
+                    self.effort,
+                    instructions,
+                    text,
+                    images,
+                    names if req.tools else None,
+                    stats,
+                    wait=self.profile["wait_seconds"] - (started - queued),
+                )
+                if self.reader and self.reader.latest:
+                    return turn.model_copy(update={"quota": self.reader.latest})
+                return turn
             with exchange(self.ctx) as folder:
                 data, images, names = await prepare(
                     req, folder, self.profile, self.ctx.assets, cancel, self.ctx.log
@@ -153,8 +175,9 @@ class Model:
                 code=code,
                 ms=round((self.ctx.clock.monotonic() - started) * 1000),
                 exit_code=result.returncode if result else None,
-                output_bytes=len(result.stdout) if result else 0,
+                output_bytes=len(result.stdout) if result else stats.pop("output_bytes", 0),
                 images=len(images),
+                **stats,
             )
         if code not in ("busy", "cancelled"):
             await self.ctx.storage.set("last_error:" + self.name, code)

@@ -3,6 +3,8 @@
 import re
 
 VERSION = "0.177.3"
+SUPPORTS_RESIDENT = True
+HOME = "/home/codex/.codex"
 # 0.177.3 传 --disable 后仍开启。命令入口 shell_tool 和守护进程自启必须关闭。
 KNOWN_ENABLED = frozenset({"unified_exec", "daemon_updates"})
 # 仅允许这些附属开关为 true。已移除的开关仍会出现在 features list 中。

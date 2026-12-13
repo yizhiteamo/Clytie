@@ -8,6 +8,13 @@ import secrets
 from contextlib import contextmanager
 from datetime import datetime
 
+from .presets import codex
+
+RESIDENT_TMPFS = tuple(
+    f"{codex.HOME}/{name}"
+    for name in ("sessions", "archived_sessions", "thread-writer-locks", "tmp")
+)
+
 
 class CheckFailed(Exception):
     pass
@@ -86,15 +93,21 @@ def docker_args(name, folder, runner):
         str(runner.get("cpus", 2)),
         "--network",
         "bridge",
-        "--mount",
-        f"type=bind,src={folder},dst=/exchange,readonly",
     ]
+    if folder is not None:
+        args.extend(["--mount", f"type=bind,src={folder},dst=/exchange,readonly"])
     for volume, target in runner.get("volumes", {}).items():
         args.extend(["--mount", f"type=volume,src={volume},dst={target}"])
+    if folder is None:
+        for directory in RESIDENT_TMPFS:
+            args.extend(["--tmpfs", f"{directory}:rw,mode=1777"])
     return args
 
 
 def verify_mounts(mounts, folder, runner):
+    tmpfs = {"/tmp", "/work"}
+    if folder is None:
+        tmpfs.update(RESIDENT_TMPFS)
     expected = {v: k for k, v in runner.get("volumes", {}).items()}
     seen = set()
     for mount in mounts:
@@ -103,6 +116,8 @@ def verify_mounts(mounts, folder, runner):
             raise CheckFailed("unexpected_mount")
         seen.add(target)
         if target == "/exchange":
+            if folder is None:
+                raise CheckFailed("unexpected_mount")
             source = mount.get("Source", "")
             allowed = {str(folder)}
             if os.name == "nt":
@@ -117,9 +132,9 @@ def verify_mounts(mounts, folder, runner):
         elif target in expected:
             if mount.get("Type") != "volume" or mount.get("Name") != expected[target]:
                 raise CheckFailed("unexpected_mount")
-        elif target not in ("/tmp", "/work") or mount.get("Type") != "tmpfs":
+        elif target not in tmpfs or mount.get("Type") != "tmpfs":
             raise CheckFailed("unexpected_mount")
-    if not {"/exchange", *expected} <= seen:
+    if not set(expected) <= seen or (folder is not None and "/exchange" not in seen):
         raise CheckFailed("missing_mount")
 
 
@@ -203,20 +218,16 @@ async def launch(
             if not job.done():
                 job.cancel()
             await asyncio.gather(job, return_exceptions=True)
-            killed = await command(ctx, ["docker", "kill", name])
-            if killed.returncode:
-                # --rm can win the race. Require positive confirmation of absence.
-                remaining = await command(
-                    ctx,
-                    [
-                        "docker",
-                        "ps",
-                        "-a",
-                        "--filter",
-                        "name=^/" + name + "$",
-                        "--format",
-                        "{{.Names}}",
-                    ],
-                )
-                if checked(remaining).strip():
-                    raise CheckFailed("container_cleanup")
+            await kill_container(ctx, name)
+
+
+async def kill_container(ctx, name):
+    killed = await command(ctx, ["docker", "kill", name])
+    if killed.returncode:
+        # --rm can win the race. Require positive confirmation of absence.
+        remaining = await command(
+            ctx,
+            ["docker", "ps", "-a", "--filter", "name=^/" + name + "$", "--format", "{{.Names}}"],
+        )
+        if checked(remaining).strip():
+            raise CheckFailed("container_cleanup")

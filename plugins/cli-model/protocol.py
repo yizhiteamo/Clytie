@@ -1,5 +1,6 @@
 """Convert one request without retaining any conversation data."""
 
+import base64
 import json
 import secrets
 
@@ -42,7 +43,8 @@ async def prepare(req, folder, profile, assets, cancel, log):
     if req.tools:
         if not profile.get("schema_flag"):
             raise CheckFailed("invalid_request")
-        (folder / "schema.json").write_text(dump(schema(names)), encoding="utf8")
+        if folder is not None:
+            (folder / "schema.json").write_text(dump(schema(names)), encoding="utf8")
         lines.append("[工具说明]")
         lines.extend(dump(t.model_dump(mode="json")) for t in req.tools)
     count = sum(p.type == "image" for m in req.messages for p in m.parts)
@@ -83,8 +85,11 @@ async def prepare(req, folder, profile, assets, cancel, log):
                 if len(content) > 20 * 1024 * 1024:
                     raise CheckFailed("invalid_request")
                 filename = f"image-{len(images) + 1}.{ext}"
-                (folder / filename).write_bytes(content)
-                images.append(filename)
+                if folder is None:
+                    images.append(data_url(info.media_type, content))
+                else:
+                    (folder / filename).write_bytes(content)
+                    images.append(filename)
                 parts.append(f"[图片 {len(images)}]")
             else:
                 raise CheckFailed("invalid_request")
@@ -98,12 +103,18 @@ async def prepare(req, folder, profile, assets, cancel, log):
         lines.extend("[工具调用] " + dump(call.model_dump(mode="json")) for call in msg.tool_calls)
     if req.tools:
         lines.append("按输出格式给出下一步：回复，或者调用这些工具 " + dump(names))
+    if folder is None:
+        return "\n".join(instructions), "\n".join(lines), images, names
     (folder / "instructions.md").write_bytes("\n".join(instructions).encode())
     data = "\n".join(lines).encode()
     if profile["input"] == "file":
         (folder / "input.txt").write_bytes(data)
         data = None
     return data, images, names
+
+
+def data_url(media_type, content):
+    return f"data:{media_type};base64," + base64.b64encode(content).decode("ascii")
 
 
 def reject_constant(value):
