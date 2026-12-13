@@ -55,7 +55,7 @@ tool_scopes:
 - `exclude` 中的 ID 不在 `people` 中，或者是 `owner`；
 - `tool_scopes` 的值不是对象，或包含 `private`、`group`、`exclude` 以外的键。
 
-工具名不属于任何已启用插件时，只给出提示，不判为无效（插件可能暂时停用）。
+工具名不属于任何已启用插件时，只给出提示，不判为无效（插件可能暂时停用）。本体工具 `core_watch_video` 也可以写进 `tool_scopes`，不提示（B25a，video-spec §12.5）。
 
 B7f 起，`tool_scopes` 给某个工具列了一个角色，而这个角色在 `permissions` 中没有这个工具，或者不在工具清单的 `audience` 中时，也只给出提示：这个角色实际用不了它（chat-behavior-spec §12.5）。
 

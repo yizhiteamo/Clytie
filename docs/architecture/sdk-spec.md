@@ -710,3 +710,10 @@ backup.snapshot 的 capture 不得重入被捕获屏障暂停的本体存储队�
 - `ModelFeatures` 新增 `warnings: list[str] = []`，状态和模型页在对应后端旁显示。
 - 模型实现的 `features()` 可以报 `PluginUnavailable(code)`：作为后备时这个后端未启用，原因写成 `<字段路径>: <code>`；作为一个顺序的第一个后端时伴侣启动失败。
 - 原有插件不需要修改。规格见 model-backends-spec 第 10 节，决策记录见 ADR 0062。
+
+### SDK 0.40 看视频（B25a，2026-12-13）
+
+- `ChannelFeatures` 新增 `supports_video_fetch`；为真时 `fetch_media` 接受视频段，带 `max_bytes`。`VideoPart` 新增可选的 `duration_s`。
+- 新扩展点 `video_reader`：`probe(video, *, cancel) -> VideoInfo`、`read(video, *, question, max_seconds, cancel) -> VideoReading`。新类型 `VideoFile`、`VideoInfo`、`VideoReading`。
+- 新权限 `video.upload`，需要确认，只能由实现 `video_reader` 的插件声明。
+- 都是新增，已有插件不用修改。规格见 video-spec 第 12 节，决策记录见 ADR 0063。
