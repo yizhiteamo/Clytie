@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from clytie.sdk.cancellation import CancelToken
 from clytie.sdk.context import CredentialUnavailable, RevisionConflict, ServiceUnavailable
@@ -281,6 +282,14 @@ async def assert_feed_contract(feed):
     )
     assert await feed.stats() == before
     await assert_task_cancellation(feed.stats)
+
+
+def assert_public_proxy_contract(proxy):
+    address = proxy.url()
+    assert isinstance(address, str) and address == proxy.url()
+    target = urlsplit(address)
+    assert target.scheme == "http" and target.hostname == "127.0.0.1"
+    assert target.port and target.username and target.password
 
 
 async def assert_subprocess_contract(process):

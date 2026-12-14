@@ -661,6 +661,7 @@
     "video": {
       "type": "object",
       "properties": {
+        "fetcher": {"type": ["string", "null"], "minLength": 1, "default": null},
         "reader": {"type": ["string", "null"], "minLength": 1, "default": null},
         "max_seconds": {"type": "integer", "minimum": 10, "default": 1200},
         "daily_minutes": {"type": "integer", "minimum": 0, "default": 120},

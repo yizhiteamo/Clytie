@@ -196,6 +196,25 @@
       "version": "0.2.0"
     },
     {
+      "category": "tool",
+      "conflicts": [],
+      "dependencies": {},
+      "id": "link-video",
+      "name": "看链接",
+      "permissions": [
+        "network.public",
+        "subprocess"
+      ],
+      "release_notes": null,
+      "signature": null,
+      "source": {
+        "kind": "official",
+        "url": null
+      },
+      "summary": "从公开网页临时下载视频供观看。",
+      "version": "0.1.0"
+    },
+    {
       "category": "model",
       "conflicts": [],
       "dependencies": {},
@@ -383,7 +402,7 @@
         "url": null
       },
       "summary": "搜索公开来源并阅读网页图文",
-      "version": "0.3.0"
+      "version": "0.4.0"
     }
   ],
   "schema_version": 1

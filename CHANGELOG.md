@@ -1,5 +1,11 @@
 # 变更记录
 
+## B25b 看链接里的视频（SDK 0.42.0）
+
+- 新增扩展点 video_fetcher 和类型 LinkVideoInfo、FetchedVideo。同时声明 network.public 和 subprocess 的插件可使用 ctx.public_proxy。
+- 可选插件 link-video 通过本机公网代理运行 yt-dlp。模型页可在“看视频”中打开“看链接”，默认关闭。聊天视频和链接视频共用观看额度。
+- web-tools 0.4.0 读到视频预览时会提示网页里有视频。
+
 ## B23e 按会话保留（SDK 0.41.0）
 
 - 聊天回复和主动开口通过 `ModelRequest.session` 提供 `ModelSession`，包含不透明的会话标识、可见性版本和消息分段位置。其他用途默认为空。

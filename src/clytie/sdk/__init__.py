@@ -4,7 +4,13 @@ from .backup import BackupEntry, BackupProvider, BackupRequest, BackupSink, Back
 from .cancellation import Cancelled, CancelToken
 from .channel import ChannelUnavailable, MediaTooLarge
 from .clock import Clock
-from .context import CredentialUnavailable, PluginContext, ProcessHandle, WebSocketClosed
+from .context import (
+    CredentialUnavailable,
+    PluginContext,
+    ProcessHandle,
+    PublicProxy,
+    WebSocketClosed,
+)
 from .plugin import PluginUnavailable
 from .transcriber import AudioTooLong, Transcriber
 from .types import (
@@ -12,8 +18,10 @@ from .types import (
     ChannelState,
     FeedFeatures,
     FeedStats,
+    FetchedVideo,
     ForwardedMessage,
     ForwardPart,
+    LinkVideoInfo,
     ModelSession,
     ProactiveOutcome,
     ProactiveSubmission,
@@ -22,9 +30,10 @@ from .types import (
     VideoInfo,
     VideoReading,
 )
+from .video_fetcher import VideoFetcher
 from .video_reader import VideoReader
 
-__version__ = "0.41.0"
+__version__ = "0.42.0"
 __all__ = [
     "BackupEntry",
     "BackupProvider",
@@ -45,6 +54,10 @@ __all__ = [
     "MediaTooLarge",
     "ProcessHandle",
     "Transcript",
+    "FetchedVideo",
+    "LinkVideoInfo",
+    "VideoFetcher",
+    "PublicProxy",
     "VideoFile",
     "VideoInfo",
     "VideoReader",

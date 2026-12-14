@@ -152,6 +152,7 @@ class PageParser(HTMLParser):
         self.login = False
         self.captcha_input = False
         self.base = None
+        self.has_video = False
         self.preview = {}
         self.preview_images = {"og": [], "twitter": []}
         self.body_images = []
@@ -162,6 +163,10 @@ class PageParser(HTMLParser):
         content = " ".join((attrs.get("content") or "").split())
         if not content:
             return
+        if key in {"og:video", "og:video:url", "og:video:secure_url", "twitter:player"} or (
+            key == "og:type" and content.lower().startswith("video")
+        ):
+            self.has_video = True
         if key == "article:published_time":
             self.published = self.published or publication(content)
         family, _, field = key.partition(":")
@@ -302,6 +307,8 @@ class PageParser(HTMLParser):
         comments = self.text(self.comments)
         if comments:
             text += "\n页面中的评论：\n" + comments
+        if self.has_video:
+            text = "这个网页里有视频\n" + text
         return title or preview_title, text
 
 

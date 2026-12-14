@@ -157,7 +157,9 @@ class AbilityCatalog:
         return _fit(lines)
 
 
-def build_ability_catalog(config, manifests, *, allows_transcription=None, allows_video=None):
+def build_ability_catalog(
+    config, manifests, *, allows_transcription=None, allows_video=None, allows_links=None
+):
     settings = config.get("plugins", {})
     enabled = {
         key for key, entry in settings.items() if not key.startswith("x-") and entry.get("enabled")
@@ -200,7 +202,14 @@ def build_ability_catalog(config, manifests, *, allows_transcription=None, allow
             )
         )
         key = "core_watch_video"
-        entries.append(_Ability(reader, key, "看视频", "能看别人发来的视频", "", access))
+        fetcher = config.get("video", {}).get("fetcher")
+        links = (
+            fetcher in enabled
+            and "video_fetcher" in manifests.get(fetcher, {}).get("contributes", {})
+            and (allows_links is None or allows_links(fetcher))
+        )
+        description = "能看别人发来的视频和视频链接" if links else "能看别人发来的视频"
+        entries.append(_Ability(reader, key, "看视频", description, "", access))
         names.add(key)
         if access.private:
             private_names.add(key)

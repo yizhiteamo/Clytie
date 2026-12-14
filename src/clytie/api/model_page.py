@@ -47,6 +47,7 @@ def models_view(home, cid, *, source=None, running=True, report=None, manifests=
     routes = live_routes(configured_routes, live)
     rows = []
     transcribers = []
+    fetchers = []
     readers = []
 
     def layers_for(pid, schema):
@@ -97,6 +98,8 @@ def models_view(home, cid, *, source=None, running=True, report=None, manifests=
         data = manifest.data
         enabled = configured(config, pid)
         is_transcriber = bool(data["contributes"].get("transcriber"))
+        if "video_fetcher" in data["contributes"]:
+            fetchers.append(dict(id=pid, name=data["name"], enabled=enabled))
         is_reader = bool(data["contributes"].get("video_reader"))
         if not enabled and not is_transcriber and not is_reader:
             continue
@@ -181,6 +184,7 @@ def models_view(home, cid, *, source=None, running=True, report=None, manifests=
             effect="restart_required" if running else "stopped",
             fields=active["fields"] if active else [],
             source="companion" if "reader" in raw.get("video", {}) else "default",
+            fetcher=video.get("fetcher"),
             daily_minutes=video.get("daily_minutes", 120),
         )
     )
@@ -189,6 +193,7 @@ def models_view(home, cid, *, source=None, running=True, report=None, manifests=
     return {
         "rows": rows,
         "transcribers": transcribers,
+        "video_fetchers": fetchers,
         "video_readers": readers,
         "chat_plugin": chat["plugin"],
     }

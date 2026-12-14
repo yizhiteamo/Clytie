@@ -6,6 +6,7 @@ from datetime import datetime
 from clytie.kernel.ledger import EXEC_TERMINAL
 from clytie.sdk.types import Actor
 
+from . import link_video
 from .chat_time import history_stamp
 from .image_context import MEDIA_REMINDER
 from .policy import actor_label
@@ -75,6 +76,7 @@ class TaskHistory:
             videos = snapshot.images.videos
             registered = videos.copy() if videos is not None else None
             kept = []
+            added_links = set()
             size = 0
             clipped = False
             has_media = False
@@ -99,11 +101,15 @@ class TaskHistory:
                     break
                 if item.media_at is not None and len(lead) + item.media_at < single:
                     has_media = True
+                if snapshot.images.video_links is not None:
+                    added_links.update(link_video.urls(body, single))
                 kept.append((chat(item.role, text), positions, item.key))
             else:
                 break
         if videos is not None:
             videos.update(registered)
+        if snapshot.images.video_links is not None:
+            snapshot.images.video_links.update(added_links)
         self.next_label = next_label
         self.previous_time = previous
         note = HEADING + ("\n更早的省略了" if omitted or start or clipped else "")

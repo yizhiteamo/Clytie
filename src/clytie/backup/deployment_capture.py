@@ -157,6 +157,8 @@ def _checked_changes(home, root, cid, raw):
             return values == (None, None)
         if path == "/replies/source":
             return all(value in {"custom", "generated"} for value in values)
+        if path == "/video/fetcher":
+            return all(contributes(value, "video_fetcher") for value in values)
         if path == "/video/reader":
             return all(contributes(value, "video_reader") for value in values)
         if path == "/audio/transcriber":

@@ -220,6 +220,8 @@ def samples():
         asset,
         t.CurrentAppearance(description="fictional appearance", references=[asset]),
         t.MediaPart(),
+        t.LinkVideoInfo(url="https://fictional.invalid/", title="fictional", duration_s=6.5),
+        t.FetchedVideo(name="fictional.mp4", media_type="video/mp4", size_bytes=128),
         t.VideoFile(path="fictional.video", media_type="video/mp4", size_bytes=128),
         t.VideoInfo(duration_s=6.5, width=640, height=360, has_audio=True),
         t.VideoReading(text="fictional", watched_s=6.5, frames=6, rounds=3),

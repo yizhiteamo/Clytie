@@ -661,6 +661,7 @@
             "factory"
           ]
         },
+        "video_fetcher": {"$ref": "#/properties/contributes/properties/transcriber"},
         "video_reader": {"$ref": "#/properties/contributes/properties/transcriber"},
         "transcriber": {
           "type": "object",
@@ -1102,6 +1103,13 @@
     "config"
   ],
   "allOf": [
+    {
+      "if": {"properties": {"contributes": {"required": ["video_fetcher"]}}},
+      "then": {"properties": {"permissions": {
+        "contains": {"const": "network.public"},
+        "not": {"contains": {"const": "network"}}
+      }}}
+    },
     {
       "if": {"properties": {"permissions": {"contains": {"const": "video.upload"}}}},
       "then": {"properties": {"contributes": {"required": ["video_reader"]}}}

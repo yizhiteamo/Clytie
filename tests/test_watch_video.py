@@ -81,7 +81,11 @@ async def setup(tmp_path, *turns, duration=80, deadline=600, visible=True, **con
             return await original(cid, pid, point, key, *args, **options)
         assert point == key == "video_reader"
         file, token, *rest = args
-        assert file.path.parent == a.host.home / "run" / "tmp" / "video" / cid
+        root = a.host.home / "run" / "tmp" / "video" / cid
+        if file.path.parent.suffix == ".download":
+            assert file.path.parent.parent == root
+        else:
+            assert file.path.parent == root
         assert (
             file.path.read_bytes() == b"fictional" and not file.path.stat().st_mode & stat.S_IWUSR
         )
@@ -321,7 +325,7 @@ async def test_video_material_and_prompt_prefix(tmp_path):
     await a.receive(event(a))
     await a.drain()
     assert "[资料1] 视频（" in context_text(m.requests[-1])
-    assert WATCH not in m.requests[-1].tools
+    assert WATCH in m.requests[-1].tools and WATCH.name not in m.requests[-1].callable_tools
     a.clock.advance(24 * 60 * 60)
     await a.receive(event(a))
     await a.drain()
@@ -348,7 +352,11 @@ async def test_video_scope_and_recheck(tmp_path):
     assert not a.video.available(e.message.sender, e.conversation)
     await a.receive(video(a))
     await a.drain()
-    assert s.taken == 0 and WATCH not in m.requests[0].tools
+    assert (
+        s.taken == 0
+        and WATCH in m.requests[0].tools
+        and WATCH.name not in m.requests[0].callable_tools
+    )
     assert WATCH.name not in context_text(m.requests[0])
     a.config.pop("tool_scopes")
 
@@ -406,13 +414,14 @@ async def test_forward_unavailable_proactive_and_protection(tmp_path):
         )
     )
     await a.drain()
-    assert "[视频]" in context_text(m.requests[-1]) and WATCH not in m.requests[-1].tools
+    assert "[视频]" in context_text(m.requests[-1]) and WATCH in m.requests[-1].tools
+    assert WATCH.name not in m.requests[-1].callable_tools
     await a.receive(video(a))
     await a.drain()
     assert WATCH in m.requests[-1].tools
     await a.submit("owner_private", topic="fictional", reason="contract", tools=True)
     await a.drain()
-    assert WATCH not in m.requests[-1].tools
+    assert WATCH in m.requests[-1].tools and WATCH.name not in m.requests[-1].callable_tools
     a.protection.active = True
     for role in ("member", "owner"):
         e = event(a, scene="public_group", role=role)

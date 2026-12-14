@@ -356,10 +356,17 @@ class Companion:
         if not self.kernel:
             return {}
         notices = set(self.agent.boundary.warnings) | self._memory_notices
+        video = self.agent.video
+        notices.update(video.cleanup_warnings)
+        if video.fetcher and self.agent.config.get("plugins", {}).get(video.fetcher, {}).get(
+            "enabled"
+        ):
+            if not self.host.is_active(self.cid, video.fetcher):
+                notices.add("video_fetcher_unavailable")
         notices.update(self.agent.appearance_warnings)
         if any(
-            state.get("reason") == "ffmpeg_unavailable"
-            for state in self.host.states.get(self.cid, {}).values()
+            state.get("reason") == "ffmpeg_unavailable" and pid != video.fetcher
+            for pid, state in self.host.states.get(self.cid, {}).items()
         ):
             notices.add("video_reader_unavailable")
         if any(not c.channel.features().supports_history for c in self.catch_up.values()):

@@ -238,6 +238,10 @@ class ProcessHandle(Protocol):
     async def stop(self, timeout_s: float = 5) -> None: ...
 
 
+class PublicProxy(Protocol):
+    def url(self) -> str: ...
+
+
 class Subprocess(Protocol):
     async def start(
         self,

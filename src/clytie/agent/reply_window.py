@@ -6,7 +6,7 @@ from itertools import groupby
 
 from clytie.sdk.types import ChatMessage, MessageRef, TextPart
 
-from . import reply_references
+from . import link_video, reply_references
 from .chat_time import history_stamp
 from .video import number_videos
 
@@ -132,6 +132,10 @@ def render_window(history, batch, *, group, number, limits, refs, images, catch_
     for line in ordered:
         lead = prefixes[line.key]
         text = lead + line.body
+        if images and images.video_links is not None:
+            # The continuation contains the rest of every current message.
+            limit = None if line.key in batch_ids else single
+            images.video_links.update(link_video.urls(text, limit))
         visible_offsets = [
             (len(lead) + pos, slot)
             for pos, slot in line.offsets

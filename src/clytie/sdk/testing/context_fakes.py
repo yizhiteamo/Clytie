@@ -471,6 +471,11 @@ class FakeProcessHandle:
             self._stdout.feed_eof()
 
 
+class FakePublicProxy:
+    def url(self):
+        return "http://fictional:sample@127.0.0.1:1"
+
+
 class FakeSubprocess:
     def __init__(self, path, clock, result=None):
         self.path, self.clock, self.calls = Path(path), clock, []
@@ -639,6 +644,8 @@ class FakeContext:
             self.proactive = FakeProactive(self.clock)
         if "feed.submit" in permissions:
             self.feed = FakeFeed()
+        if {"network.public", "subprocess"} <= set(permissions):
+            self.public_proxy = FakePublicProxy()
         if "subprocess" in permissions:
             self.subprocess = FakeSubprocess(self.storage.path, self.clock)
         if channel:

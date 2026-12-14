@@ -20,6 +20,8 @@ from clytie.sdk.types import (
     DeliveryIntent,
     Denial,
     EventEnvelope,
+    FetchedVideo,
+    LinkVideoInfo,
     MemoryHit,
     ModelFeatures,
     ModelTurn,
@@ -56,6 +58,7 @@ FACTORIES = {
     "model": {"generate": True, "features": False, "quota": True},
     "embedder": {"embed": True},
     "transcriber": {"transcribe": True},
+    "video_fetcher": {"inspect": True, "fetch": True},
     "video_reader": {"probe": True, "read": True},
     "tool": {"idempotency_key": False, "prepare": True, "execute": True},
     "memory.retriever": {"search": True},
@@ -122,6 +125,11 @@ def assemble(runtime, *, role=None, primary=True, scope="companion"):
                         raise TypeError("features must return its SDK type")
             if point == "embedder" and implementation.dimension != declaration["dimension"]:
                 raise ValueError("embedder dimension does not match manifest")
+            if point == "video_fetcher":
+                inspect.signature(implementation.inspect).bind("", cancel=None)
+                inspect.signature(implementation.fetch).bind(
+                    "", directory=None, max_seconds=1, max_bytes=1, cancel=None
+                )
             if point == "video_reader":
                 inspect.signature(implementation.probe).bind(None, cancel=None)
                 inspect.signature(implementation.read).bind(
@@ -139,7 +147,15 @@ def assemble(runtime, *, role=None, primary=True, scope="companion"):
             Registration(point, key, declaration, implementation, runtime.priority, manifest.id)
         )
 
-    for point in ("channel", "model", "embedder", "transcriber", "video_reader", "notifier"):
+    for point in (
+        "channel",
+        "model",
+        "embedder",
+        "transcriber",
+        "video_reader",
+        "video_fetcher",
+        "notifier",
+    ):
         if point not in contributions or (scope == "instance" and point != "notifier"):
             continue
         if point in {"channel", "model"} and role is not None and role != point:
@@ -213,6 +229,8 @@ def validate_result(point, method, result):
         ("backup.snapshot", "capture"): BackupView,
         ("model", "generate"): ModelTurn,
         ("transcriber", "transcribe"): Transcript,
+        ("video_fetcher", "inspect"): LinkVideoInfo,
+        ("video_fetcher", "fetch"): FetchedVideo,
         ("video_reader", "probe"): VideoInfo,
         ("video_reader", "read"): VideoReading,
         ("channel", "send"): Receipt,

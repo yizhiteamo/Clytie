@@ -19,6 +19,8 @@ LABELS = {
     "stop_killed": "安全停止超时，已强制停止",
     "platform_offline": "平台已离线",
     "model_outage": "模型连接中断",
+    "video_fetcher_unavailable": "看链接的插件不可用，暂时不能看链接里的视频",
+    "video_fetcher_disabled": "看链接的插件没有启用，暂时不能看链接里的视频",
     "video_reader_unavailable": "找不到 ffmpeg，暂时不能看视频",
     "safety_belt": "触发了群聊安全带",
     "plugin_permission_pending": "有权限等你确认",
@@ -166,6 +168,8 @@ class Board:
         elapsed = {}
         now = self.clock.now()
         for cid, row in rows.items():
+            if "video_fetcher_unavailable" in (row.get("warnings") or []):
+                keys.add(f"video_fetcher_unavailable:{cid}")
             if "video_reader_unavailable" in (row.get("warnings") or []):
                 keys.add(f"video_reader_unavailable:{cid}")
             if outage := row.get("model_outage"):
@@ -173,7 +177,15 @@ class Board:
                 if duration > timedelta(minutes=10):
                     elapsed[f"model_outage:{cid}"] = duration // timedelta(minutes=1)
         self._sync(
-            self._select(PROBLEMS | {"undelivered", "model_outage", "video_reader_unavailable"}),
+            self._select(
+                PROBLEMS
+                | {
+                    "undelivered",
+                    "model_outage",
+                    "video_reader_unavailable",
+                    "video_fetcher_unavailable",
+                }
+            ),
             keys | elapsed.keys(),
         )
         for key, minutes in elapsed.items():
@@ -181,6 +193,14 @@ class Board:
 
     def permissions(self, notices):
         keys = set()
+        self._sync(
+            self._select({"video_fetcher_disabled"}),
+            {
+                "video_fetcher_disabled:" + n["companion_id"]
+                for n in notices
+                if n["code"] == "video_fetcher_disabled"
+            },
+        )
         audio = set()
         for notice in notices:
             if notice["code"] not in {

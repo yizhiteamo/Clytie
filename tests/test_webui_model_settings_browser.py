@@ -148,6 +148,7 @@ class SettingsAPI(FictionalAPI):
             )
             return dict(
                 rows=rows,
+                video_fetchers=[dict(id="example-fetch", name="虚构取视频", enabled=True)],
                 video_readers=[
                     dict(
                         id="example-video",
@@ -274,6 +275,7 @@ async def test_model_settings_and_notice_confirmation(tmp_path):
             await choose(tab, "看视频插件", "example-video")
             await tab.script("""{
                 const row = document.querySelector('select[aria-label="看视频插件"]').closest("fieldset");
+                row.querySelector('input[type="checkbox"]').click();
                 const input = row.querySelector('input[type="number"]');
                 input.value="0"; input.dispatchEvent(new Event("input"));
             }""")
@@ -307,6 +309,7 @@ async def test_model_settings_and_notice_confirmation(tmp_path):
                     "/attention/judge/model/plugin": "fake-model",
                     "/audio/transcriber": "example-speech",
                     "/video/reader": "example-video",
+                    "/video/fetcher": "example-fetch",
                     "/video/daily_minutes": 0,
                     "/memory/recollect/model": None,
                     "/attention/judge/model/config/model": "example-a",

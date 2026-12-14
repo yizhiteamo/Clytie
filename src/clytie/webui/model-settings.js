@@ -125,6 +125,22 @@ function models(data, form) {
       const picker = select(video ? "看视频插件" : "转写插件", choices, row.plugin_id);
       body.insertBefore(picker, summary);
       if (video) {
+        const sources = (data.video_fetchers || []).filter(t => t.enabled || t.id === row.fetcher);
+        const toggle = el("input");
+        toggle.type = "checkbox";
+        toggle.checked = !!row.fetcher;
+        toggle.disabled = !sources.length;
+        const source = select("看链接插件", sources.map(t => [t.id, t.name || t.id]), row.fetcher || sources[0]?.id);
+        source.hidden = !toggle.checked;
+        function setFetcher() {
+          source.hidden = !toggle.checked;
+          form.write("/video/fetcher", toggle.checked ? source.value : null, row.fetcher || null);
+        }
+        toggle.addEventListener("change", setFetcher);
+        source.addEventListener("change", setFetcher);
+        body.insertBefore(el("label", "", toggle, "看链接"), summary);
+        body.insertBefore(source, summary);
+        if (!sources.length) body.insertBefore(span("请先启用看链接的插件", "small muted"), summary);
         const label = el("label", "", "每天最多看几分钟");
         const minutes = el("input");
         minutes.type = "number";
