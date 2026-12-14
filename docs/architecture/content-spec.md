@@ -79,6 +79,7 @@
   - 其余行为与现有 HTTP 后端相同（runtime-services-spec §3.2）。
 - 被拒绝时返回明确的错误，不发起连接。
 - 同时声明 `network` 和 `network.public` 时，清单校验拒绝。
+- 子进程不经过这个 HTTP 后端。同时声明 `network.public` 和 `subprocess` 的插件，可以使用本体提供的只访问公网的本机代理，规则相同（video-spec §13.4，SDK 0.42）。
 
 ## 7. 资料保留（本体）
 

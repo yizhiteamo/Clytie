@@ -237,6 +237,7 @@
 | `http` | `network`；或 `network.public`（只访问公网，content-spec §6，SDK 0.19） |
 | `proactive` | `message.proactive`：提交主动话题与材料，文字由模型生成；直接发送只允许表情和媒体（见 §7.5 与 agent-spec §15） |
 | `subprocess` | `subprocess` |
+| `public_proxy` | 同时声明 `network.public` 和 `subprocess`（video-spec §13.4，SDK 0.42） |
 
 ## 5. 扩展点签名
 
@@ -724,3 +725,9 @@ backup.snapshot 的 capture 不得重入被捕获屏障暂停的本体存储队�
 - 两个标识均为非空字符串。计数为整数，满足 `0 <= head_count <= stable_count <= len(messages)`。稳定部分止于续文之前，没有续文时止于本轮状态之前。
 - 只在聊天用途（回复和主动开口）中由本体填写。和可见性有关的变化发生时，`epoch` 改变；具体列表见 model-backends-spec 第 12.7 节。
 - 不支持会话的模型插件忽略这个字段，行为不变。规格见 model-backends-spec 第 12.7 节，决策记录见 ADR 0064。
+
+### SDK 0.42 看链接里的视频（B25b）
+
+- 新扩展点 `video_fetcher`：`inspect(url, *, cancel) -> LinkVideoInfo`、`fetch(url, *, directory, max_seconds, max_bytes, cancel) -> FetchedVideo`。新类型 `LinkVideoInfo`、`FetchedVideo`。实现它的插件必须声明 `network.public`，不能声明 `network`。
+- 新服务 `ctx.public_proxy`：`url() -> str`，返回本体提供的只访问公网的本机代理地址（带随机的用户名和口令）。只提供给同时声明了 `network.public` 和 `subprocess` 的插件，用于让子进程的网络请求也遵守 content-spec §6 的规则。
+- 都是新增，已有插件不用修改。规格见 video-spec 第 13 节，决策记录见 ADR 0065。

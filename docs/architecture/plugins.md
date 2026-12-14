@@ -27,6 +27,8 @@ plugins/<id>/
 | `model` | 提供一个生成模型 |
 | `embedder` | 提供文本向量（记忆检索用） |
 | `transcriber` | 把语音转成文字（voice-spec §4，SDK 0.25；SDK 0.26 起带提示词表） |
+| `video_reader` | 看视频，返回带时间点的描述（video-spec §12.1，SDK 0.40） |
+| `video_fetcher` | 从链接取视频文件（video-spec §13.3，SDK 0.42） |
 | `tool` | 提供一个给模型调用的能力 |
 | `behavior.<环节>` | 在消息流程的某个环节施加影响（见第 3 节） |
 | `context_section` | 向上下文贡献一段内容（有预算） |
@@ -97,7 +99,7 @@ plugins/<id>/
 | `peer` | 使用伴侣通道 |
 | `model.invoke` | 自行调用模型（计入额度）。用伴侣当前的模型，不附加人设、记忆和聊天记录（runtime-services-spec §6；记忆整理插件例外） |
 | `network` | 访问网络 |
-| `network.public` | 只访问公网（本机和内网一律拒绝），按别人给的网址访问网页的插件用它（content-spec §6） |
+| `network.public` | 只访问公网（本机和内网一律拒绝），按别人给的网址访问网页的插件用它（content-spec §6）；同时声明 `subprocess` 时，本体提供只访问公网的本机代理给子进程用（video-spec §13.4） |
 | `assets.write` | 写入资产库 |
 | `appearance.read` | 只读本伴侣当前的形象描述和参考图，参考图只在本次调用中有效；启用时提示参考图会发给画图服务商（comic-spec §8.1） |
 | `media.inbound.read` | 在本次工具调用中读取她用编号点名的聊天图片，只拿到临时引用；需要确认（image-input-spec §3、§6） |
