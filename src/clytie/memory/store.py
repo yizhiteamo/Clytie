@@ -275,7 +275,7 @@ class MemoryStore:
         origin_binding=origins.UNSET,
     ):
         old = self.get_raw(record.record_id)
-        if old is not None:
+        if old is not None and operator != "core:recollect":
             self._revised = True
         parent = content_hash(old) if old else None
         if origin_binding is origins.UNSET:
