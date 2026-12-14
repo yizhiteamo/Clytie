@@ -75,6 +75,7 @@ from .image_inputs import InvalidImageInput, resolve_image_inputs
 from .judgment import AttentionJudgments
 from .materials import NOTICE, RECALL, Materials, recall_material, source_host
 from .model_outage import ModelOutage, ModelUnreachable
+from .model_session import ChatSessions
 from .persona import Persona
 from .plugin_models import PluginModels
 from .policy import (
@@ -417,6 +418,7 @@ class Agent:
         self.routing = Routing(self)
         self.persona = Persona(persona_root, config)
         self.prefix_trace = PrefixTrace(self, persona_root.parent)
+        self.chat_sessions = ChatSessions()
         self.appearance = Appearance()
         self.appearance_warnings = []
         self.appearance_summary = None
@@ -451,6 +453,10 @@ class Agent:
             changed=self.rebuild_memory,
         )
         self.memory.store.changed = self.rebuild_memory
+        self.memory.store.on_visibility_change = self.chat_sessions.invalidate
+        self.ledger.on_visibility_change = self.chat_sessions.invalidate
+        self.admission.on_visibility_change = self.chat_sessions.invalidate
+        self.protection.on_visibility_change = self.chat_sessions.invalidate
         self.outbound.memory_guard = self.memory.guard
         self.memory_context = memory_context
         self.batches, self.background, self.warnings = {}, set(), []
@@ -868,6 +874,11 @@ class Agent:
     async def receive(self, event, *, holding=None, historical=False, feed_error=None):
         if event.companion_id != self.cid:
             raise ValueError("wrong companion")
+        if (
+            getattr(event, "type", None) == "conversation.notice"
+            and getattr(getattr(event, "notice", None), "kind", None) == "recall"
+        ):
+            self.chat_sessions.invalidate(event.conversation.conversation_id)
         if not await self.admission.accept_checked(event):
             return None
         if event.addressed is not None:
@@ -1681,6 +1692,11 @@ class Agent:
             if WATCH in specs:
                 model_tools.append(WATCH)
         request = ModelRequest(
+            session=self.chat_sessions.describe(self, conversation, snapshot, messages)
+            if purpose == "reply"
+            and snapshot is not None
+            and not isinstance(conversation, FeedScene)
+            else None,
             messages=messages,
             tools=model_tools,
             callable_tools=[spec.name for spec in specs] if stable_tools else None,

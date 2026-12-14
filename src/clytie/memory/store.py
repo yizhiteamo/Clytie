@@ -64,6 +64,7 @@ class MemoryStore:
         self.config, self.instance = config, instance
         self.changed = None
         self._pending_changed = False
+        self.on_visibility_change = None
         self.transient = transient
         self.coordination = coordination
         if readonly and not transient:
@@ -183,6 +184,7 @@ class MemoryStore:
         with self.coordination.commit() if self.coordination else nullcontext():
             self.db.execute("BEGIN IMMEDIATE")
             self._pending_changed = False
+            self._revised = False
             try:
                 yield
                 self.set_meta("generation", self.meta("generation", 0) + 1)
@@ -194,6 +196,9 @@ class MemoryStore:
                 self._pending_changed = False
                 raise
             changed, self._pending_changed = self._pending_changed, False
+            revised = self._revised
+        if revised and self.on_visibility_change:
+            self.on_visibility_change()
         if changed and self.changed:
             self.changed()
 
@@ -270,6 +275,8 @@ class MemoryStore:
         origin_binding=origins.UNSET,
     ):
         old = self.get_raw(record.record_id)
+        if old is not None:
+            self._revised = True
         parent = content_hash(old) if old else None
         if origin_binding is origins.UNSET:
             origin_binding = (

@@ -44,7 +44,7 @@ def install(home, permissions):
 
 
 def test_sdk_video_compatibility_and_manifest(tmp_path):
-    assert __version__ == "0.40.0"
+    assert __version__ == "0.41.0"
     assert not ChannelFeatures(
         max_text_chars=100,
         supports_react=False,

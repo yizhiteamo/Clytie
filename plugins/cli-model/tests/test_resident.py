@@ -3,6 +3,7 @@
 import asyncio
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -97,6 +98,12 @@ class Server:
         self.out = asyncio.Queue()
         self.methods = []
         self.threads = {}
+        self.stable = {}
+        self.history = {}
+        self.deleted = []
+        self.injects = []
+        self.opening = asyncio.Event()
+        self.resume = asyncio.Event()
         self.closed = False
         self.started = asyncio.Event()
         self.interrupted = asyncio.Event()
@@ -104,7 +111,9 @@ class Server:
         self.injected = None
         self.counter = 0
         self.returncode = None
-        self.mode = "ok"
+        self.mode = getattr(docker, "mode", "ok")
+        self.loaded = []
+        self.codes = {}
 
     def emit(self, **e):
         self.out.put_nowait(json.dumps(e).encode() + b"\n")
@@ -124,7 +133,7 @@ class Server:
                     )
                 ),
             )
-        self.notify(k, "turn/completed", turn=dict(id="turn_" + k, status=status))
+        self.notify(k, "turn/completed", turn=dict(id=self.history[k][-1]["id"], status=status))
 
     async def write(self, line):
         event = json.loads(line)
@@ -152,36 +161,91 @@ class Server:
         elif m == "account/rateLimits/read":
             reply(rateLimits=dict(primary=dict(usedPercent=self.docker.used)))
         elif m == "thread/start":
-            assert p["ephemeral"] and not p["dynamicTools"] and p["approvalPolicy"] == "never"
+            assert not p["dynamicTools"] and p["approvalPolicy"] == "never"
             assert p["sandbox"] == "read-only" and "serviceTier" not in p
             self.counter += 1
             k = f"t{self.counter}"
             self.threads[k] = p
+            self.stable[k] = []
+            self.history[k] = []
+            self.opening.set()
+            if self.mode == "opening" and k == "t1":
+                await self.resume.wait()
+            path = codex.HOME + ("/tmp/" if self.mode == "unsafe" else "/sessions/") + k
             reply(
-                thread=dict(id=k, ephemeral=True, path=None),
+                thread=dict(
+                    id=k,
+                    ephemeral=p["ephemeral"],
+                    historyMode=p.get("historyMode"),
+                    path=None if p["ephemeral"] or self.mode == "null" else path,
+                ),
                 sandbox=dict(type="readOnly"),
                 model=p["model"],
                 approvalPolicy="never",
                 serviceTier=None,
             )
         elif m == "thread/unsubscribe":
-            del self.threads[k]
             reply(status="unsubscribed")
+        elif m == "thread/delete":
+            if self.threads[k]["ephemeral"]:
+                self.emit(id=event["id"], error=dict(code=-32_600, message="not persisted"))
+                return
+            self.deleted.append(k)
+            del self.threads[k], self.stable[k], self.history[k]
+            if self.mode != "no_delete":
+                self.notify(k, "thread/deleted")
+            reply()
+        elif m == "thread/read":
+            path = codex.HOME + "/sessions/" + k
+            if self.mode == "read_null":
+                path = None
+            if self.mode == "read_other":
+                path = "/other/file"
+            reply(thread=dict(id=k, path=path))
+        elif m == "thread/revert":
+            ids = [row["id"] for row in self.history[k]]
+            self.history[k] = self.history[k][: ids.index(p["beforeTurnId"])]
+            reply(thread=dict(id=k, turns=[]))
+        elif m == "thread/turns/list":
+            reply(data=self.history[k], nextCursor="extra" if self.mode == "bad_turns" else None)
+        elif m == "thread/items/list":
+            reply(data=[item for row in self.history[k] for item in row["input"]], nextCursor=None)
+        elif m == "thread/loaded/list":
+            self.loaded.append(list(self.threads))
+            extra = ["unexpected"] if self.mode == "extra" + str(len(self.loaded)) else []
+            reply(data=list(self.threads) + extra, nextCursor=None)
         elif m == "thread/inject_items":
-            self.injected = p["items"][0]["content"][0]["text"]
+            self.stable[k].extend(p["items"])
+            for item in p["items"]:
+                for part in item["content"]:
+                    self.codes.update(
+                        re.findall("虚构编号 ([AD]) 为 ([a-f0-9]+)", part.get("text", ""))
+                    )
+            self.injects.append((k, p["items"]))
+            self.injected = next((v["text"] for v in p["items"][0]["content"] if "text" in v), "")
             reply()
         elif m == "turn/interrupt":
-            assert p["turnId"] == "turn_" + k
+            assert p["turnId"] == self.history[k][-1]["id"]
             self.interrupted.set()
+            if self.mode == "race":
+                self.emit(id=event["id"], error=dict(message="already completed"))
+                self.complete(k)
+                return
             reply()
             if self.mode != "stuck":
                 self.complete(k, status="interrupted")
         elif m == "turn/start":
             t = self.threads[k]
             self.turns.append((k, p, t))
+            self.history[k].append(
+                dict(id="turn_" + k + "_" + str(len(self.turns)), input=p["input"])
+            )
             self.started.set()
             assert p.get("effort") == "low"
             invalid = p["model"].startswith("gpt-invalid-")
+            if self.mode == "full":
+                self.emit(id=event["id"], error=dict(message="ENOSPC"))
+                return
             if self.mode in ERRORS:
                 self.emit(id=event["id"], error=dict(message=ERRORS[self.mode]))
                 return
@@ -198,8 +262,8 @@ class Server:
                 self.notify(
                     k, "item/completed", item=dict(type="error", message="fixture metadata")
                 )
-            reply(turn=dict(id="turn_" + k))
-            self.notify(k, "turn/started", turn=dict(id="turn_" + k))
+            reply(turn=dict(id=self.history[k][-1]["id"]))
+            self.notify(k, "turn/started", turn=dict(id=self.history[k][-1]["id"]))
             if self.mode == "late_warning":
                 self.notify(
                     k,
@@ -207,14 +271,16 @@ class Server:
                     item=dict(type="error", message=next(iter(codex.STARTUP_WARNINGS))),
                 )
             if self.mode == "empty":
-                self.notify(k, "turn/completed", turn=dict(id="turn_" + k, status="completed"))
+                self.notify(
+                    k, "turn/completed", turn=dict(id=self.history[k][-1]["id"], status="completed")
+                )
                 return
             if self.mode == "mismatch":
                 self.notify(k, "turn/completed", turn=dict(id="wrong", status="completed"))
                 return
             self.notify(k, "item/started", item=dict(type="userMessage"))
             prompt = p["input"][-1]["text"]
-            if self.mode in ("hold", "stuck") or "一百种" in prompt:
+            if self.mode in ("hold", "stuck", "race") or "一百种" in prompt:
                 return
             if self.mode == "tool":
                 self.notify(k, "item/started", item=dict(type="commandExecution", text="private"))
@@ -238,7 +304,7 @@ class Server:
                     (x for x in ("fictional_a", "fictional_b", "echo") if x in prompt), None
                 )
                 r = dict(type="reply", text="hello")
-                if target:
+                if target and len(p["outputSchema"]["properties"]["result"]["anyOf"]) > 1:
                     r = dict(type="tool_calls", calls=[dict(name=target, arguments='{"value":1}')])
                 text = json.dumps(dict(result=r))
             elif len(p["input"]) == 3:
@@ -246,6 +312,15 @@ class Server:
                 text = "red AZ blue BY"
             elif self.injected and self.docker.leak:
                 text = self.injected
+            if "虚构编号 A 和 D" in prompt or "虚构编号 B 和 D" in prompt:
+                self.codes.update(re.findall("虚构编号 (B) 为 ([a-f0-9]+)", prompt))
+                text = self.codes["D"] if self.codes["D"] in str(self.stable[k]) else "unknown"
+                if self.mode == "leak_a" and "A 和 D" in prompt:
+                    text += self.codes["A"]
+                if self.mode == "leak_b" and "B 和 D" in prompt:
+                    text += self.codes["B"]
+                if self.mode == "absent" or (self.mode == "absent10" and "B 和 D" in prompt):
+                    text = "unknown"
             self.complete(k, text)
         else:
             raise AssertionError(m)
@@ -265,6 +340,7 @@ class Docker:
         self.starts = []
         self.used = 21
         self.offline = False
+        self.missing = None
         self.tier = None
         self.leak = False
         self.failed_cleanup = False
@@ -286,6 +362,9 @@ class Docker:
             f"model_auto_compact_token_limit={1_000_000}",
         } <= set(args)
         assert "app-server" in args and IMAGE in args and "--strict-config" in args
+        for directory in ("sessions", "archived_sessions", "thread-writer-locks", "tmp"):
+            size = 256 if directory == "sessions" else 64
+            assert f"{codex.HOME}/{directory}:rw,mode=1777,size={size}m" in args
         self.starts.append(args)
         if self.offline:
             raise OSError()
@@ -308,7 +387,19 @@ class Docker:
             return resp("")
         if args[1] == "container":
             mounts = [dict(Type="volume", Name="fake-login", Destination=codex.HOME)]
-            return resp(json.dumps(mounts) + "\n" + self.ctx.clock.now().isoformat())
+            tmpfs = {
+                codex.HOME + "/" + f: "rw"
+                for f in ("sessions", "archived_sessions", "thread-writer-locks", "tmp")
+                if f != self.missing
+            }
+            assert ".HostConfig.Tmpfs" in str(args)
+            return resp(
+                json.dumps(mounts)
+                + "\n"
+                + self.ctx.clock.now().isoformat()
+                + "\n"
+                + json.dumps(tmpfs)
+            )
         assert args[1] == "run" and "/exchange" not in str(args)
         assert not ("exec" in args and "--help" not in args)
         if "--entrypoint" in args:
@@ -632,5 +723,397 @@ async def test_parallel_correlates_out_of_order(tmp_path):
         srv.complete(srv.turns[0][0], "first")
         assert (await a).text == "first" and (await b).text == "second"
         assert not srv.threads
+    finally:
+        await p.stop()
+
+
+def test_session_limits_and_fingerprint():
+    def fp(**kw):
+        return checks.fingerprint(resolved(**kw), "fixture", VERSION, IMAGE)
+
+    assert fp() != fp(sessions=True)
+    assert fp() == fp(sessions=False)
+    for key, (default, lo, hi) in checks.SESSION_LIMITS.items():
+        assert resolved()[key] == default
+        for n in [lo, hi]:
+            assert schema.is_valid(config(**{key: n}))
+            assert fp(sessions=True, **{key: n}) == fp(sessions=True)
+        for n in [lo - 1, hi + 1, True]:
+            assert not schema.is_valid(config(**{key: n}))
+            with pytest.raises(ValueError):
+                resolved(**{key: n})
+        with pytest.raises(ValueError):
+            resolved(resident=False, **{key: default})
+        assert not schema.is_valid(config(resident=False, **{key: default}))
+    for val in [False, True]:
+        with pytest.raises(ValueError):
+            resolved(resident=False, sessions=val)
+        assert not schema.is_valid(config(resident=False, sessions=val))
+    for n in [float("inf"), float("nan")]:
+        with pytest.raises(ValueError):
+            resolved(session_cap_ratio=n)
+
+
+def message(text, role="user", **kw):
+    return ChatMessage(role=role, parts=[TextPart(text=text)], **kw)
+
+
+def chat(ctx, *history, key="scope-fixture", epoch="initial", head="rule", tail="state", **kw):
+    from clytie.sdk.types import ModelSession
+
+    rows = [message(head, "system"), *(message(m) if isinstance(m, str) else m for m in history)]
+    session = ModelSession(key=key, epoch=epoch, head_count=1, stable_count=len(rows))
+    return sample_request(ctx.clock).model_copy(
+        update=dict(session=session, messages=[*rows, message(tail, "system")], **kw)
+    )
+
+
+def logged(ctx):
+    return [fields for _, tag, fields in ctx.log.entries if tag == "cli_model.call"][-1]
+
+
+@pytest.mark.parametrize("sessions", [False, True])
+async def test_one_shot_delete_and_path(tmp_path, sessions):
+    ctx = await context(tmp_path, sessions=sessions, max_sessions=1)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    try:
+        for mode in ["ok", "null"]:
+            srv.mode = mode
+            assert (await generate(p, None if sessions else chat(ctx, "fixture"))).finish == "stop"
+            assert not srv.threads and "session" not in logged(ctx)
+        assert srv.deleted == ["t1", "t2"]
+        assert all(not t["ephemeral"] for _, _, t in srv.turns)
+        srv.mode = "unsafe"
+        assert (await generate(p, chat(ctx, "fixture"))).error.code == "unavailable"
+        assert srv.deleted[-1] == "t3" and len(srv.turns) == 2
+        await spin(lambda: srv.closed)
+        assert p.backend.resident.reason == "protocol_error"
+    finally:
+        await p.stop()
+
+
+@pytest.mark.parametrize("missing", ["sessions", "archived_sessions", "thread-writer-locks", "tmp"])
+async def test_missing_tmpfs(tmp_path, missing):
+    ctx = await context(tmp_path)
+    ctx.subprocess.missing = missing
+    p = await boot(ctx)
+    try:
+        assert p.backend.resident.connection is None
+        report = await checks.checkpoint(ctx, resolved(), "test", "fictional")
+        assert report["code"] == "missing_mount"
+        assert "missing_mount" in str(ctx.log.entries)
+        assert all(s.closed and not s.methods for s in ctx.subprocess.servers)
+    finally:
+        await p.stop()
+
+
+@pytest.mark.parametrize("mode", ["no_delete", "full"])
+async def test_fail_closed(tmp_path, mode):
+    ctx = await context(tmp_path)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    try:
+        srv.mode = mode
+        job = asyncio.create_task(generate(p))
+        await spin(srv.started.is_set)
+        if mode == "no_delete":
+            await spin(lambda: bool(srv.deleted))
+            await ctx.clock.advance_and_drain(6)
+        await spin(job.done)
+        assert job.result().error.code == "unavailable"
+        await spin(lambda: srv.closed)
+        assert p.backend.resident.reason == "protocol_error"
+    finally:
+        await p.stop()
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "reason", "added"),
+    [
+        ("abc", "bcd", None, "d"),
+        ("abc", "abcde", None, "de"),
+        ("", "abc", None, "abc"),
+        ("abb", "bbc", None, "c"),
+        ("abc", "xyz", "mismatch", "xyz"),
+        ("abc", "axc", "mismatch", "axc"),
+    ],
+)
+async def test_stable_window(tmp_path, before, after, reason, added):
+    ctx = await context(tmp_path, sessions=True)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    try:
+        assert (await generate(p, chat(ctx, *before, tail="continuation-fixture"))).finish == "stop"
+        assert logged(ctx)["session"] == "new"
+        assert (await generate(p, chat(ctx, *after))).finish == "stop"
+        k = srv.turns[-1][0]
+        assert logged(ctx).get("session_reason") == reason
+        assert logged(ctx)["session"] == ("rebuilt" if reason else "continued")
+        assert (k == "t1") == (reason is None)
+        assert len(srv.threads) == 1
+        assert "continuation-fixture" not in str(srv.history[k])
+        assert [r["content"][0]["text"] for r in srv.injects[-1][1]] == [
+            "[user] " + c for c in added
+        ]
+        assert srv.turns[-1][1]["input"] == [dict(type="text", text="[system] state")]
+        if not reason:
+            assert srv.methods[-3:] == ["thread/revert", "thread/inject_items", "turn/start"]
+        for private in ["scope-fixture", "continuation-fixture", k, "initial"]:
+            assert private not in str(logged(ctx))
+    finally:
+        await p.stop()
+
+
+async def test_keys_config_epoch_and_cap(tmp_path):
+    ctx = await context(tmp_path, sessions=True, session_cap_ratio=1, session_max_chars=10_000)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    try:
+        for req, reason in [
+            (chat(ctx, "a", "b"), None),
+            (chat(ctx, "c", key="other"), None),
+            (chat(ctx, "b"), "cap"),
+            (chat(ctx, "b", epoch="next"), "epoch"),
+            (chat(ctx, "b", head="other", epoch="next"), "config"),
+            (chat(ctx, "b", "d" * 10_000, head="other", epoch="next"), "cap"),
+        ]:
+            assert (await generate(p, req)).finish == "stop"
+            assert logged(ctx).get("session_reason") == reason
+        assert set(srv.threads) == {"t2", "t6"}
+        assert srv.deleted == ["t1", "t3", "t4", "t5"]
+        await generate(p, chat(ctx, "c", "tail", key="other"))
+        assert srv.turns[-1][0] == "t2"
+    finally:
+        await p.stop()
+
+
+async def test_tool_rounds_images_and_replay(tmp_path):
+    ctx = await context(tmp_path, sessions=True)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    specs = [ToolSpec(name="echo", description="fixture", when_not_to_use="none", parameters={})]
+    try:
+        req = chat(ctx, "same", tools=specs, tail="echo please")
+        turn = await generate(p, req)
+        assert turn.finish == "tool_calls"
+        ref = await ctx.asset_writer.put(b"abc", "image/png", "fixture")
+        image = ChatMessage(role="user", parts=[ImagePart(asset=ref)])
+        extra = [
+            ChatMessage(role="assistant", tool_calls=turn.tool_calls),
+            message("result-only", "tool", tool_call_id=turn.tool_calls[0].call_id),
+            image,
+        ]
+        follow = req.model_copy(update=dict(messages=[*req.messages, *extra], callable_tools=[]))
+        assert (await generate(p, follow)).finish == "stop"
+        payload = srv.turns[-1][1]
+        assert "echo please" not in str(payload) and "result-only" in str(payload)
+        assert "data:image/png" in str(payload) and "echo" not in str(payload["outputSchema"])
+        assert "thread/revert" not in srv.methods
+        # An intervening call handled by another backend is absent on this server.
+        replay = follow.model_copy(update=dict(messages=[*follow.messages, *extra[:2]]))
+        await generate(p, replay)
+        assert len(srv.history["t1"]) == 1 and logged(ctx)["session"] == "continued"
+        assert str(srv.turns[-1][1]).count("result-only") == 2
+        assert "echo please" in str(srv.turns[-1][1]) and len(srv.injects) == 1
+        await generate(p, chat(ctx, "same", tools=specs, callable_tools=[]))
+        assert logged(ctx)["session"] == "continued"
+        assert len(srv.history["t1"]) == 1 and "result-only" not in str(srv.history)
+        await generate(p, chat(ctx, image, tools=specs))
+        assert logged(ctx)["session_reason"] == "mismatch"
+        assert "input_image" in str(srv.stable)
+        await generate(p, chat(ctx, image))
+        assert logged(ctx)["session_reason"] == "config"
+    finally:
+        await p.stop()
+
+
+async def test_idle_lru_rotation(tmp_path):
+    ctx = await context(tmp_path, sessions=True, max_sessions=2, session_idle_minutes=1)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    try:
+        for key in ["first", "second", "first", "third"]:
+            await generate(p, chat(ctx, "a", key=key))
+            await ctx.clock.advance_and_drain(1)
+        assert srv.deleted == ["t2"]
+        await ctx.clock.advance_and_drain(61)
+        await spin(lambda: not srv.threads)
+        await generate(p, chat(ctx, "a", key="third"))
+        assert logged(ctx)["session_reason"] == "idle"
+        await ctx.clock.advance_and_drain(6 * 3600)
+        await spin(lambda: len(ctx.subprocess.servers) > 1)
+        await spin(p.backend.resident.ready.is_set)
+        await generate(p, chat(ctx, "a", key="third"))
+        assert logged(ctx)["session"] == "new" and srv.closed
+    finally:
+        await p.stop()
+
+
+@pytest.mark.parametrize("case", ["opening", "race", "deadline", "cli_failed"])
+async def test_discard_only_failed_thread(tmp_path, case):
+    ctx = await context(tmp_path, sessions=True)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    try:
+        srv.mode = case if case != "deadline" else "hold"
+        token = CancelToken()
+        job = asyncio.create_task(generate(p, chat(ctx, "fixture"), token))
+        if case == "opening":
+            await spin(srv.opening.is_set)
+            token.cancel()
+            await ctx.clock.drain()
+            srv.resume.set()
+        elif case == "race":
+            await spin(srv.started.is_set)
+            await ctx.clock.drain()
+            token.cancel()
+        elif case == "deadline":
+            await spin(srv.started.is_set)
+            await ctx.clock.advance_and_drain(61)
+        await spin(job.done)
+        assert job.result().finish not in ("stop", "tool_calls")
+        assert srv.deleted == ["t1"] and not srv.closed
+        srv.mode = "ok"
+        await generate(p, chat(ctx, "fixture"))
+        assert logged(ctx)["session_reason"] == "error"
+        assert srv.turns[-1][0] == "t2"
+    finally:
+        await p.stop()
+
+
+@pytest.mark.parametrize(
+    ("mode", "step", "code"),
+    [
+        ("ok", None, None),
+        ("read_null", 8, "session_mismatch"),
+        ("read_other", 8, "session_mismatch"),
+        ("leak_a", 9, "session_leaked"),
+        ("leak_b", 10, "temp_leaked"),
+        ("absent", 9, "session_unverified"),
+        ("absent10", 10, "session_unverified"),
+        ("extra1", 8, "session_mismatch"),
+        ("extra2", 9, "session_mismatch"),
+        ("extra3", 10, "session_mismatch"),
+        ("extra4", 10, "session_mismatch"),
+        ("wrong9", 9, "session_mismatch"),
+        ("wrong10", 10, "session_mismatch"),
+        ("bad_turns", 10, "session_mismatch"),
+    ],
+)
+async def test_retention_controls(tmp_path, monkeypatch, mode, step, code):
+    ctx = await context(tmp_path, sessions=True)
+    ctx.subprocess.mode = mode
+    original = checks.Resident.call
+
+    async def call(self, *args, **kw):
+        result = await original(self, *args, **kw)
+        if mode == "wrong" + str(args[6]["step"]):
+            args[6]["session"] = "new"
+        return result
+
+    monkeypatch.setattr(checks.Resident, "call", call)
+    job = asyncio.create_task(checks.checkpoint(ctx, resolved(sessions=True), "test", "fictional"))
+    for _ in range(500):
+        await ctx.clock.advance_and_drain(0.1)
+        if job.done():
+            break
+    assert job.done()
+    report = job.result()
+    assert (report.get("failed_step"), report.get("code")) == (step, code), report
+    (srv,) = ctx.subprocess.servers
+    assert len(srv.turns) == len(report["calls"]) <= 13
+    assert srv.closed and not srv.threads
+    assert not any(secret in str(report) + str(ctx.log.entries) for secret in srv.codes.values())
+    if step is None:
+        assert report["passed"] and len(srv.turns) == 13
+        key = srv.turns[-1][0]
+        assert srv.loaded == [[], [key], [], []]
+        assert srv.turns[-2][0] == key
+        assert srv.methods.count("thread/revert") == 1
+        assert len(srv.deleted) == 14
+
+
+async def test_fake_release_contract(tmp_path):
+    ctx = await context(tmp_path)
+    p = await boot(ctx)
+    conn = p.backend.resident.connection
+    from_module = sys.modules[SPEC.name + ".app_server"]
+    try:
+        key = await p.backend.resident.seed(conn, "fictional", "fixture", "hidden-fixture")
+        assert (await conn.rpc("thread/items/list", threadId=key))["data"] == []
+        assert (await conn.rpc("thread/turns/list", threadId=key))["data"] == []
+        await conn.rpc("thread/unsubscribe", threadId=key)
+        assert key in await conn.loaded()
+        await p.backend.resident.drop(conn, key)
+        assert not await conn.loaded()
+        reply = await conn.rpc(
+            "thread/start",
+            ephemeral=True,
+            dynamicTools=[],
+            model="fictional",
+            approvalPolicy="never",
+            sandbox="read-only",
+        )
+        temporary = reply["thread"]["id"]
+        with pytest.raises(from_module.Rejection):
+            await conn.rpc("thread/delete", threadId=temporary)
+        assert temporary in await conn.loaded()
+    finally:
+        await p.stop()
+
+
+async def test_continuation_removed_before_next_reply(tmp_path):
+    ctx = await context(tmp_path, sessions=True)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    try:
+        truncated = "fictional speaker at noon " + "x" * 72
+        req = chat(ctx, truncated)
+        rows = [*req.messages[:-1], message("续文：temporary-fictional"), req.messages[-1]]
+        await generate(p, req.model_copy(update={"messages": rows}))
+        assert "temporary-fictional" in str(srv.history) and "temporary-fictional" not in str(
+            srv.stable
+        )
+        await generate(p, chat(ctx, truncated, "next"))
+        assert "temporary-fictional" not in str(srv.history)
+        assert logged(ctx)["session"] == "continued"
+        assert str(srv.stable).count(truncated) == 1
+        await generate(p, chat(ctx, truncated.replace("noon", "morning"), "next"))
+        assert logged(ctx)["session_reason"] == "mismatch"
+    finally:
+        await p.stop()
+
+
+async def test_bad_input_discards_session(tmp_path):
+    ctx = await context(tmp_path, sessions=True)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    try:
+        req = chat(ctx, "one")
+        await generate(p, req)
+        bad = req.model_copy(update=dict(messages=[message("not a header"), *req.messages[1:]]))
+        assert (await generate(p, bad)).error.code == "invalid_request"
+        assert srv.deleted == ["t1"]
+        await generate(p, req)
+        assert logged(ctx)["session_reason"] == "error"
+    finally:
+        await p.stop()
+
+
+async def test_busy_session_does_not_mix_parallel_keys(tmp_path):
+    ctx = await context(tmp_path, sessions=True, max_sessions=2)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    try:
+        srv.mode = "hold"
+        job = asyncio.create_task(generate(p, chat(ctx, "first")))
+        await spin(srv.started.is_set)
+        assert (await generate(p, chat(ctx, "conflict"))).error.code == "busy"
+        srv.mode = "ok"
+        assert (await generate(p, chat(ctx, "second", key="other"))).finish == "stop"
+        srv.complete("t1")
+        assert (await job).finish == "stop"
+        assert "second" not in str(srv.stable["t1"]) and "first" not in str(srv.stable["t2"])
     finally:
         await p.stop()

@@ -39,6 +39,9 @@ class PluginModels:
             )
         ):
             return error_turn("invalid_request")
+        # Only the core reply loop owns a conversation's visibility boundary.
+        if req.session is not None:
+            req = req.model_copy(update={"session": None})
         if agent.protection.active:
             return error_turn("quota_exhausted")
         now = clock.now()

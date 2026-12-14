@@ -6,7 +6,7 @@
   "category": "model",
   "version": "0.1.0",
   "requires": {
-    "sdk": ">=0.39,<1.0"
+    "sdk": ">=0.41,<1.0"
   },
   "entry": "plugin:Plugin",
   "permissions": [
@@ -16,7 +16,7 @@
     "cli_commands": [
       {
         "name": "check",
-        "help": "检查命令行隔离环境和诱饵，每次新建最多十次模型调用，常驻方式最多十一次",
+        "help": "检查命令行隔离环境和诱饵，每次新建最多十次模型调用，常驻方式默认最多十一次，保留会话时最多十三次",
         "args": {
           "type": "object",
           "additionalProperties": false,
@@ -120,6 +120,11 @@
               "minimum": 1,
               "maximum": 72
             },
+            "sessions": {"type": "boolean", "default": false},
+            "session_cap_ratio": {"type": "number", "minimum": 1, "maximum": 10},
+            "session_max_chars": {"type": "integer", "minimum": 1e4, "maximum": 5e5},
+            "session_idle_minutes": {"type": "integer", "minimum": 1, "maximum": 1440},
+            "max_sessions": {"type": "integer", "minimum": 1, "maximum": 100},
             "agent": {
               "type": "boolean"
             },
@@ -378,7 +383,15 @@
             "resident_restart_hours": {
               "required": ["resident"],
               "properties": {"resident": {"const": true}}
-            }
+            },
+            "sessions": {
+              "required": ["resident"],
+              "properties": {"resident": {"const": true}}
+            },
+            "session_cap_ratio": {"required": ["resident"], "properties": {"resident": {"const": true}}},
+            "session_max_chars": {"required": ["resident"], "properties": {"resident": {"const": true}}},
+            "session_idle_minutes": {"required": ["resident"], "properties": {"resident": {"const": true}}},
+            "max_sessions": {"required": ["resident"], "properties": {"resident": {"const": true}}}
           }
         },
         "x-ui": {

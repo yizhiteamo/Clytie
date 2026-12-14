@@ -239,6 +239,7 @@ def samples():
         example,
         tool,
         budget,
+        t.ModelSession(key="fixture", epoch="first", head_count=1, stable_count=2),
         request,
         usage,
         window,

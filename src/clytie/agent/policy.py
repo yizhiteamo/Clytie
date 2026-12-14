@@ -341,6 +341,7 @@ class Protection:
     def __init__(self, config, emit, model_plugin):
         self.config, self.emit, self.model_plugin = config, emit, model_plugin
         self.active, self.snapshot = False, None
+        self.on_visibility_change = None
 
     def update(self, snapshot, *, plugin=None):
         if snapshot is None or snapshot == "unknown":
@@ -353,6 +354,8 @@ class Protection:
         elif ratios and all(r > self.config.get("exit_ratio", 0.3) for r in ratios):
             active = False
         if active != self.active:
+            if self.on_visibility_change:
+                self.on_visibility_change()
             self.active = active
             self.emit(
                 "quota.changed",

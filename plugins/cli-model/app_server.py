@@ -9,7 +9,7 @@ from clytie.sdk import CancelToken, PluginUnavailable
 from clytie.sdk.types import ProcessResult
 
 from .presets import codex
-from .runner import CheckFailed, docker_args, kill_container
+from .runner import CheckFailed, _inspect, docker_args, kill_container
 
 COMPACT_LIMIT = 1_000_000
 RESIDENT_OPTIONS = [
@@ -19,6 +19,17 @@ RESIDENT_OPTIONS = [
     'sqlite_home="/tmp/db"',
     'log_dir="/tmp/log"',
 ]
+
+
+def valid_path(path, *, required=False):
+    if path is None or path == "":
+        return not required
+    prefix = codex.HOME + "/sessions/"
+    return (
+        isinstance(path, str)
+        and path.startswith(prefix)
+        and all(part not in ("", ".", "..") for part in path[len(prefix) :].split("/"))
+    )
 
 
 def arguments(name, profile, image):
@@ -38,7 +49,7 @@ def arguments(name, profile, image):
 
 
 async def bounded(clock, coro, seconds):
-    work = asyncio.create_task(coro)
+    work = asyncio.ensure_future(coro)
     alarm = asyncio.create_task(clock.sleep(seconds))
     try:
         await asyncio.wait((work, alarm), return_when=asyncio.FIRST_COMPLETED)
@@ -155,13 +166,20 @@ class Connection:
         self.seq = 0
         self.pending = {}
         self.turns = {}
+        self.threads = set()
+        self.deleting = {}
+        self.runner = profile["runner"]
         self.writer = asyncio.Lock()
         self.handle = self.reader = None
         self.dead = False
 
     async def start(self):
+        launched = self.ctx.clock.now()
         self.handle = await self.ctx.subprocess.start(self.args)
         self.reader = asyncio.create_task(self.read())
+        self.startup_ms = await _inspect(
+            self.ctx, self.name, self.reader, None, self.runner, launched, sessions=True
+        )
         await self.rpc(
             "initialize",
             clientInfo={"name": "cli_model", "version": "1.0"},
@@ -182,6 +200,8 @@ class Connection:
         if self.dead:
             return
         self.dead = True
+        for event in self.deleting.values():
+            event.set()
         for future in self.pending.values():
             if not future.done():
                 future.set_result(None)
@@ -242,7 +262,47 @@ class Connection:
         except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
             self.fail("protocol_error")
 
+    async def release(self, key):
+        # The notification can precede the RPC result. A successful RPC alone
+        # is not proof of deletion.
+        event = self.deleting[key] = asyncio.Event()
+        try:
+            await self.rpc("thread/delete", threadId=key)
+            await event.wait()
+            if self.dead:
+                raise CheckFailed("unavailable")
+            self.threads.discard(key)
+        finally:
+            self.deleting.pop(key, None)
+
+    async def loaded(self):
+        cursor = None
+        seen = set()
+        loaded = set()
+        while True:
+            page = await self.rpc("thread/loaded/list", cursor=cursor)
+            ids = page["data"]
+            if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+                raise ValueError
+            loaded.update(ids)
+            cursor = page.get("nextCursor")
+            if cursor is None:
+                return loaded
+            if not isinstance(cursor, str) or cursor in seen:
+                raise ValueError
+            seen.add(cursor)
+
     def dispatch(self, event):
+        if "error" in event or event.get("method") in ("error", "turn/completed"):
+            error = (
+                event.get("error")
+                or (event.get("params") or {}).get("error")
+                or ((event.get("params") or {}).get("turn") or {}).get("error")
+            )
+            if error and re.search(
+                r"no space left on device|\bENOSPC\b|os error 28\b", message(error), re.I
+            ):
+                raise ValueError
         if "method" not in event:
             if not isinstance(event.get("result"), dict) and not isinstance(
                 event.get("error"), dict
@@ -256,6 +316,15 @@ class Connection:
             return
         method = event["method"]
         params = event.get("params") or {}
+        if "thread" in params and not valid_path(params["thread"].get("path")):
+            raise ValueError
+        if method == "thread/deleted":
+            key = params["threadId"]
+            if key in self.deleting:
+                self.deleting[key].set()
+            elif key in self.threads:
+                raise ValueError
+            return
         turn = self.turns.get(params.get("threadId"))
         try:
             if "id" in event or method.startswith(

@@ -48,6 +48,7 @@ class Admission:
         self.membership = {}
         self.observed_groups = set()
         self.generations = {}
+        self.on_visibility_change = None
         self.owner = next(
             (
                 key
@@ -114,6 +115,8 @@ class Admission:
         key = (channel_id, conversation_id)
         self.membership.pop(key, None)
         self.generations[key] = self.generations.get(key, 0) + 1
+        if self.on_visibility_change:
+            self.on_visibility_change(conversation_id)
 
     async def checked_reason(self, conversation, sender):
         reason = self.reason(conversation, sender)
@@ -160,6 +163,8 @@ class Admission:
                 result = None
             if self.generations.get(key, 0) != generation:
                 return "membership_unknown"
+            if cached is not None and cached[1] is not result and self.on_visibility_change:
+                self.on_visibility_change(conversation.conversation_id)
             if result is not None:
                 self.membership[key] = (self.clock.monotonic() + 600, result)
         return (
