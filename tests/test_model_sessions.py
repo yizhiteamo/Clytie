@@ -8,15 +8,17 @@ from pydantic import ValidationError
 from clytie.agent.judgment import AttentionJudgments
 from clytie.agent.model_session import ChatSessions
 from clytie.agent.policy import text_parts
+from clytie.memory.presence import bind_presence
 from clytie.sdk import CancelToken, ModelSession
 from clytie.sdk.testing import MockClock
 from clytie.sdk.testing.samples import sample_request
-from clytie.sdk.types import ConversationNotice, ModelRequest, QuotaSnapshot
+from clytie.sdk.types import ConversationNotice, ModelRequest, QuotaSnapshot, RecollectItem
 
 from .test_agent import event, finish, make_agent
 from .test_agent_judgment import ANSWER, FACTS, group
 from .test_agent_materials import tool_round
 from .test_memory_agent import write
+from .test_memory_recollection import commit
 from .test_prompt_prefix import ordinary, prefix_content
 
 
@@ -101,6 +103,8 @@ async def test_local_epochs_and_expiration(tmp_path):
         for kind, actor in [
             ("recall", "member"),
             ("recall", "companion_a"),
+            ("member_leave", "member"),
+            ("member_join", "member"),
             ("member_leave", "owner"),
             ("member_join", "owner"),
         ]:
@@ -110,13 +114,39 @@ async def test_local_epochs_and_expiration(tmp_path):
                 msg.model_copy(update=dict(type="conversation.notice", message=None, notice=notice))
             )
             current = await read()
-            assert current[0] == last[0] and current[1] != last[1]
+            assert current[0] == last[0]
+            assert (current[1] != last[1]) == (kind == "recall" or actor == "owner")
             last = current
         agent.admission.conversations["test_group"]["registration"] = "changed"
         current = await read()
         assert current[0] == last[0] and current[1] != last[1]
         agent.ledger.expire_content(0)
         assert all(a != b for a, b in zip(current, await read(), strict=True))
+    finally:
+        await finish(agent)
+
+
+async def test_recollect_profile_merge_keeps_epoch(tmp_path):
+    agent, _, model = await make_agent(tmp_path)
+    store = agent.memory.store
+
+    def impression(text):
+        return RecollectItem(kind="profile", content=text, about="speaker_b", evidence=[2])
+
+    try:
+        # Without a presence lease the earlier profile is not projected.
+        for text in ("喜欢纸船", "喜欢折纸"):
+            assert commit(store, [impression(text)])["written"] == 1
+        assert len(store.all_records()) == 2
+        await ordinary(agent, event(agent))
+        before = model.requests[-1].session.epoch
+        with bind_presence("group_a", {"member_a"}):
+            assert commit(store, [impression("喜欢折纸船")])["written"] == 1
+        merged = store.all_records()
+        assert all(r.revision == 2 for r in merged)
+        assert [r.content for r in merged if not r.retracted] == ["喜欢折纸船"]
+        await ordinary(agent, event(agent))
+        assert model.requests[-1].session.epoch == before
     finally:
         await finish(agent)
 

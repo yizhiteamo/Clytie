@@ -131,6 +131,27 @@ async def test_membership_notice_invalidates_before_admission_without_model_or_l
         await finish(agent)
 
 
+async def test_member_notice_refreshes_cache_and_compares_owner_presence():
+    admission, channel, _, conversation, actor = setup()
+    changed = []
+    admission.on_visibility_change = changed.append
+    notice = SimpleNamespace(
+        type="conversation.notice",
+        channel_id=conversation.channel_id,
+        conversation=conversation,
+        notice=SimpleNamespace(kind="member_leave", actor_id="member"),
+    )
+    assert await admission.checked_reason(conversation, actor) is None
+    for present in (True, False):
+        assert not await admission.accept_checked(notice)
+        assert not admission.membership and not changed
+        channel.membership[("other", "owner")] = present
+        result = await admission.checked_reason(conversation, actor)
+        assert result == (None if present else "owner_absent")
+    assert changed == ["other"]
+    assert len(channel.membership_queries) == 3
+
+
 async def test_outbound_rechecks_owner_after_invalidation():
     admission, channel, _, conversation, actor = setup()
     intent = SimpleNamespace(channel_id="fake", conversation_id="other")

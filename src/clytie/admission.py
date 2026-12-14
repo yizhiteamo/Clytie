@@ -46,6 +46,8 @@ class Admission:
         self.channels = channels if channels is not None else {}
         self.clock = clock or SystemClock()
         self.membership = {}
+        # A forced refresh must drop admission authority but retain the comparison value.
+        self.previous_presence = {}
         self.observed_groups = set()
         self.generations = {}
         self.on_visibility_change = None
@@ -111,11 +113,15 @@ class Admission:
             return "not_registered"
         return None
 
-    def invalidate(self, channel_id, conversation_id):
+    def invalidate(self, channel_id, conversation_id, *, owner_changed=True):
         key = (channel_id, conversation_id)
-        self.membership.pop(key, None)
+        cached = self.membership.pop(key, None)
+        if owner_changed:
+            self.previous_presence.pop(key, None)
+        elif cached is not None:
+            self.previous_presence[key] = cached[1]
         self.generations[key] = self.generations.get(key, 0) + 1
-        if self.on_visibility_change:
+        if owner_changed and self.on_visibility_change:
             self.on_visibility_change(conversation_id)
 
     async def checked_reason(self, conversation, sender):
@@ -163,7 +169,8 @@ class Admission:
                 result = None
             if self.generations.get(key, 0) != generation:
                 return "membership_unknown"
-            if cached is not None and cached[1] is not result and self.on_visibility_change:
+            previous = cached[1] if cached is not None else self.previous_presence.pop(key, None)
+            if previous is not None and previous is not result and self.on_visibility_change:
                 self.on_visibility_change(conversation.conversation_id)
             if result is not None:
                 self.membership[key] = (self.clock.monotonic() + 600, result)
@@ -176,7 +183,11 @@ class Admission:
             "member_join",
             "member_leave",
         }:
-            self.invalidate(event.channel_id, event.conversation.conversation_id)
+            self.invalidate(
+                event.channel_id,
+                event.conversation.conversation_id,
+                owner_changed=self.owner is not None and event.notice.actor_id == self.owner,
+            )
             return False
         reason = await self.checked_reason(
             event.conversation, event.message.sender if event.message else None
