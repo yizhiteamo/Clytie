@@ -556,7 +556,7 @@ video:
   - 总是带上：`--ignore-config`、`--no-cache-dir`、`--no-playlist`、`--playlist-items 1`、`--proxy <ctx.public_proxy.url()>`、`--socket-timeout`；
   - 不带任何 cookie 和登录参数；
   - 只用 yt-dlp 自己的下载器（`--downloader native`），ffmpeg 只处理本机文件，不联网。所以不做"只下载前一段"：下载整个视频，大小以 `max_bytes` 为限；超过本次能看的时长时降低清晰度（`max_height` 改为 360），看的时候只看前面这一段（第 12.5 节）。这改变了第 7 节"超过 20 分钟的只下载前 20 分钟"的写法，原因是分段下载要让 ffmpeg 联网，管不住它访问哪里。
-- **`inspect`**：`-J`（只读元数据）。从结果中取网页地址、标题、作者、时长、是否直播、视频的个数。
+- **`inspect`**：`-J`（只读元数据）。从结果中取网页地址、标题、作者、时长、是否直播、视频的个数。视频的个数只用结果中明确给出的总数，没有时用实际收到的条数，都没有时按 1；不为求总数另外查询（实现时补充，2026-12-14）。个数为 1 时，工具结果不写"只看了第 1 个"。
 - **`fetch`**：
   - 选格式：`bv*[height<=H]+ba/b[height<=H]/wv*+ba/w`，H 取上面的规则；
   - `--max-filesize`；`--merge-output-format mp4`；`--ffmpeg-location`；文件写在 `directory` 中，用固定的文件名；
