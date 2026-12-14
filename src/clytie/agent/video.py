@@ -21,14 +21,17 @@ WATCH = ToolSpec(
     parameters={
         "type": "object",
         "properties": {
-            "number": {"type": "integer", "minimum": 1},
+            "number": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "视频编号。和 url 只给一个。",
+            },
             "url": {
                 "type": "string",
-                "description": "这次上下文中出现的完整 http 或 https 链接，最多 2000 字符",
+                "description": "这次上下文中出现的完整 http 或 https 链接，最多 2000 字符。和 number 只给一个。",
             },
             "question": {"type": "string", "maxLength": 200},
         },
-        "oneOf": [{"required": ["number"]}, {"required": ["url"]}],
         "additionalProperties": False,
     },
 )
@@ -177,6 +180,16 @@ class VideoService:
     async def run(self, trace, conversation, actor, call, images, on_accepted):
         link = "url" in call.arguments
 
+        # Some model APIs reject top-level schema combinators on every request.
+        if link == ("number" in call.arguments):
+            return ToolResult(
+                call_id=call.call_id,
+                status="error",
+                data={},
+                content="invalid_arguments",
+                error={"code": "invalid_arguments", "message": ""},
+            )
+
         def recheck():
             if not self.available(actor, conversation, link=link):
                 return Denial(reason_code="permission", message_for_model="现在不能看视频")
@@ -298,9 +311,7 @@ class Viewing:
                     trace_id=invocation.trace_id,
                     status=status,
                     source="link" if self.link else "chat",
-                    site=urlsplit(self.link_info.url if self.link_info else self.url).hostname
-                    if self.url
-                    else None,
+                    site=urlsplit(self.url).hostname if self.url else None,
                     fetch_s=self.fetch_s,
                     fetched_bytes=self.fetched_bytes,
                     plugin=self.service.reader,

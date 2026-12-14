@@ -161,11 +161,30 @@ async def test_link_stable_tools_and_callability(tmp_path, legacy):
     await finish(a)
 
 
+def test_watch_parameters_without_top_level_combinators():
+    assert {"oneOf", "anyOf", "allOf"}.isdisjoint(WATCH.parameters)
+    assert {"number", "url"}.isdisjoint(WATCH.parameters.get("required", ()))
+    properties = WATCH.parameters["properties"]
+    assert "和 url 只给一个" in properties["number"]["description"]
+    assert "和 number 只给一个" in properties["url"]["description"]
+
+
 @pytest.mark.parametrize("args", [{}, {"number": 1, "url": URL}])
 async def test_link_exactly_one_argument(tmp_path, args):
     a, c, m, s = await linked(tmp_path, tool_round(WATCH.name, args))
+    results = []
+    execute = a.execute
+
+    async def capture(*args, **kwargs):
+        result = await execute(*args, **kwargs)
+        results.append(result)
+        return result
+
+    a.execute = capture
     await a.receive(video(a, text=URL))
     await a.drain()
+    [result] = results
+    assert result.status == "error" and result.error.code == "invalid_arguments"
     assert not audits(a) and not s.calls and not s.taken
     assert len(m.requests) == 2
     await finish(a)
@@ -203,6 +222,16 @@ async def test_link_failures_and_cleanup(tmp_path, issue, status):
     await finish(a)
 
 
+async def test_link_audit_original_site_before_inspect(tmp_path):
+    a, c, m, s = await linked(tmp_path, daily_minutes=0)
+    await a.receive(event(a, URL))
+    await a.drain()
+    [row] = audits(a)
+    assert row["status"] == "daily_limit" and not s.calls
+    assert row["site"] == "fictional.example" and row["source"] == "link"
+    await finish(a)
+
+
 @pytest.mark.parametrize("known,entries,limit", [(None, 1, 60), (40, 3, 40), (80, 1, 60)])
 async def test_link_limits_audit_material_and_reuse(tmp_path, known, entries, limit):
     a, c, m, s = await linked(tmp_path, daily_minutes=1, max_seconds=75)
@@ -212,7 +241,7 @@ async def test_link_limits_audit_material_and_reuse(tmp_path, known, entries, li
     assert s.seconds == limit and s.empty and s.maximum == 200 * 1024**2
     assert s.reads[0][1] == limit and not s.directory.exists()
     [row] = audits(a)
-    assert row["site"] == "landing.example" and row["source"] == "link"
+    assert row["site"] == "fictional.example" and row["source"] == "link"
     assert row["fetch_s"] >= 0 and row["fetched_bytes"] == 9
     assert all(x not in str(row) for x in (URL, LANDING, s.meta.title, s.meta.uploader))
     text = context_text(m.requests[-1])
