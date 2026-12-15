@@ -23,7 +23,7 @@
 | `conversations` | 否 | `{conversation_id: {channel, platform_id, kind, scene, members_expected?: [actor_id]}}`；`members_expected` 用于测试会话的成员检查 |
 | `scenes` | 是 | 场景名列表，必须包含 `owner_private`、`public_group`、`stranger_private` |
 | `test_conversation` | 否 | 一个 `conversation_id`；只有它可以接收真实测试 |
-| `companions` | 是 | 伴侣 id 列表；每个 id 对应 `companions/<id>/companion.yaml` |
+| `companions` | 是 | 伴侣 id 列表；每个 id 对应 `companions/<id>/companion.yaml`。一个实例只运行一个伴侣（ADR 0066）：多于一项时 `clytie status` 和告示牌提示，不拒绝启动 |
 | `plugins` | 否 | `{plugin_id: {config: {...}}}`：实例级的插件配置（所有伴侣共用的默认值） |
 | `api` | 否 | `{port: int}`；只监听 127.0.0.1，不提供修改地址的选项 |
 | `paths` | 否 | `{name: 相对或绝对路径}`：导入器等需要的外部路径（例如旧系统数据位置） |
