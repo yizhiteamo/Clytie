@@ -5,7 +5,7 @@ import importlib.util
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -55,6 +55,7 @@ def context():
     return SimpleNamespace(
         config={},
         subprocess=Runner(),
+        log=Mock(),
         state=SimpleNamespace(set=AsyncMock()),
         public_proxy=SimpleNamespace(url=lambda: PROXY),
     )
@@ -114,6 +115,7 @@ async def test_native_download_flags_and_height(tmp_path, seconds, monkeypatch):
         ("--ffmpeg-location", "mock-ffmpeg"),
     ):
         assert fetch[fetch.index(flag) + 1] == value
+    assert not ctx.log.mock_calls
     await p.stop()
 
 
@@ -159,6 +161,25 @@ async def test_error_mapping(error, code):
     ctx.subprocess.failure = error
     with pytest.raises(ValueError, match="^" + code + "$"):
         await p.inspect(URL, cancel=CancelToken())
+    ctx.log.warning.assert_called_once_with(
+        "link_video.inspect_failed", site="fictional.invalid", reason=code
+    )
+
+
+@pytest.mark.parametrize("method", ["inspect", "fetch"])
+async def test_failure_log_only_reports_site_and_reason(tmp_path, method):
+    ctx = context()
+    p = mod.Plugin()
+    await p.start(ctx)
+    url = URL + "?fictional=query#fragment"
+    ctx.subprocess.failure = f"Tunnel connection failed: 403 Refused {url} fake-title fake-author"
+    options = dict(directory=tmp_path, max_seconds=10, max_bytes=42) if method == "fetch" else {}
+    with pytest.raises(ValueError, match="^rejected$"):
+        await getattr(p, method)(url, cancel=CancelToken(), **options)
+    assert len(ctx.log.mock_calls) == 1
+    ctx.log.warning.assert_called_once_with(
+        f"link_video.{method}_failed", site="fictional.invalid", reason="rejected"
+    )
 
 
 async def test_reject_other_protocols_and_oversize(tmp_path):
@@ -168,9 +189,16 @@ async def test_reject_other_protocols_and_oversize(tmp_path):
     ctx.subprocess.payload["formats"] = [{"protocol": "rtmp"}, {"protocol": "m3u8"}]
     with pytest.raises(ValueError, match="failed"):
         await p.inspect(URL, cancel=CancelToken())
+    ctx.log.warning.assert_called_once_with(
+        "link_video.inspect_failed", site="fictional.invalid", reason="failed"
+    )
+    ctx.log.reset_mock()
     ctx.subprocess.failure = "ERROR: file is larger than max-filesize"
     with pytest.raises(MediaTooLarge):
         await p.fetch(URL, directory=tmp_path, max_seconds=10, max_bytes=2, cancel=CancelToken())
+    ctx.log.warning.assert_called_once_with(
+        "link_video.fetch_failed", site="fictional.invalid", reason="too_large"
+    )
 
 
 @pytest.mark.parametrize("exe", ["yt-dlp", "ffmpeg"])
@@ -204,3 +232,4 @@ async def test_cancel_reaps_process():
     with pytest.raises(asyncio.CancelledError):
         await job
     assert dead.is_set()
+    assert not ctx.log.mock_calls
