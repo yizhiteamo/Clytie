@@ -159,6 +159,8 @@ async def test_proxy_rejects_nonpublic_and_mixed_answers(monkeypatch, service, a
 @pytest.mark.parametrize(
     "line",
     [
+        *(f"CONNECT example.invalid:{p}".encode() for p in (0, 8, 22, 25, 1023, 2**16)),
+        *(f"GET http://example.invalid:{p}/".encode() for p in (8, 22, 25, 1023, 2**16)),
         b"CONNECT example.invalid:80",
         b"CONNECT example.invalid:81",
         b"GET http://example.invalid:443/test",
@@ -173,7 +175,8 @@ async def test_proxy_rejects_wrong_ports(service, line, monkeypatch):
     assert await query(service[0], line) == 403
 
 
-async def test_proxy_pins_checked_ip_and_contains_credentials(service, monkeypatch):
+@pytest.mark.parametrize("port", [None, 1024, 4483, 8082, 2**16 - 1])
+async def test_proxy_pins_checked_ip_and_contains_credentials(service, monkeypatch, port):
     endpoint, _ = service
     addresses = ["8.8.8.8"]
     fake_resolver(monkeypatch, addresses)
@@ -197,18 +200,25 @@ async def test_proxy_pins_checked_ip_and_contains_credentials(service, monkeypat
             return await asyncio.open_connection("127.0.0.1", local.sockets[0].getsockname()[1])
 
         monkeypatch.setattr(proxy, "dial", dial)
-        assert await query(endpoint, b"GET http://example.invalid/a?k=v") == 200
+        host = f"example.invalid:{port}" if port else "example.invalid"
+        get = f"GET http://{host}/a?k=v".encode()
+        connect = f"CONNECT example.invalid:{port or 443}".encode()
+        assert await query(endpoint, get) == 200
         assert seen == [
-            b"GET /a?k=v HTTP/1.1\r\nHost: example.invalid\r\nConnection: close\r\n\r\n"
+            f"GET /a?k=v HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode()
         ]
-        reader, writer = await send(endpoint, b"CONNECT example.invalid:443")
+        reader, writer = await send(endpoint, connect)
         assert b"200" in await reader.readuntil(b"\r\n\r\n")
         writer.write(b"opaque\n")
         assert await reader.readline() == b"opaque\n"
         writer.close()
         addresses.append("::1")
-        assert await query(endpoint, b"CONNECT example.invalid:443") == 403
-        assert calls == [("8.8.8.8", port, socket.AI_NUMERICHOST) for port in (80, 443)]
+        assert await query(endpoint, connect) == 403
+        assert await query(endpoint, get) == 403
+        assert calls == [
+            ("8.8.8.8", port or 80, socket.AI_NUMERICHOST),
+            ("8.8.8.8", port or 443, socket.AI_NUMERICHOST),
+        ]
 
 
 async def test_proxy_connection_limit_and_idle(monkeypatch, service):

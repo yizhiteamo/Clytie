@@ -331,7 +331,11 @@ class Viewing:
             return ToolResult(
                 call_id=self.call.call_id,
                 status="error",
-                content=MESSAGES[status],
+                content=(
+                    "这个链接里的视频没能下载下来"
+                    if self.link and status == "fetch_failed"
+                    else MESSAGES[status]
+                ),
                 error={"code": status, "message": ""},
                 data={},
             )

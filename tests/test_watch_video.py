@@ -156,6 +156,10 @@ async def test_watch_failures_not_charged(tmp_path, code):
     await a.receive(video(a))
     await a.drain()
     assert audits(a)[0]["status"] == code
+    if code == "fetch_failed":
+        text = context_text(m.requests[-1])
+        assert "视频取不到了，可能已经过期" in text
+        assert "这个链接里的视频没能下载下来" not in text
     assert a.video.remaining() == 7200
     assert not list(a.video.folder.glob("*.video"))
     assert code not in context_text(m.requests[-1]) and "fictional-reference" not in context_text(

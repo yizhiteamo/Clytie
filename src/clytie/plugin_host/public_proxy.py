@@ -56,11 +56,16 @@ def destination(method, target, headers):
     url = urlsplit("//" + target if tunnel else target)
     if not url.hostname or url.username is not None or url.fragment or "%" in url.netloc:
         raise ValueError("host")
+    port = url.port
     if tunnel:
-        if url.port != 443 or url.path or url.query:
+        if port is None or (port != 443 and port < 1024) or url.path or url.query:
             raise ValueError("port")
-        return url.hostname, 443, None, 0
-    if method not in {"GET", "HEAD", "POST"} or url.scheme != "http" or url.port not in (None, 80):
+        return url.hostname, port, None, 0
+    if port is None:
+        port = 80
+    if port != 80 and port < 1024:
+        raise ValueError("port")
+    if method not in {"GET", "HEAD", "POST"} or url.scheme != "http":
         raise ValueError("protocol")
     length = headers.get(b"content-length", b"0")
     if not length.isdigit() or b"transfer-encoding" in headers or b"upgrade" in headers:
@@ -76,7 +81,7 @@ def destination(method, target, headers):
             b"authorization",
         } and not key.startswith(b"proxy-"):
             request.append(key + b": " + value)
-    return url.hostname, 80, b"\r\n".join([*request, b"Connection: close", b"", b""]), int(length)
+    return url.hostname, port, b"\r\n".join([*request, b"Connection: close", b"", b""]), int(length)
 
 
 class PublicProxy:

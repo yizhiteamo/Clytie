@@ -4,7 +4,7 @@
   "name": "看链接",
   "summary": "从公开网页临时下载视频供观看。",
   "category": "tool",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "requires": {
     "sdk": ">=0.42,<1.0"
   },

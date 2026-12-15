@@ -5,6 +5,7 @@ import json
 import math
 import re
 import shutil
+from functools import wraps
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -128,6 +129,28 @@ def metadata(payload, url):
     )
 
 
+def log_failure(method):
+    @wraps(method)
+    async def logged(self, url, **kwargs):
+        try:
+            return await method(self, url, **kwargs)
+        except Exception as exc:
+            # Never pass through subprocess output, arbitrary exceptions or the full URL.
+            reason = "failed"
+            if isinstance(exc, MediaTooLarge):
+                reason = "too_large"
+            elif isinstance(exc, ValueError) and any(exc.args == (code,) for code, _ in ERRORS):
+                reason = exc.args[0]
+            try:
+                site = urlsplit(url).hostname
+            except ValueError:
+                site = None
+            self.ctx.log.warning(f"link_video.{method.__name__}_failed", site=site, reason=reason)
+            raise
+
+    return logged
+
+
 class Plugin:
     async def start(self, ctx):
         self.ctx = ctx
@@ -213,6 +236,7 @@ class Plugin:
         check(result, downloading="-J" not in args)
         return result.stdout
 
+    @log_failure
     async def inspect(self, url, *, cancel):
         self.last = None
         height = self.ctx.config.get("max_height", 480)
@@ -225,6 +249,7 @@ class Plugin:
         self.last = (url, info.duration_s)
         return info
 
+    @log_failure
     async def fetch(self, url, *, directory, max_seconds, max_bytes, cancel):
         height = self.ctx.config.get("max_height", 480)
         if self.last and self.last[0] == url and (self.last[1] or 0) > max_seconds:

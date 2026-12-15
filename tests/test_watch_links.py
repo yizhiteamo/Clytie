@@ -215,7 +215,13 @@ async def test_link_failures_and_cleanup(tmp_path, issue, status):
     await a.receive(event(a, URL))
     await a.drain()
     assert audits(a)[0]["status"] == status
-    assert MESSAGES[status] in context_text(m.requests[-1]) and not s.reads
+    text = context_text(m.requests[-1])
+    if status == "fetch_failed":
+        assert "这个链接里的视频没能下载下来" in text
+        assert "可能已经过期" not in text
+    else:
+        assert MESSAGES[status] in text
+    assert not s.reads
     assert not list(a.video.folder.iterdir())
     if issue == "live":
         assert s.calls == [("inspect", URL)]
