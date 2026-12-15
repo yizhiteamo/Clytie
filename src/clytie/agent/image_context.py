@@ -73,6 +73,7 @@ def web_message(slots, images, *, remind):
 
 class ImageContext:
     def __init__(self, limit, *, step=None, extra=20):
+        self.video_links = None
         self.videos = None
         self.step = step if step is not None else min(10, limit)
         self.extra = extra

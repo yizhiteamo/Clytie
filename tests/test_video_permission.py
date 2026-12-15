@@ -44,7 +44,7 @@ def install(home, permissions):
 
 
 def test_sdk_video_compatibility_and_manifest(tmp_path):
-    assert __version__ == "0.41.0"
+    assert __version__ == "0.42.0"
     assert not ChannelFeatures(
         max_text_chars=100,
         supports_react=False,
@@ -132,3 +132,42 @@ async def test_missing_ffmpeg_health_status_and_board(tmp_path, capsys):
     assert main(["status", "--home", str(home)]) == 0
     assert "找不到 ffmpeg" in capsys.readouterr().out
     assert any("找不到 ffmpeg" in item["text"] for item in await board(api))
+
+
+async def test_fetcher_config_and_disabled_notice(tmp_path, capsys):
+    home, _, _, cfg = make_home(tmp_path)
+    plugin(
+        home,
+        PID,
+        contributes={"video_fetcher": {"factory": "build"}},
+        permissions=["network.public"],
+    )
+    path = home / "companions" / CID / "companion.yaml"
+    for value in ("echo-tool", 42):
+        cfg["video"] = {"fetcher": value}
+        write_yaml(path, cfg)
+        assert not load_home(home).valid
+    cfg["video"] = {"fetcher": PID}
+    cfg["plugins"][PID] = {"enabled": False, "config": {}}
+    write_yaml(path, cfg)
+    assert main(["status", "--home", str(home)]) == 0
+    assert "看链接的插件没有启用" in capsys.readouterr().out
+    items = await board(management(home, MockClock()))
+    assert any("看链接的插件没有启用" in item["text"] for item in items)
+
+
+async def test_unavailable_fetcher_health_and_cleanup_notice(tmp_path, capsys):
+    from clytie.supervisor.common import write
+
+    home, *_ = make_home(tmp_path)
+    api = management(home, MockClock())
+    warnings = [
+        "video_fetcher_unavailable",
+        "video_cleanup:run/tmp/video/companion_a/fictional.download",
+    ]
+    api.svc.rows[CID].update(state="running", warnings=warnings)
+    write(home / "run/health.json", {"companions": api.svc.rows})
+    assert main(["status", "--home", str(home)]) == 0
+    result = capsys.readouterr().out
+    assert "看链接的插件不可用" in result and "fictional.download" in result
+    assert any("看链接的插件不可用" in item["text"] for item in await board(api))

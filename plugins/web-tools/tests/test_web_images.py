@@ -136,7 +136,7 @@ async def test_asset_write_failure_cancels_other_downloads(tmp_path):
 
 def test_manifest_declares_limits_and_read_first():
     manifest = json.loads((Path(__file__).resolve().parents[1] / "plugin.json").read_text("utf-8"))
-    assert manifest["version"] == "0.3.0" and manifest["requires"]["sdk"] == ">=0.37,<1.0"
+    assert manifest["version"] == "0.4.0" and manifest["requires"]["sdk"] == ">=0.37,<1.0"
     assert "assets.write" in manifest["permissions"] and "network.public" in manifest["permissions"]
     assert all(tool["light"] for tool in manifest["contributes"]["tools"])
     read = next(t for t in manifest["contributes"]["tools"] if t["name"] == "read_url")
@@ -184,6 +184,7 @@ async def test_preview_fallback_uses_title_description_and_twitter_image(site, b
 async def test_previews_do_not_disguise_errors_or_challenges(site, status, body, reason):
     paths, calls, _, read = site
     paths["/post"] = html(
+        '<meta property="og:video" content="https://example.invalid/movie">'
         '<meta property="og:title" content="Preview">'
         '<meta property="og:image" content="/cover">' + body,
         status,
@@ -414,3 +415,23 @@ async def test_image_downloads_share_four_slots_and_fifteen_seconds(
     assert result.status == "ok" and result.material.text == "图集"
     assert len(result.material.images) == expected
     assert f"有 {12 - expected} 张图没能加载（下载失败）" in result.content
+
+
+@pytest.mark.parametrize(
+    "key,value,video",
+    [
+        ("og:video", "sample", True),
+        ("og:video:url", "sample", True),
+        ("og:video:secure_url", "sample", True),
+        ("og:type", "video.movie", True),
+        ("twitter:player", "sample", True),
+        ("og:type", "article", False),
+    ],
+)
+async def test_video_preview_hint(site, key, value, video):
+    paths, _, _, read = site
+    paths["/post"] = html(f'<meta property="{key}" content="{value}"><main>虚构文章</main>')
+    result = await read()
+    assert result.status == "ok"
+    assert result.content.count("这个网页里有视频") == int(video)
+    assert "core_watch_video" not in result.content

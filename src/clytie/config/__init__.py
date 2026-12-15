@@ -1183,6 +1183,21 @@ def load_home(
                 "at most 20 hints, 32 characters each and 200 total",
                 {"count": len(hints), "longest": max(lengths), "total": sum(lengths)},
             )
+        fetcher = _entries(data.get("video")).get("fetcher")
+        if isinstance(fetcher, str):
+            position = ("video", "fetcher")
+            plugin, _, state = manifest(fetcher, file, position)
+            if state == "found" and "video_fetcher" not in plugin["contributes"]:
+                reader.issue(file, position, "plugin implements video_fetcher", fetcher)
+            if not _entries(plugin_settings.get(fetcher)).get("enabled"):
+                dialogue_notices.append(
+                    dict(
+                        companion_id=companion_id,
+                        plugin_id=fetcher,
+                        code="video_fetcher_disabled",
+                        message="看链接的插件没有启用，暂时不能看链接里的视频",
+                    )
+                )
         video_reader = _entries(data.get("video")).get("reader")
         if isinstance(video_reader, str):
             position = ("video", "reader")

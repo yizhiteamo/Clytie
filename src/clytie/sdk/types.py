@@ -447,6 +447,21 @@ class TokenUsage(SDKModel):
     output_tokens: int | None = None
 
 
+class LinkVideoInfo(SDKModel):
+    url: str = Field(min_length=1)
+    title: str | None = Field(default=None, max_length=100)
+    uploader: str | None = Field(default=None, max_length=50)
+    duration_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    is_live: bool = False
+    entries: int = Field(default=1, ge=1)
+
+
+class FetchedVideo(SDKModel):
+    name: str = Field(min_length=1)
+    media_type: str = Field(min_length=1)
+    size_bytes: int = Field(ge=0)
+
+
 class VideoFile(SDKModel):
     """仅在当前观看期间可读，不得修改或保留副本。"""
 

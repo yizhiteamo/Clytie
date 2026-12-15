@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 from clytie.kernel.ledger import material_image_first_frames
 from clytie.sdk.types import AssetRef, ToolResult, ToolSpec
 
+from . import link_video
 from .image_context import web_slots
 from .video import duration, minutes
 
@@ -37,6 +38,7 @@ def source_host(url):
 class Materials:
     def __init__(self):
         self.ids = None
+        self.links = set()
         self.has_summary = False
 
     def render(
@@ -66,12 +68,17 @@ class Materials:
         cutoff = now - timedelta(minutes=limits.get("material_full_minutes", 15))
         entries = []
         offset = len(RETAINED_NOTICE)
+        self.links = set()
         self.has_summary = False
         for n, key in enumerate(self.ids, 1):
             if key not in by_id:
                 continue
             row = by_id[key]
             item = row["result"]["material"]
+            addresses = [item["url"]] if item.get("url") else [s["url"] for s in item["sources"]]
+            self.links.update(
+                url for address in addresses if (url := link_video.normalize(address))
+            )
             at = datetime.fromisoformat(row["finished_at"])
             when = at.astimezone(context.agent.clock.local_tz).strftime("%Y-%m-%d %H:%M")
             occasion = "主动分享时" if proactive_by_trace[row["trace_id"]] else ""
@@ -79,8 +86,20 @@ class Materials:
             if row.get("tool") == "core_watch_video":
                 data = row["result"]["data"]
                 num = (videos or {}).get(item["url"])
-                title = "视频" + (f" #{num[0]}" if num else "")
-                origin = data["sender"] + "发的，" + duration(data["duration_s"])
+                if "uploader" in data:
+                    origin = "，".join(
+                        filter(
+                            None,
+                            [
+                                source_host(item["url"]),
+                                data["uploader"],
+                                duration(data["duration_s"]),
+                            ],
+                        )
+                    )
+                else:
+                    title = "视频" + (f" #{num[0]}" if num else "")
+                    origin = data["sender"] + "发的，" + duration(data["duration_s"])
                 if data["watched_s"] < data["duration_s"]:
                     origin += f"，看了前 {minutes(data['watched_s'])} 分钟"
                 stamp = f"{when} 观看"
@@ -95,11 +114,14 @@ class Materials:
                 origin = source_host(item["url"])
                 stamp = f"{when} {occasion}阅读"
             label = f"[资料{n}] {title}（{origin}，{stamp}）"
+            self.links.update(link_video.urls(label))
             text = item["text"]
             if at >= cutoff and len(text) <= budget:
                 entries.append(label + "\n" + text)
+                self.links.update(link_video.urls(text))
                 budget -= len(text)
             else:
+                self.links.update(link_video.urls(text, 100))
                 self.has_summary = True
                 entries.append(label + " " + " ".join(text[:100].split()))
             offset += 1 + len(entries[-1])

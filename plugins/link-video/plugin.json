@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "id": "link-video",
+  "name": "看链接",
+  "summary": "从公开网页临时下载视频供观看。",
+  "category": "tool",
+  "version": "0.1.0",
+  "requires": {
+    "sdk": ">=0.42,<1.0"
+  },
+  "dependencies": {},
+  "conflicts": [],
+  "entry": "plugin:Plugin",
+  "priority": 100,
+  "contributes": {
+    "video_fetcher": {
+      "factory": "create_fetcher"
+    }
+  },
+  "permissions": [
+    "network.public",
+    "subprocess"
+  ],
+  "config": {
+    "type": "object",
+    "properties": {
+      "yt_dlp": {
+        "type": "string",
+        "minLength": 1,
+        "default": "yt-dlp",
+        "x-ui": {
+          "label": "下载程序",
+          "help": "yt-dlp 的路径，建议使用官方独立版本。"
+        }
+      },
+      "ffmpeg": {
+        "type": "string",
+        "minLength": 1,
+        "default": "ffmpeg",
+        "x-ui": {
+          "label": "合并程序",
+          "help": "ffmpeg 的路径，只合并本机文件。"
+        }
+      },
+      "max_height": {
+        "type": "integer",
+        "minimum": 1,
+        "default": 480,
+        "x-ui": {
+          "label": "最大高度",
+          "help": "视频超过可看时长时使用 360p。"
+        }
+      },
+      "socket_timeout_s": {
+        "type": "integer",
+        "minimum": 1,
+        "default": 20,
+        "x-ui": {
+          "label": "连接超时",
+          "help": "每次网络操作的超时秒数。"
+        }
+      }
+    },
+    "additionalProperties": false
+  },
+  "data": {
+    "version": 1,
+    "on_uninstall": "keep"
+  },
+  "failure_default": {}
+}

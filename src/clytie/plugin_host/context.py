@@ -481,6 +481,12 @@ def build_context(host, runtime, config, backends, *, permissions=None, migratio
         elif name == "feed":
             backend = Feed(backend)
         values[name] = backend
+    if not migration and {"network.public", "subprocess"} <= granted:
+        from .public_proxy import PublicProxy
+
+        if runtime.public_proxy is None:
+            runtime.public_proxy = PublicProxy(host.log)
+        values["public_proxy"] = runtime.public_proxy
     if "network" in granted:
         if "websocket" not in backends:
             raise BackendUnavailable("network")
@@ -519,6 +525,7 @@ def build_context(host, runtime, config, backends, *, permissions=None, migratio
         "appearance": ("current",),
         "uploads": ("read", "release"),
         "services": ("get",),
+        "public_proxy": ("url",),
         "subprocess": ("run", "start"),
         "http": ("request",),
         "credentials": ("read", "account_secret") if channel else ("read",),

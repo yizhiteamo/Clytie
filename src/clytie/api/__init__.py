@@ -36,6 +36,23 @@ def local_status(home: str | Path | None = None, *, repo_root: Path | None = Non
         if not isinstance(runtime, dict):
             runtime = {}
         effective = report.plugin_configs.get(companion["id"])
+        for warning in runtime.get("warnings") or []:
+            if warning == "video_fetcher_unavailable":
+                notices.append(
+                    dict(
+                        companion_id=companion["id"],
+                        code=warning,
+                        message="看链接的插件不可用，暂时不能看链接里的视频",
+                    )
+                )
+            elif isinstance(warning, str) and warning.startswith("video_cleanup:"):
+                notices.append(
+                    dict(
+                        companion_id=companion["id"],
+                        code="video_cleanup",
+                        message="请手动检查并清理视频临时目录 " + warning.partition(":")[2],
+                    )
+                )
         if "video_reader_unavailable" in (runtime.get("warnings") or []):
             notices.append(
                 {

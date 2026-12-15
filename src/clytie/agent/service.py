@@ -53,7 +53,7 @@ from clytie.sdk.types import (
 )
 from clytie.storage.owner import StorageBusy, StorageCancelled, StorageFailed
 
-from . import self_config
+from . import link_video, self_config
 from .addressed import ConversationMessages
 from .appearance import VIEW, Appearance, load_appearance, reference_message, self_check
 from .audio import VoiceIntake
@@ -643,6 +643,7 @@ class Agent:
         return build_ability_catalog(
             self.config,
             {pid: manifest.data for pid, manifest in self.host.manifests.items()},
+            allows_links=lambda pid: self.host.is_active(self.cid, pid),
             allows_video=lambda pid: self.host.allows_video(self.cid, pid),
             allows_transcription=lambda pid: self.host.allows_transcription(self.cid, pid),
         )
@@ -1689,7 +1690,7 @@ class Agent:
         model_tools = specs
         if stable_tools and not isinstance(conversation, FeedScene):
             model_tools = self.scene_tools(hide_private=hide_private, dialogue=dialogue)
-            if WATCH in specs:
+            if self.video.enabled():
                 model_tools.append(WATCH)
         request = ModelRequest(
             session=self.chat_sessions.describe(self, conversation, snapshot, messages)
@@ -2025,6 +2026,12 @@ class Agent:
                 and self.video.available(actor, conversation)
             ):
                 images.videos = {}
+            if (
+                not proactive
+                and not isinstance(conversation, FeedScene)
+                and self.video.available(actor, conversation, link=True)
+            ):
+                images.video_links = set()
             reply_refs = {}
             task_history = TaskHistory()
             context = await self.context.build(
@@ -2063,7 +2070,9 @@ class Agent:
                     conversation,
                     number=conversation.kind == "group" and not proactive,
                 )
-        if images.videos and self.video.available(actor, conversation):
+        if (images.videos and self.video.available(actor, conversation)) or (
+            images.video_links and self.video.available(actor, conversation, link=True)
+        ):
             specs.append(WATCH)
         if (
             materials.has_summary
@@ -2267,6 +2276,7 @@ class Agent:
                         tool_calls=turn.tool_calls,
                     )
                 )
+                next_links = set()
                 for call in turn.tool_calls:
                     token.raise_if_cancelled()
                     if call.tool == RECALL.name and RECALL in specs:
@@ -2344,9 +2354,14 @@ class Agent:
                                 "。编号只用于发动态时选图，回复里不要写编号，图片会自动发出。"
                             )
                     budget = self.config.get("context", {}).get("material_budget_chars", 6000)
-                    if len(content) > budget and call.tool not in {RECALL.name, WATCH.name}:
+                    clipped = len(content) > budget and call.tool not in {RECALL.name, WATCH.name}
+                    if images.video_links is not None:
+                        next_links.update(link_video.urls(content, budget if clipped else None))
+                        if result.material:
+                            next_links.update(link_video.material_urls(result.material))
+                    if clipped:
                         content = content[:budget] + "[已截断]"
-                    if result.material and call.tool != WATCH.name:
+                    if result.material and (call.tool != WATCH.name or "url" in call.arguments):
                         content = NOTICE + "\n" + content
                     if isinstance(result, HostedToolResult) and result.rejected_images:
                         warning = f"有 {result.rejected_images} 张图没能加载"
@@ -2373,6 +2388,9 @@ class Agent:
                             photos,
                             result.first_frames,
                         )
+                # Only the next model request has seen this round's tool results.
+                if images.video_links is not None:
+                    images.video_links.update(next_links)
             if isinstance(conversation, FeedScene):
                 text, _ = await self.clean_outbound_text(trace, text, "feed")
                 assets = [slot.asset for slot in images.products.values()]

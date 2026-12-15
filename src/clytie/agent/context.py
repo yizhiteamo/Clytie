@@ -862,11 +862,18 @@ class Context:
             )
             if task_history is not None:
                 task_history.start(window, labels.refs)
-            if images and images.videos:
+            reference = render_materials()
+            if images and images.video_links is not None and reference and materials:
+                images.video_links.update(materials.links)
+            if images and (images.videos or images.video_links):
                 remaining = await run_sync(agent.ledger, agent.video.remaining)
-                status = "今天看视频的额度用完了" if remaining < 10 else "可观看本次编号的视频"
+                status = (
+                    "可观看本次上下文中的视频链接" if images.video_links else "可观看本次编号的视频"
+                )
+                if remaining < 10:
+                    status = "今天看视频的额度用完了"
                 result[1] = message("system", capability_state + "\ncore_watch_video: " + status)
-            if reference := render_materials():
+            if reference:
                 result.insert(reference_index, message("user", reference))
             state = result[1:]
             reminder = agent.boundary.reminder(window.authors)

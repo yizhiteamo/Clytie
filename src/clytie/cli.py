@@ -215,6 +215,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "plugin_permission_pending",
                 "audio_upload_undeclared",
                 "video_upload_undeclared",
+                "video_fetcher_unavailable",
+                "video_fetcher_disabled",
+                "video_cleanup",
                 "video_reader_unavailable",
             }:
                 print(f"伴侣 {notice['companion_id']}：{notice['message']}")

@@ -521,3 +521,33 @@ async def test_select_video_reader_requires_enable_and_grant(api):
         "result"
     ] == "restart_required"
     assert reader()["plugin_id"] is None
+
+
+async def test_video_fetcher_plan_toggle_and_validation(api):
+    path = config_path(api)
+    config = yaml.safe_load(path.read_bytes())
+    pid = "test-fetcher"
+    plugin(
+        api.home,
+        pid,
+        contributes={"video_fetcher": {"factory": "build"}},
+        permissions=["network.public"],
+    )
+    for enabled in (False, True):
+        config["plugins"][pid] = {"enabled": enabled, "config": {}}
+        write_yaml(path, config)
+        page = models_view(api.home, CID)
+        assert next(x for x in page["video_fetchers"] if x["id"] == pid)["enabled"] == enabled
+        if not enabled:
+            with pytest.raises(APIError, match="config_invalid"):
+                await plan(api, {"/video/fetcher": pid})
+    for value in (pid, None):
+        assert (await apply(api, await plan(api, {"/video/fetcher": value})))[
+            "result"
+        ] == "restart_required"
+        assert (
+            next(r for r in models_view(api.home, CID)["rows"] if r["kind"] == "video_reader")[
+                "fetcher"
+            ]
+            == value
+        )

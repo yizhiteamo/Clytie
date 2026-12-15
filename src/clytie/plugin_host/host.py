@@ -133,6 +133,7 @@ class Runtime:
     unit_role: str | None = None
     account_ref: str | None = None
     model_lifetime: CancelToken = field(default_factory=CancelToken)
+    public_proxy: object = None
     owned_http: object = None
     owned_websocket: object = None
     processes: ProcessPool = field(default_factory=ProcessPool)
@@ -892,6 +893,8 @@ class PluginHost(MigrationMixin):
                     await self.schedulers[companion_id].remove(plugin_id)
                 for unit in reversed(runtime.units or [runtime]):
                     if unit.plugin is None:
+                        if unit.public_proxy is not None:
+                            await unit.public_proxy.close()
                         if unit.owned_http is not None:
                             await unit.owned_http.close()
                         if unit.owned_websocket is not None:
@@ -903,6 +906,8 @@ class PluginHost(MigrationMixin):
                     except (Exception, asyncio.CancelledError) as cleanup_error:
                         self._failure(runtime, "start_cleanup", cleanup_error)
                     finally:
+                        if unit.public_proxy is not None:
+                            await unit.public_proxy.close()
                         if unit.owned_http is not None:
                             await unit.owned_http.close()
                         if unit.owned_websocket is not None:
@@ -1018,6 +1023,8 @@ class PluginHost(MigrationMixin):
         finally:
             await runtime.processes.close()
             for unit in reversed(runtime.units or [runtime]):
+                if unit.public_proxy is not None:
+                    await unit.public_proxy.close()
                 if unit.owned_http is not None:
                     await unit.owned_http.close()
                 if unit.owned_websocket is not None:
@@ -1153,9 +1160,13 @@ class PluginHost(MigrationMixin):
     async def _invoke(
         self, runtime, registration, point, args, method, scene, conversation_id=None
     ):
-        if point in {"schedule", "event_subscriber", "transcriber", "video_reader"} or (
-            point == "service" and not registration.declaration.get("context")
-        ):
+        if point in {
+            "schedule",
+            "event_subscriber",
+            "transcriber",
+            "video_reader",
+            "video_fetcher",
+        } or (point == "service" and not registration.declaration.get("context")):
             scene = "public_group"
             conversation_id = None
         try:
@@ -1170,7 +1181,15 @@ class PluginHost(MigrationMixin):
                     if method
                     else registration.implementation
                 )
-                if point == "video_reader":
+                if point == "video_fetcher":
+                    url, cancel, *options = args
+                    kwargs = {"cancel": cancel}
+                    if method == "fetch":
+                        kwargs.update(
+                            directory=options[0], max_seconds=options[1], max_bytes=options[2]
+                        )
+                    result = function(url, **kwargs)
+                elif point == "video_reader":
                     video, cancel, *options = args
                     kwargs = {"cancel": cancel}
                     if method == "read":
@@ -1242,6 +1261,21 @@ class PluginHost(MigrationMixin):
                     raise TypeError("reranker shape does not match request")
                 return result
         except Exception as exc:
+            if point == "video_fetcher":
+                from clytie.sdk import MediaTooLarge, PluginUnavailable
+
+                if isinstance(exc, (PluginUnavailable, MediaTooLarge)):
+                    raise
+                if isinstance(exc, ValueError) and str(exc) in {
+                    "no_video",
+                    "needs_login",
+                    "live",
+                    "restricted",
+                    "rejected",
+                    "failed",
+                }:
+                    raise
+                raise ValueError("failed") from None
             if point == "video_reader":
                 from clytie.sdk import PluginUnavailable
 

@@ -295,6 +295,11 @@ async def test_appearance_reader_contract(tmp_path):
     await checks.assert_appearance_reader_contract(ctx.appearance, profile)
 
 
+def test_public_proxy_contract(tmp_path):
+    ctx = FakeContext(root=tmp_path, permissions=["network.public", "subprocess"])
+    checks.assert_public_proxy_contract(ctx.public_proxy)
+
+
 def test_context_protocol_inventory_is_covered():
     # 新增协议却没有契约入口时本测试失败。
     expected = {
@@ -321,6 +326,7 @@ def test_context_protocol_inventory_is_covered():
         "Proactive": "proactive",
         "Feed": "feed",
         "Subprocess": "subprocess",
+        "PublicProxy": "public_proxy",
         "ProcessHandle": "process_handle",
         "Identity": "identity",
     }
