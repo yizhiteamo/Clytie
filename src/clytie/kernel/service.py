@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from uuid import uuid4
 
 from clytie.backup.coordination import run_sync
-from clytie.plugin_host.material_images import HostedToolResult, tool_deadline
+from clytie.plugin_host.material_images import HostedToolResult, image_task_deadline, tool_deadline
 from clytie.plugin_host.support import HostLog
 from clytie.sdk import CancelToken
 from clytie.sdk.types import BusEvent, Denial, Invocation, TaskSummary, ToolResult
@@ -450,6 +450,10 @@ class Kernel:
         state["task"] = asyncio.current_task()
         state["executing"] = True
 
+        child = token.child()
+        image_record = trace in self.image_tasks
+        redact_late = image_record or getattr(capability, "web_source", False)
+
         async def execute_capability():
             if first and queued or image_task:
                 denial = (recheck() if recheck is not None else None) or access_denial()
@@ -462,10 +466,16 @@ class Kernel:
                         error={"code": denial.reason_code, "message": ""},
                     )
             remaining = (deadline_at - self.clock.now()).total_seconds()
+            if image_record:
+                if remaining <= 0:
+                    child.cancel("deadline")
+                child.raise_if_cancelled()
             binding = tool_deadline.set(self.clock.monotonic() + remaining)
+            guard = image_task_deadline.set(deadline_at if image_record else None)
             try:
-                result = await capability.execute(plan, invocation, token.child())
+                result = await capability.execute(plan, invocation, child)
             finally:
+                image_task_deadline.reset(guard)
                 tool_deadline.reset(binding)
             if light and result.assets:
                 return ToolResult(
@@ -484,12 +494,10 @@ class Kernel:
             + timedelta(seconds=min(seconds, self.max_task_seconds))
         )
         # A page timeout must not cancel the record's token or extend its deadline.
-        tool_only = False
-        if trace in self.image_tasks:
+        record_end = deadline_at
+        if image_record:
             tool_end = self.clock.now() + timedelta(seconds=seconds)
-            if tool_end < deadline_at:
-                deadline_at = tool_end
-                tool_only = True
+            deadline_at = min(tool_end, record_end)
         with record_scope(trace):
             task = asyncio.create_task(execute_capability())
         self.tasks[trace] = task
@@ -503,6 +511,8 @@ class Kernel:
             if settled:
                 return None
             settled = True
+            if image_record:
+                child.cancel("deadline" if timed_out else token.reason or "cancelled")
             if not task.done():
                 task.cancel()
             result = ToolResult(
@@ -527,7 +537,10 @@ class Kernel:
                     except (Exception, asyncio.CancelledError):
                         return
                     await finalization.persist(
-                        self.ledger.finish_invocation, inv["invocation_id"], value
+                        self.ledger.finish_invocation,
+                        inv["invocation_id"],
+                        value,
+                        **({"redact_late": True} if redact_late else {}),
                     )
 
                 finalization.track(background(late()))
@@ -540,9 +553,26 @@ class Kernel:
             done, _ = await asyncio.wait(
                 {task, deadline, cancelled}, return_when=asyncio.FIRST_COMPLETED
             )
+            if image_record and (self.clock.now() >= deadline_at or token.cancelled):
+                # A completion in the same tick, or during grace, is already late.
+                if self.clock.now() >= record_end:
+                    token.cancel("deadline")
+                child.cancel(token.reason or "deadline")
+                if not task.done() and self.clock.now() < record_end:
+                    until = min(record_end, self.clock.now() + timedelta(seconds=self.grace))
+                    grace = asyncio.create_task(self.clock.sleep_until(until))
+                    try:
+                        waits = {task, grace}
+                        if not token.cancelled:
+                            waits.add(cancelled)
+                        await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        grace.cancel()
+                        await asyncio.gather(grace, return_exceptions=True)
+                if self.clock.now() >= record_end:
+                    token.cancel("deadline")
+                return await cancel_invocation(timed_out=not token.cancelled)
             if task not in done:
-                if deadline in done and tool_only and not token.cancelled:
-                    return await cancel_invocation(timed_out=True)
                 if deadline in done:
                     token.cancel("deadline")
                 grace = asyncio.create_task(self.clock.sleep(self.grace))
@@ -580,6 +610,7 @@ class Kernel:
                 self.ledger.finish_invocation,
                 inv["invocation_id"],
                 result,
+                redact_late=redact_late,
                 web_images_shareable=bool(
                     getattr(capability, "web_shareable", False) and not token.cancelled
                 ),

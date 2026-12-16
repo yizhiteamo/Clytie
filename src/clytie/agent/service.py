@@ -286,6 +286,9 @@ class Capability:
         self.images = FrozenList()
         self.prepared_assets = {}
         self.web_shareable = False
+        self.web_source = bool(
+            reg.declaration.get("web_image_source") or reg.declaration.get("supports_image_task")
+        )
         self.share_check = None
         self.task_check = None
         self.image_task = False
@@ -531,23 +534,18 @@ class Agent:
 
         from .routing import error
 
+        plugin_id, key = target.plugin, target.backend
+        if method == "generate" and target.image_context is not None:
+            viewer = target.image_viewer
+            viewer.backend = key
+            req = await viewer.prepare_request(target.image_context, args[0], target.image_owner)
+            target.selecting = bool(req.reply_image_candidates)
+            args = (req, *args[1:])
         selected = (
             [p.asset for m in args[0].messages for p in m.parts if p.type == "image" and p.asset]
             if method == "generate"
             else []
         )
-        plugin_id, key = target.plugin, target.backend
-        if method == "generate" and target.image_context is not None:
-            snapshot = target.image_context
-            sharing = snapshot.sharing
-            sharing.backend = key
-            candidates = await sharing.candidates(snapshot, args[0].messages, target.image_owner)
-            target.selecting = bool(candidates)
-            if candidates:
-                args = (
-                    args[0].model_copy(update={"reply_image_candidates": candidates}),
-                    *args[1:],
-                )
         with model_image_access(
             self.cid,
             plugin_id,
@@ -1825,8 +1823,13 @@ class Agent:
     ):
         trace, messages, limit = request.trace_id, request.messages, request.budget.deadline
         share_lead = purpose == "feed_share_lead"
-        if purpose == "reply" and snapshot is not None and snapshot.sharing:
+        if (
+            purpose == "reply"
+            and snapshot is not None
+            and (snapshot.sharing or snapshot.web_messages)
+        ):
             route.image_context = snapshot
+            route.image_viewer = snapshot.sharing or Sharing(self, conversation, None)
             route.image_owner = finalization
         child = token.child()
         duration_ms = None
@@ -2380,9 +2383,15 @@ class Agent:
                         )
                     elif call.tool == view.name and view in specs:
                         numbers = call.arguments.get("numbers")
+                        previous = images.next_picks
                         ok = set(call.arguments) == {"numbers"} and images.choose(
                             numbers, reserved=len(selected_refs)
                         )
+                        if ok and not await Sharing(self, conversation, None).check_picks(
+                            images, numbers, self.kernel.finalizations[trace]
+                        ):
+                            images.next_picks = previous
+                            ok = False
                         await self.kernel.persist(
                             trace, self._audit_image_numbers, trace, numbers if ok else []
                         )
@@ -3297,6 +3306,9 @@ class Agent:
                 )
             else:
                 intents.append(self.intent(record, [TextPart(text=card)], kind=kind))
+                if selection and not result_assets:
+                    selection.card = intents[-1].intent_id
+                    selection.guarded.add(selection.card)
         return await self.host.behavior(self.cid, "before_send", intents, scene=conversation.scene)
 
     async def finish(self, trace, status, intents, error=None, *, selection=None):

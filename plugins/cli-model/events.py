@@ -17,12 +17,20 @@ def lookup(event, path):
 def refusal(event):
     if not isinstance(event, dict):
         return False
-    signals = ("refusal", "content_filter", "content_policy_violation", "safety")
-    return bool(
-        event.get("refusal")
-        or any(event.get(field) in signals for field in ("type", "code", "finish_reason", "status"))
-        or lookup(event, "error.code") in signals
-        or lookup(event, "error.type") in signals
+    signals = (
+        "refusal",
+        "content_filter",
+        "content_policy_violation",
+        "safety",
+        "safety_violation",
+        "moderation_blocked",
+    )
+    return bool(event.get("refusal")) or any(
+        isinstance(value, str) and value.lower() in signals
+        for value in (
+            lookup(event, k)
+            for k in ("type", "code", "finish_reason", "status", "error.code", "error.type")
+        )
     )
 
 

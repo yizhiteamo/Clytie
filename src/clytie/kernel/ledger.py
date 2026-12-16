@@ -897,7 +897,9 @@ class Ledger:
             self.put("record", r["trace_id"], r)
         return True
 
-    def finish_invocation(self, invocation_id, result, *, web_images_shareable=False):
+    def finish_invocation(
+        self, invocation_id, result, *, web_images_shareable=False, redact_late=False
+    ):
         with self.transaction():
             inv = self.get("invocation", invocation_id)
             first_frames = ()
@@ -912,8 +914,10 @@ class Ledger:
                     first_frames=sum(first_frames),
                 )
             if inv["status"] in EXEC_TERMINAL:
-                if isinstance(result, HostedToolResult) or (
-                    result.material and result.material.images
+                if (
+                    redact_late
+                    or isinstance(result, HostedToolResult)
+                    or (result.material and result.material.images)
                 ):
                     # Only delivery products still need references after a late page read.
                     content = result.model_dump(mode="json", include={"status", "assets"})
@@ -993,9 +997,9 @@ class Ledger:
                     return False
         return True
 
-    def web_image_matches(self, source, asset, target):
+    def web_image_matches(self, source, asset, target, *, sharing=True):
         row = self.get("invocation", source["invocation_id"])
-        if not row or not row.get("web_images_shareable") or row["status"] != "ok":
+        if not row or (sharing and not row.get("web_images_shareable")) or row["status"] != "ok":
             return False
         record = self.get("record", row["trace_id"])
         material = (row.get("result") or {}).get("material") or {}

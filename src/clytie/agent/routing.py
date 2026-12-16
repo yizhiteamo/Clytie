@@ -24,6 +24,7 @@ class Call:
     network_failed: bool = False
     selecting: bool = False
     image_context: object = None
+    image_viewer: object = None
     image_owner: object = None
 
     def fields(self):
@@ -280,24 +281,32 @@ class Routing:
             turn = await attempt()
             if turn.finish == "cancelled" or token.cancelled:
                 return turn
-            self._observe(call, turn)
-            if turn.finish in ("stop", "tool_calls"):
-                if not preferred:
-                    self._success(base, call)
-                return turn
             if (
                 call.selecting
                 and turn.error
-                and turn.error.code
+                and turn.error.code.lower()
                 in (
                     "invalid_response",
                     "incomplete_response",
                     "refusal",
                     "content_filter",
+                    "content_policy_violation",
+                    "safety_violation",
+                    "moderation_blocked",
                     "safety",
                 )
             ):
                 call.network_failed = False
+                # A structured refusal wins even over a conflicting success or tool call.
+                turn = error(turn.error.code).model_copy(
+                    update={"usage": turn.usage, "quota": turn.quota}
+                )
+                self._observe(call, turn)
+                return turn
+            self._observe(call, turn)
+            if turn.finish in ("stop", "tool_calls"):
+                if not preferred:
+                    self._success(base, call)
                 return turn
             if turn.finish == "deadline":
                 break

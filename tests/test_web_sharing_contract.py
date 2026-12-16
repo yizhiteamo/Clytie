@@ -98,6 +98,8 @@ def test_public_sources_remove_credentials_and_fragments():
         public_source("https://fixture.example/p?id=2&tracking=3#part")
         == "https://fixture.example/p?id=2"
     )
+    normal = "https://fixture.example/gallery/summer%20sky/sample.jpg?v=abc123&page=2"
+    assert public_source(normal) == normal
     assert public_source("https://fixture.example/p?signature=fictional") == "fixture.example"
     for url in (
         "https://user:fictional@fixture.example/",

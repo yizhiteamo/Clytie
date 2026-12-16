@@ -13,6 +13,7 @@ from .support import timed
 
 # The kernel may cap a tool or reuse an earlier task deadline.
 tool_deadline = ContextVar("tool_deadline", default=None)
+image_task_deadline = ContextVar("image_task_deadline", default=None)
 RESULT_RESERVE_S = 1
 
 

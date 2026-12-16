@@ -360,6 +360,9 @@ async def test_unavailable_credential_does_not_send(setup):
         "conflict",
         "refused",
         "blocked",
+        "safety_violation",
+        "content_policy_violation",
+        "moderation_blocked",
         "boolean",
         "path",
         "multiple",
@@ -425,18 +428,49 @@ async def test_final_image_reply_protocol(setup, mode, case, tmp_path):
         )
         data = dict(choices=[dict(message=message, finish_reason="tool_calls")])
     ctx.http.result = (
-        response(status=400, data={"error": {"code": "content_policy_violation"}})
-        if case == "blocked"
+        response(
+            status=400,
+            data={"error": {"code": "content_policy_violation" if case == "blocked" else case}},
+        )
+        if case in ("blocked", "safety_violation", "content_policy_violation", "moderation_blocked")
         else response(data=data)
     )
     turn = await model.generate(req, CancelToken())
     assert len(ctx.http.calls) == 1
     body = json.loads(ctx.http.calls[0][1]["body"])
     assert "core_final_image_reply" in str(body["tool_choice"])
-    assert "网页图号" in str(body.get("input", body.get("messages"))[-1])
-    if case == "blocked":
+    field = "input" if mode == "responses" else "messages"
+    assert "网页图号" in str(body[field][-1])
+    assert body[field][-1]["role"] == ("developer" if mode == "responses" else "system")
+    plain = await model._body(req.model_copy(update={"reply_image_candidates": []}), CancelToken())
+    assert json.loads(plain)[field] == body[field][:-1]
+    if case in ("blocked", "safety_violation", "content_policy_violation", "moderation_blocked"):
         assert turn.error.code == "incomplete_response"
     if case == "ok":
         assert turn.finish == "stop" and list(turn.reply_images) == [8] and not turn.tool_calls
     else:
         assert turn.finish == "error" and not turn.reply_images and not turn.tool_calls
+
+
+@pytest.mark.parametrize("state", ["completed", None, "failed", "in_progress", "incomplete"])
+def test_final_choice_requires_completed_item_without_replay(setup, state):
+    _, model = setup()
+    model.api = "responses"
+    function = dict(
+        type="function_call",
+        call_id="fixture",
+        name="core_final_image_reply",
+        arguments=json.dumps(dict(text="fixture", images=[1])),
+    )
+    if state is not None:
+        function["status"] = state
+    data = dict(
+        status="completed", output=[dict(type="reasoning", id="unit", summary=[]), function]
+    )
+    decoded = model._decode(response(data=data), trace_id="unit", selecting=True)
+    if state in ("completed", None):
+        assert decoded.finish == "tool_calls"
+    else:
+        assert decoded.error.code == "invalid_response"
+        assert not decoded.text and not decoded.tool_calls and not decoded.reply_images
+    assert not model._reasoning

@@ -249,6 +249,9 @@ class Server:
             if self.mode in ERRORS:
                 self.emit(id=event["id"], error=dict(message=ERRORS[self.mode]))
                 return
+            if self.mode in ("moderation_blocked", "safety_violation", "content_policy_violation"):
+                self.emit(id=event["id"], error=dict(code=self.mode, message="fixture"))
+                return
             if self.mode == "refused_rpc":
                 self.emit(id=event["id"], error=dict(code="content_filter", message="fixture"))
                 return
@@ -1166,7 +1169,13 @@ async def test_resident_image_reply_cropped_and_rebuilt(tmp_path, retain):
         srv.mode = "ok"
         assert (await generate(p, chat(ctx, "plain"))).finish == "stop"
         assert "outputSchema" not in srv.turns[-1][1]
-        for mode in ("refused_item", "refused_rpc"):
+        for mode in (
+            "refused_item",
+            "refused_rpc",
+            "moderation_blocked",
+            "safety_violation",
+            "content_policy_violation",
+        ):
             srv.mode = mode
             assert (await generate(p, current)).error.code == "invalid_response"
     finally:
@@ -1209,6 +1218,9 @@ async def test_single_shot_image_reply_protocol(tmp_path):
     "signal",
     [
         {"type": "refusal"},
+        {"type": "error", "error": {"code": "moderation_blocked"}},
+        {"type": "error", "error": {"code": "safety_violation"}},
+        {"type": "error", "error": {"type": "content_policy_violation"}},
         {"type": "item.completed", "item": {"type": "agent_message", "refusal": "declined"}},
         {"type": "error", "error": {"code": "content_filter"}},
     ],

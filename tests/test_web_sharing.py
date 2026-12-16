@@ -200,8 +200,10 @@ async def test_sharing_is_opt_in(tmp_path, monkeypatch, mode):
         await finish(a)
 
 
-@pytest.mark.parametrize("kind", ["GIF", "PNG", "WEBP"])
-@pytest.mark.parametrize("animated", [False, True])
+@pytest.mark.parametrize(
+    "kind,animated",
+    [(k, v) for k in ("GIF", "PNG", "WEBP") for v in (False, True)] + [("JPEG", False)],
+)
 async def test_static_normalization_and_first_frame_notice(tmp_path, monkeypatch, kind, animated):
     a, c, m = await setup(
         tmp_path, monkeypatch, read_page(), choose(2, 1), formats=(kind, animated)
@@ -211,7 +213,9 @@ async def test_static_normalization_and_first_frame_notice(tmp_path, monkeypatch
     orig = c.features
     c.features = lambda: orig().model_copy(
         update=dict(
-            media_limits={"image": {"max_bytes": 5000, "formats": ["image/png", "image/webp"]}}
+            media_limits={
+                "image": {"max_bytes": 5000, "formats": ["image/png", "image/webp", "image/jpeg"]}
+            }
         )
     )
     seen = []
@@ -233,6 +237,8 @@ async def test_static_normalization_and_first_frame_notice(tmp_path, monkeypatch
                 await reader.read(photos(c)[0].asset_id)
         else:
             assert c.sent[0].parts[0].type == "image"
+        if kind == "JPEG":
+            assert seen == [picture(i, kind) for i in (2, 1)]
         if kind == "GIF":
             assert photos(c)[0].media_type == "image/png"
     finally:
@@ -429,10 +435,13 @@ async def test_search_acceptance_before_network_and_concurrent_chat(tmp_path, mo
 
 
 @pytest.mark.parametrize("outcome", ["failed", "unknown"])
-async def test_first_frame_notification_must_be_delivered(tmp_path, monkeypatch, outcome):
+@pytest.mark.parametrize("marked", [True, False])
+async def test_first_frame_notification_must_be_delivered(tmp_path, monkeypatch, marked, outcome):
     from clytie.sdk.types import Receipt
 
-    a, c, m = await setup(tmp_path, monkeypatch, read_page(), choose(1), formats=("GIF", True))
+    a, c, m = await setup(
+        tmp_path, monkeypatch, read_page(image_task=marked), choose(1), formats=("GIF", True)
+    )
 
     async def send(intent, cancel):
         c.sent.append(intent)
@@ -463,7 +472,7 @@ async def test_one_tool_timeout_does_not_end_task(tmp_path, monkeypatch):
     try:
         await a.receive(event(a))
         await wait_for_call(a, started)
-        a.clock.advance(36)
+        await a.clock.advance_and_drain(35 + a.kernel.grace)
         await a.drain()
         r = a.ledger.rows("record")[0]
         assert r["exec_status"] == "ok" and not r["cancelled"]
@@ -473,13 +482,14 @@ async def test_one_tool_timeout_does_not_end_task(tmp_path, monkeypatch):
         await finish(a)
 
 
-async def test_scope_changed_before_registration_drops_claim(tmp_path, monkeypatch):
+@pytest.mark.parametrize("marked", [True, False])
+async def test_scope_changed_before_registration_drops_claim(tmp_path, monkeypatch, marked):
     async def revoke(req, cancel):
         assert len(req.reply_image_candidates) == 2
         a.config["web_image_sharing"] = {}
-        return ModelTurn(usage={}, **choose(1, text="fictional sent"))
+        return ModelTurn(usage={}, **choose(1, text="" if marked else "fictional sent"))
 
-    a, c, m = await setup(tmp_path, monkeypatch, read_page(), revoke)
+    a, c, m = await setup(tmp_path, monkeypatch, read_page(image_task=marked), revoke)
     try:
         await run(a)
         assert not c.sent
@@ -517,6 +527,10 @@ async def test_proactive_page_daily_limit_and_no_task(tmp_path, monkeypatch):
         ("refusal", True, 1),
         ("incomplete_response", True, 1),
         ("content_filter", True, 1),
+        ("content_policy_violation", True, 1),
+        ("safety_violation", True, 1),
+        ("moderation_blocked", True, 1),
+        ("moderation_blocked", False, 2),
     ],
 )
 async def test_selection_failure_routing(tmp_path, monkeypatch, code, selecting, expected):
@@ -536,6 +550,13 @@ async def test_selection_failure_routing(tmp_path, monkeypatch, code, selecting,
         async def attempt():
             attempts.append(call.backend)
             if len(attempts) == 1:
+                if selecting and code == "moderation_blocked":
+                    return ModelTurn(
+                        usage={},
+                        text="conflict",
+                        error={"code": code, "message": ""},
+                        **tool_round("echo", {}),
+                    )
                 return error(code)
             return ModelTurn(usage={}, **choose(text="fictional"))
 
@@ -545,7 +566,9 @@ async def test_selection_failure_routing(tmp_path, monkeypatch, code, selecting,
         result = await routing.run(call, "chat", request, CancelToken(), attempt)
         assert len(attempts) == expected
         assert result.finish == ("stop" if expected == 2 else "error")
-        assert not call.should_retry
+        assert not call.should_retry and call.network_failed == (code == "transient")
+        if expected == 1:
+            assert not result.text and not result.tool_calls and not result.reply_images
     finally:
         await finish(a)
 
@@ -1143,8 +1166,14 @@ async def test_marked_request_cancel_or_record_deadline(tmp_path, monkeypatch, c
         await finish(a)
 
 
-async def test_source_disappears_inside_registration(tmp_path, monkeypatch):
-    a, c, _ = await setup(tmp_path, monkeypatch, read_page(), choose(1, text="fictional claim"))
+@pytest.mark.parametrize("marked", [True, False])
+async def test_source_disappears_inside_registration(tmp_path, monkeypatch, marked):
+    a, c, _ = await setup(
+        tmp_path,
+        monkeypatch,
+        read_page(image_task=marked),
+        choose(1, text="" if marked else "fictional claim"),
+    )
     original = a.ledger.seal
 
     def expire(*args, **kwargs):
@@ -1158,7 +1187,7 @@ async def test_source_disappears_inside_registration(tmp_path, monkeypatch):
     monkeypatch.setattr(a.ledger, "seal", expire)
     try:
         await run(a)
-        assert not c.sent and not a.ledger.rows("intent")
+        assert not c.sent and all(i.get("status_reaction") for i in a.ledger.rows("intent"))
         assert a.ledger.rows("record")[0]["exec_status"] == "ok"
     finally:
         await finish(a)
@@ -1283,5 +1312,576 @@ async def test_no_selection_on_text_or_vision_only_backend(
         assert not m.requests[-1].reply_image_candidates and not photos(c)
         assert "分享网页图片" not in context_text(m.requests[0])
         assert c.sent[-1].parts[0].text == "fixture"
+    finally:
+        await finish(a)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/token/mockOpaqueValue/p",
+        "/%2573igned%252FmockOpaqueValue",
+        "/temp-auth/mockOpaqueValue",
+        "/a/b?X-Amz-Signature=mockOpaqueValue",
+        "/a?%2574oken=mockOpaqueValue",
+        "/download/authkey=mockOpaqueValue/file",
+        "/temporary/mockOpaqueValue",
+    ],
+)
+async def test_safe_redirect_citation_across_turns(tmp_path, monkeypatch, path):
+    a, c, m = await setup(tmp_path, monkeypatch, read_page(), choose(1))
+    location = "https://cdn.example" + path
+
+    async def redirect(self, method, url, **kwargs):
+        if "/page/" in url:
+            return HttpResponse(status=302, headers={"Location": location}, body=b"")
+        return HttpResponse(status=200, headers={}, body=picture(1))
+
+    monkeypatch.setattr(HttpBackend, "request", redirect)
+    try:
+        first = await run(a)
+        await run(a)
+        await run(a, reply_to=first.message.ref)
+        assert len(photos(c)) == 1 and len(m.requests) == 4
+        assert a.ledger.rows("invocation")[0]["result"]["material"]["url"] == location
+        for req in m.requests[1:]:
+            assert "cdn.example" in context_text(req)
+        assert "发现于 cdn.example）" in context_text(m.requests[-1])
+        assert "mockOpaqueValue" not in str((m.requests, c.sent, a.ledger.rows("audit")))
+    finally:
+        await finish(a)
+
+
+async def test_interleaved_search_summaries_keep_authorized_pages(tmp_path, monkeypatch):
+    from clytie.sdk.types import ToolResult
+
+    other = tool_round("search_web", {"query": "fictional two"})
+    other["tool_calls"][0]["call_id"] = "another-call"
+    a, c, m = await setup(
+        tmp_path,
+        monkeypatch,
+        read_page(1),
+        tool_round("search_web", {"query": "fictional one"}),
+        read_page(5),
+        other,
+        choose(),
+    )
+
+    async def lookup(plan, inv, cancel):
+        return ToolResult(
+            status="ok",
+            data={},
+            content="fixture",
+            call_id="fixture",
+            material=dict(
+                title="fixture",
+                text="fixture",
+                sources=[{"url": "https://index.example/a", "title": "fixture"}],
+            ),
+        )
+
+    search = next(
+        r.implementation for r in a.host.registrations(a.cid, "tool") if r.key == "search_web"
+    )
+    monkeypatch.setattr(search, "execute", lookup)
+    try:
+        await run(a)
+        await run(a)
+        text = context_text(m.requests[-1])
+        assert text.count("1 个来源：index.example") == 2
+        for n in (1, 5):
+            assert f"发现图片的来源：https://fixture.example/page/{n}" in text
+        a.config["web_image_sharing"] = {}
+        await run(a)
+        assert "发现图片的来源：" not in context_text(m.requests[-1])
+    finally:
+        await finish(a)
+
+
+@pytest.mark.parametrize("when", ["view", "submit", "retry"])
+async def test_expired_picture_never_submitted(tmp_path, monkeypatch, when):
+    import re
+
+    def expire():
+        a.clock.advance(2)
+
+    async def view(req, cancel):
+        number = int(re.search(r"第1张：\s*\[网页图片 #(\d+)", context_text(req))[1])
+        if when == "view":
+            expire()
+        return ModelTurn(usage={}, **tool_round("core_view_image", {"numbers": [number]}))
+
+    a, c, m = await setup(tmp_path, monkeypatch, read_page(), choose(1), view, choose(1))
+    a.config["ledger"] = {"content_retention_days": 1}
+    try:
+        source = await run(a)
+        original = a.ledger.rows("invocation")[0]
+        assert len(photos(c)) == 1
+        a.clock.advance(24 * 3600 - 1)
+        audit = a._audit_image_numbers
+
+        def after_pick(trace, numbers):
+            audit(trace, numbers)
+            if when == "submit":
+                with a.ledger.transaction():
+                    original["result"] = None
+                    a.ledger.put("invocation", original["invocation_id"], original)
+
+        monkeypatch.setattr(a, "_audit_image_numbers", after_pick)
+        invoke = a._invoke_model
+
+        async def replay(method, *args, **kwargs):
+            if (
+                when == "retry"
+                and method == "generate"
+                and any(p.type == "image" for msg in args[0].messages for p in msg.parts)
+            ):
+                await invoke(method, *args, **kwargs)
+                assert m.requests[-1].reply_image_candidates
+                expire()
+            return await invoke(method, *args, **kwargs)
+
+        monkeypatch.setattr(a, "_invoke_model", replay)
+        await run(a, reply_to=source.message.ref)
+        assert len(m.requests) == (5 if when == "retry" else 4)
+        last = m.requests[-1]
+        if when == "view":
+            assert "图片编号无效" in context_text(last)
+        assert not last.reply_image_candidates
+        assert not any(p.type == "image" for msg in last.messages for p in msg.parts)
+        assert len(photos(c)) == 1
+    finally:
+        await finish(a)
+
+
+@pytest.mark.parametrize(
+    "stage,delay",
+    [
+        ("ack", 11),
+        ("reaction", 10),
+        ("storage", 11),
+        ("permission", 10),
+        ("dispatch", 10),
+        ("ack", 1),
+    ],
+)
+async def test_image_task_deadline_before_plugin_start(tmp_path, monkeypatch, stage, delay):
+    from clytie.agent.web_sharing import Sharing
+
+    turn = read_page(image_task=True)
+    turn["text"] = "fictional acceptance"
+    a, c, m = await setup(
+        tmp_path, monkeypatch, turn, choose(1), tasks={"default_deadline_seconds": 10}
+    )
+    observed = []
+
+    def wait():
+        if not observed:
+            observed.append(True)
+            a.clock.advance(delay)
+
+    if stage == "ack":
+        features = c.features()
+        c.features = lambda: features.model_copy(update={"supports_react": False})
+        send = c.send
+
+        async def slow(intent, cancel):
+            wait()
+            return await send(intent, cancel)
+
+        c.send = slow
+    elif stage == "reaction":
+        request = a.kernel.reactions.request
+
+        async def slow(trace, phase, **kwargs):
+            if phase == "running":
+                wait()
+            return await request(trace, phase, **kwargs)
+
+        monkeypatch.setattr(a.kernel.reactions, "request", slow)
+    elif stage == "storage":
+        start = a.ledger.start_invocation
+
+        def slow(key):
+            result = start(key)
+            wait()
+            return result
+
+        monkeypatch.setattr(a.ledger, "start_invocation", slow)
+    elif stage == "permission":
+        admitted = Sharing.admitted
+
+        async def slow(scope):
+            if a.ledger.rows("invocation"):
+                wait()
+            return await admitted(scope)
+
+        monkeypatch.setattr(Sharing, "admitted", slow)
+    else:
+        invoke = a.host._invoke
+
+        async def slow(runtime, reg, point, args, method, *rest):
+            if point == "tool" and method == "execute":
+                wait()
+            return await invoke(runtime, reg, point, args, method, *rest)
+
+        monkeypatch.setattr(a.host, "_invoke", slow)
+    try:
+        await run(a)
+        assert observed
+        assert len(m.downloads) == (3 if delay < 10 else 0)
+        assert bool(photos(c)) == (delay < 10)
+        assert a.ledger.rows("record")[0]["cancelled"] == (delay >= 10)
+    finally:
+        await finish(a)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["cooperate", "ignore", "search", "rejected", "images", "exception", "record", "external"],
+)
+async def test_scoped_image_timeout_and_late_metadata(tmp_path, monkeypatch, mode):
+    from clytie.agent.service import Capability
+    from clytie.plugin_host.material_images import HostedToolResult
+    from clytie.sdk.types import ToolResult
+
+    start = asyncio.Event()
+    search = mode == "search"
+    initial = (
+        tool_round("search_web", {"query": "fictional", "image_task": True})
+        if search
+        else read_page(image_task=True)
+    )
+    a, c, m = await setup(
+        tmp_path,
+        monkeypatch,
+        initial,
+        read_page(4),
+        choose(1),
+        tasks={"default_deadline_seconds": 38 if mode == "record" else 90},
+    )
+    execute = a.kernel.execute
+
+    async def timed(*args, **kwargs):
+        kwargs["timeout_s"] = 35
+        return await execute(*args, **kwargs)
+
+    monkeypatch.setattr(a.kernel, "execute", timed)
+    original = Capability.execute
+    reasons = []
+
+    async def stall(self, plan, inv, cancel):
+        if start.is_set():
+            return await original(self, plan, inv, cancel)
+        start.set()
+        try:
+            if mode in {"ignore", "record", "external"}:
+                await asyncio.Event().wait()
+            else:
+                await cancel.wait()
+                await a.clock.sleep(1)
+        except asyncio.CancelledError:
+            reasons.append(("forced", cancel.reason))
+        else:
+            reasons.append(("cooperative", cancel.reason))
+        if mode == "exception":
+            raise RuntimeError("lateMarker")
+        url = "https://fixture.example/a?signature=lateMarker"
+        material = dict(title="fixture", text="lateMarker-material")
+        if search:
+            material["sources"] = [dict(url=url, title="fixture")]
+        else:
+            material["url"] = url
+        if mode == "images":
+            from clytie.sdk.types import AssetRef
+
+            ref = AssetRef(asset_id="a" * 64, media_type="image/png", size=10, origin="fixture")
+            material["images"] = [ref]
+        data = dict(
+            status="ok",
+            call_id="fixture",
+            content="lateMarker-content",
+            data={"value": "lateMarker-data"},
+            material=material,
+        )
+        if mode == "rejected":
+            return HostedToolResult(
+                **data, rejected_images=1, first_frames=[], source_image_bytes=2
+            )
+        return ToolResult(**data)
+
+    monkeypatch.setattr(Capability, "execute", stall)
+    try:
+        trace = await a.receive(event(a))
+        await wait_for_call(a, start)
+        await a.clock.advance_and_drain(35)
+        if mode == "external":
+            a.kernel.tokens[trace].cancel("cancelled")
+        await a.clock.advance_and_drain(5)
+        await a.drain()
+        await a.clock.drain(100)
+        assert reasons == [
+            ("forced" if mode in {"ignore", "record", "external"} else "cooperative", "deadline")
+        ]
+        ended = mode in {"record", "external"}
+        row = a.ledger.rows("invocation")[0]
+        assert not row.get("web_images_shareable") and row["status"] == (
+            "cancelled" if ended else "error"
+        )
+        assert len(photos(c)) == int(not ended)
+        assert len(m.requests) == (1 if ended else 3)
+        assert "lateMarker" not in str((m.requests, c.sent, a.ledger.rows("audit"), row))
+        late = [r["content"] for r in a.ledger.rows("audit") if r["kind"] == "late_result"]
+        assert late == ([] if mode == "exception" else [{"status": "ok", "assets": []}])
+    finally:
+        await finish(a)
+
+
+async def test_departed_requester_does_not_grant_or_block_current_member(tmp_path, monkeypatch):
+    import re
+
+    async def view(req, cancel):
+        number = int(re.search(r"第1张：\s*\[网页图片 #(\d+)", context_text(req))[1])
+        return ModelTurn(usage={}, **tool_round("core_view_image", {"numbers": [number]}))
+
+    async def select(req, cancel):
+        return ModelTurn(usage={}, **choose(req.reply_image_candidates[0].number))
+
+    a, c, m = await setup(tmp_path, monkeypatch, read_page(), choose(2), view, select)
+    try:
+        source = group(a, "member", actor="former_member")
+        await a.receive(source)
+        await a.drain()
+        assert len(photos(c)) == 1
+        original = a.admission.checked_reason
+
+        async def current(conversation, actor, *args, **kwargs):
+            if actor and actor.actor_id == "former_member":
+                return "not_registered"
+            return await original(conversation, actor, *args, **kwargs)
+
+        monkeypatch.setattr(a.admission, "checked_reason", current)
+        assert await current(source.conversation, source.message.sender)
+        a.clock.advance(26 * 3600)
+        await a.receive(group(a, "member", actor="new_member", reply_to=source.message.ref))
+        await a.drain()
+        assert len(m.requests) == 4
+        assert photos(c) == [photos(c)[0]] * 2
+    finally:
+        await finish(a)
+
+
+@pytest.mark.parametrize("mode", ["deny", "stop", "restart", "decline"])
+async def test_web_delivery_blocked_before_sending(tmp_path, monkeypatch, mode):
+    a, c, m = await setup(
+        tmp_path,
+        monkeypatch,
+        read_page(image_task=mode != "decline"),
+        choose() if mode == "decline" else choose(1),
+    )
+    delivery = a.kernel.delivery
+    original = delivery._deliver
+
+    async def block(lane, trace, finalization, ack):
+        if not ack:
+            if mode == "deny":
+                a.config["web_image_sharing"] = {}
+            elif mode == "stop":
+                delivery.session_ending = True
+            elif mode == "restart":
+                a.ledger.restart()
+        return await original(lane, trace, finalization, ack)
+
+    monkeypatch.setattr(delivery, "_deliver", block)
+    try:
+        trace = await a.receive(group(a))
+        await a.drain()
+        assert m.requests[-1].reply_image_candidates
+        assert not c.sent
+        if mode == "decline":
+            assert any(r["kind"] == "reply.declined" for r in a.ledger.rows("audit"))
+        else:
+            rows = [r for r in a.ledger.intents(trace) if not r.get("status_reaction")]
+            assert len(rows) == 2 and all(r["status"] == "failed" for r in rows)
+            if mode == "restart":
+                assert a.ledger.restart() == []
+                assert not c.sent and len(m.requests) == 2
+    finally:
+        delivery.session_ending = False
+        await finish(a)
+
+
+async def test_proactive_retained_picture_superseded_by_owner(tmp_path, monkeypatch):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold(req, cancel):
+        entered.set()
+        await release.wait()
+        return ModelTurn(usage={}, **choose(1))
+
+    a, c, m = await setup(
+        tmp_path,
+        monkeypatch,
+        read_page(),
+        choose(text="fixture"),
+        tool_round("core_view_image", {"numbers": [1]}),
+        hold,
+        proactive={"tools": {"read_url": {"daily": 2}}},
+    )
+    try:
+        await run(a)
+        proposal = await a.submit("owner_private", topic="fixture", reason="fixture", tools=True)
+        await wait_for_call(a, entered)
+        assert m.requests[-1].reply_image_candidates
+        await a.receive(event(a))
+        release.set()
+        await a.drain()
+        assert a.ledger.get("record", proposal.trace_id)["proactive_result"] == "superseded"
+        assert not photos(c) and not a.ledger.intents(proposal.trace_id)
+    finally:
+        release.set()
+        await finish(a)
+
+
+async def test_web_picture_groups_share_conversation_send_order(tmp_path, monkeypatch):
+    a, c, m = await setup(
+        tmp_path, monkeypatch, read_page(image_task=True), choose(2, 1), choose(text="other reply")
+    )
+    features = c.features()
+    c.features = lambda: features.model_copy(update={"max_images_per_message": 1})
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    waiting = asyncio.Event()
+    send = c.send
+    delivery = a.kernel.delivery
+    original = delivery._deliver
+
+    async def gated(intent, cancel):
+        if not entered.is_set() and intent.parts[0].type == "image":
+            entered.set()
+            await release.wait()
+        return await send(intent, cancel)
+
+    async def observe(lane, trace, finalization, ack):
+        if entered.is_set():
+            waiting.set()
+        return await original(lane, trace, finalization, ack)
+
+    monkeypatch.setattr(delivery, "_deliver", observe)
+    c.send = gated
+    try:
+        first = await a.receive(event(a))
+        await wait_for_call(a, entered)
+        other = await a.receive(event(a))
+        await a.clock.drain(600)
+        assert waiting.is_set() and not c.sent
+        release.set()
+        await a.drain()
+        assert [i.trace_id for i in c.sent] == [first, first, first, other]
+        rows = [r for r in a.ledger.intents(first) if r.get("web_image_sources")]
+        assert [r["web_image_sources"][0]["source_offset"] for r in rows] == [1, 0]
+        assert all(r["attempts"] == 1 and r["status"] == "sent" for r in rows)
+    finally:
+        release.set()
+        await finish(a)
+
+
+async def test_fallback_rebuilds_read_grants_and_positions(tmp_path, monkeypatch):
+    from clytie.agent.routing import error
+
+    observed = []
+
+    async def fail(req, cancel):
+        assert len(req.reply_image_candidates) == 4
+        first = a.ledger.rows("invocation")[0]
+        with a.ledger.transaction():
+            first["result"] = None
+            a.ledger.put("invocation", first["invocation_id"], first)
+        return error("transient")
+
+    a, c, m = await setup(
+        tmp_path,
+        monkeypatch,
+        read_page(),
+        read_page(4),
+        fail,
+        formats=("GIF", False),
+        model_outage={"enabled": False},
+    )
+    a.config["model"]["fallbacks"] = [dict(plugin="fallback", config={})]
+    a.routing.chain("chat")
+    a.routing.image_replies.add(a.routing.chains["model"][1][0])
+    invoke = a.host.invoke
+
+    async def fallback(cid, pid, point, key, *args, **kwargs):
+        if point == "model" and pid == "fallback":
+            req = args[0]
+            refs = [
+                p.asset for msg in m.requests[-1].messages for p in msg.parts if p.type == "image"
+            ]
+            reader = a.host.asset_store.bind(cid, pid)
+            with pytest.raises(KeyError):
+                await reader.read(refs[0].asset_id)
+            assert await reader.read(refs[2].asset_id)
+            assert [
+                p.asset for msg in req.messages for p in msg.parts if p.type == "image"
+            ] == refs[2:]
+            observed.extend((x.number, x.image_index) for x in req.reply_image_candidates)
+            return ModelTurn(usage={}, **choose(3))
+        return await invoke(cid, pid, point, key, *args, **kwargs)
+
+    monkeypatch.setattr(a.host, "invoke", fallback)
+    try:
+        await run(a)
+        assert observed == [(3, 1), (4, 2)]
+        assert len(photos(c)) == 1
+        assert (
+            photos(c)[0]
+            == [p.asset for msg in m.requests[-1].messages for p in msg.parts if p.type == "image"][
+                2
+            ]
+        )
+    finally:
+        await finish(a)
+
+
+async def test_only_same_conversation_web_supplements_are_candidates(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from clytie.agent.image_context import web_message, web_slots
+    from clytie.agent.web_sharing import Sharing
+    from clytie.sdk.types import AssetRef, ChatMessage, ImagePart
+
+    a, c, m = await setup(tmp_path, monkeypatch, read_page(), choose(text="fixture"))
+
+    async def read(fn, *args):
+        return fn(*args)
+
+    try:
+        incoming = await run(a)
+        inv = a.ledger.rows("invocation")[0]
+        ref = AssetRef.model_validate(inv["result"]["material"]["images"][0])
+        slots = web_slots(inv["invocation_id"], "fixture.example", [ref], [])
+        images = SimpleNamespace(attached={slots[0].key}, numbers={slots[0].key: 7})
+        page = web_message(slots, images, remind=False)
+        other = [
+            ChatMessage(
+                role="user", parts=[ImagePart(asset=ref.model_copy(update={"origin": kind}))]
+            )
+            for kind in ("forward", "appearance", "product")
+        ]
+        request = m.requests[-1].model_copy(
+            update={"messages": [*other, page], "reply_image_candidates": []}
+        )
+        for conv in (incoming.conversation, group(a).conversation):
+            scope = Sharing(a, conv, incoming.message.sender)
+            snapshot = SimpleNamespace(web_messages={id(page): slots}, images=images, sharing=scope)
+            safe = await scope.prepare_request(snapshot, request, SimpleNamespace(read=read))
+            if conv.kind == "private":
+                assert [(x.number, x.image_index) for x in safe.reply_image_candidates] == [(7, 4)]
+            else:
+                assert not safe.reply_image_candidates
+                assert not any(p.type == "image" for p in safe.messages[-1].parts)
     finally:
         await finish(a)

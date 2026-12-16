@@ -1200,6 +1200,13 @@ class PluginHost(MigrationMixin):
                     result = function(audio, **transcriber_options(runtime.manifest, *options))
                 else:
                     if point == "tool" and method == "execute":
+                        from .material_images import image_task_deadline
+
+                        # The async admission check and dispatch can themselves exhaust the budget.
+                        if (end := image_task_deadline.get()) is not None:
+                            if self.clock.now() >= end:
+                                args[2].cancel("deadline")
+                            args[2].raise_if_cancelled()
                         started = self.clock.monotonic()
                     result = function(*args)
                 if (

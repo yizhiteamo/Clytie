@@ -1,9 +1,10 @@
 """Reply-local, provenance-based access to public material images."""
 
 import asyncio
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from urllib.parse import parse_qsl, urlencode, urlsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
 from clytie.abilities import RoleAccess, scope_allows_role, tool_access
 from clytie.plugin_host.registry import requires_sdk_at_least
@@ -11,6 +12,26 @@ from clytie.sdk.types import AssetRef, ReplyImageCandidate, TextPart
 
 from .delivery_parts import asset_part_groups
 from .image_context import web_slots
+
+# Inspect nested escapes as well as literal path segments. Do not decode the
+# public URL itself: changing separators can point a citation at another resource.
+_PRIVATE_PATH = re.compile(
+    r"(?:^|[^a-z0-9])(?:token|auth(?:orization|key)?|sig(?:nature|ned)?|expires?|"
+    r"credentials?|password|session(?:id)?|secret|temp(?:orary)?|tmp|key|policy|"
+    r"bearer|access[_-]?(?:key|token)|api[_-]?key|private)(?:$|[^a-z0-9])"
+    r"|[a-z0-9_-]{40,}|eyJ[a-z0-9_-]+\.[a-z0-9_-]+\.",
+    re.I | re.ASCII,
+)
+
+
+def _unsafe_location(value):
+    for _ in range(5):
+        if _PRIVATE_PATH.search(value):
+            return True
+        if "%" not in value:
+            return False
+        value = unquote(value)
+    return True
 
 
 def public_source(url):
@@ -34,8 +55,12 @@ def public_source(url):
             if not ip_address(host).is_global:
                 return None
         except ValueError:
-            if host.endswith((".local", ".localhost", ".internal")):
+            if not re.fullmatch(r"[\w.-]+", host) or host.endswith(
+                (".local", ".localhost", ".internal")
+            ):
                 return None
+        if _unsafe_location(parsed.path) or _unsafe_location(parsed.query):
+            return host
         pairs = parse_qsl(parsed.query)
         # A signed download is not a stable public source.
         if any(
@@ -202,18 +227,21 @@ class Sharing:
             and ref.media_type in limits["formats"]
         )
 
-    def live(self, pairs):
+    def live(self, pairs, sharing=True):
         # Storage-owner callback. Return only the matching provenance and safe citation.
         a, c = self.agent, self.conversation
         days = a.config.get("ledger", {}).get("content_retention_days")
         valid = {}
         for key, ref in pairs:
             inv = a.ledger.get("invocation", key[0])
-            if not inv or not inv.get("web_images_shareable"):
+            if not inv or sharing and not inv.get("web_images_shareable"):
                 continue
             source = dict(invocation_id=key[0], source_offset=key[1])
             if not a.ledger.web_image_matches(
-                source, ref, dict(channel_id=c.channel_id, conversation_id=c.conversation_id)
+                source,
+                ref,
+                dict(channel_id=c.channel_id, conversation_id=c.conversation_id),
+                sharing=sharing,
             ):
                 continue
             r = a.ledger.get("record", inv["trace_id"])
@@ -224,43 +252,74 @@ class Sharing:
                 <= a.clock.now()
             ):
                 continue
-            link = public_source(inv["result"]["material"]["url"])
-            if link:
+            link = (
+                public_source(inv["result"]["material"]["url"])
+                if inv.get("web_images_shareable")
+                else None
+            )
+            if link or not sharing:
                 valid[key] = (inv["plugin_id"], inv["tool"], link)
         return valid
 
-    async def candidates(self, snapshot, messages, finalization):
+    async def check_picks(self, images, numbers, finalization):
+        pairs = [
+            (k, s.asset)
+            for k, s in images.slots.items()
+            if s.web_host and images.numbers[k] in numbers
+        ]
+        return not pairs or len(await finalization.read(self.live, pairs, False)) == len(pairs)
+
+    async def prepare_request(self, snapshot, request, finalization):
+        """Rebuild grants from the exact, still readable parts on each backend attempt."""
         self.offered.clear()
-        if not snapshot.web_messages or not self.sources() or not await self.admitted():
-            return []
+        if not snapshot.web_messages:
+            return request
+        can_offer = snapshot.sharing and self.sources() and await self.admitted()
+        attached = {
+            mid: [s for s in slots if s.key in snapshot.images.attached]
+            for mid, slots in snapshot.web_messages.items()
+        }
+        pairs = [(s.key, s.asset) for slots in attached.values() for s in slots]
+        if not pairs:
+            return request
+        valid = await finalization.read(self.live, pairs, False)
+        sources = self.sources() if can_offer else set()
         position = 0
-        submitted = {}
-        for message in messages:
-            slots = iter(
-                slot
-                for slot in snapshot.web_messages.get(id(message), ())
-                if slot.key in snapshot.images.attached
-            )
-            for part in message.parts:
-                if part.type != "image":
-                    continue
-                position += 1
-                slot = next(slots, None)
-                if slot and part.asset == slot.asset and slot.key not in submitted:
-                    submitted[slot.key] = (position, slot)
-        if not submitted:
-            return []
-        valid = await finalization.read(
-            self.live, [(k, s.asset) for k, (_, s) in submitted.items()]
-        )
-        sources = self.sources()
         candidates = []
-        for k, (index, slot) in submitted.items():
-            if k in valid and valid[k][:2] in sources and self.fits(slot.asset):
-                n = snapshot.images.numbers[k]
-                candidates.append(ReplyImageCandidate(number=n, image_index=index))
-                self.offered[n] = slot
-        return candidates
+        messages = []
+        for message in request.messages:
+            slots = iter(attached.get(id(message), ()))
+            parts = []
+            for part in message.parts:
+                if part.type == "image":
+                    slot = next(slots, None)
+                    if slot:
+                        n = snapshot.images.numbers[slot.key]
+                        if slot.key not in valid or part.asset != slot.asset:
+                            # web_message emits a label directly before each image.
+                            parts[-1] = TextPart(text=f"[网页图片 #{n}，已失效]")
+                            continue
+                        pid, tool, link = valid[slot.key]
+                        if (
+                            link
+                            and (pid, tool) in sources
+                            and n not in self.offered
+                            and self.fits(slot.asset)
+                        ):
+                            candidates.append(
+                                ReplyImageCandidate(number=n, image_index=position + 1)
+                            )
+                            self.offered[n] = slot
+                    position += 1
+                parts.append(part)
+            messages.append(
+                message
+                if len(parts) == len(message.parts)
+                else message.model_copy(update={"parts": parts})
+            )
+        return request.model_copy(
+            update={"messages": messages, "reply_image_candidates": candidates}
+        )
 
 
 @dataclass
@@ -269,6 +328,7 @@ class Selection:
     slots: list
     sources: dict = field(default_factory=dict)
     notice: str | None = None
+    card: str | None = None
     guarded: set = field(default_factory=set)
     failed: bool = False
 
@@ -340,6 +400,14 @@ class Selection:
     async def allow_send(self, intent, finalization):
         if intent.intent_id not in self.guarded:
             return True
+        if intent.intent_id == self.card:
+            # A standalone card for a pure image task needs an actual delivery.
+            for key in self.sources:
+                row = await finalization.read(self.scope.agent.ledger.get, "intent", key)
+                if row and row["status"] == "sent":
+                    break
+            else:
+                return False
         if self.notice and intent.intent_id in self.sources:
             row = await finalization.read(self.scope.agent.ledger.get, "intent", self.notice)
             if not row or row["status"] != "sent":

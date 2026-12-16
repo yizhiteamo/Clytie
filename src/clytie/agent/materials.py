@@ -114,9 +114,9 @@ class Materials:
                     origin += f"，看了前 {minutes(data['watched_s'])} 分钟"
                 stamp = f"{when} 观看"
             elif item.get("sources"):
-                sources = item["sources"]
-                hosts = list(dict.fromkeys(source_host(s["url"]) for s in sources))
-                origin = f"{len(sources)} 个来源：" + "、".join(hosts[:2])
+                search_sources = item["sources"]
+                hosts = list(dict.fromkeys(source_host(s["url"]) for s in search_sources))
+                origin = f"{len(search_sources)} 个来源：" + "、".join(hosts[:2])
                 if len(hosts) > 2:
                     origin += "等"
                 stamp = f"{when} {occasion}搜索"

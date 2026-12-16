@@ -227,7 +227,7 @@ class OpenAIModel:
             if allowed is not None:
                 allowed = [*allowed, IMAGE_REPLY]
             hint = {
-                "role": "developer",
+                "role": "developer" if self.api == "responses" else "system",
                 "content": "本次最终回复可选择的网页图号："
                 + json.dumps([c.number for c in req.reply_image_candidates]),
             }
@@ -386,7 +386,7 @@ class OpenAIModel:
             data = {}
         if not isinstance(data, dict):
             data = {}
-        if not 200 <= response.status < 300:
+        if selecting or not 200 <= response.status < 300:
             error = data.get("error")
             error = error if isinstance(error, dict) else {}
             identifiers = (error.get("code"), error.get("type"))
@@ -404,6 +404,7 @@ class OpenAIModel:
                 for value in identifiers
             ):
                 return self._error("incomplete_response")
+        if not 200 <= response.status < 300:
             if response.status in {401, 403}:
                 code = "auth_invalid"
             elif any(
@@ -503,6 +504,11 @@ class OpenAIModel:
                             raise ValueError
                         text.append(part["text"])
                 elif kind == "function_call":
+                    if (
+                        item.get("name") == IMAGE_REPLY
+                        and item.get("status", "completed") != "completed"
+                    ):
+                        return self._error("invalid_response", usage=usage)
                     if not self._features.supports_tools:
                         raise ValueError
                     arguments = json.loads(item["arguments"])
@@ -524,6 +530,9 @@ class OpenAIModel:
                 finish="tool_calls" if calls else "stop",
                 usage=TokenUsage(**usage),
             )
+            # A final choice (including an invalid mixed choice) is never replayed.
+            if any(call.tool == IMAGE_REPLY for call in calls):
+                return turn
             self._expire_reasoning()
             for call_id, reasoning in staged:
                 key = (trace_id, call_id)
