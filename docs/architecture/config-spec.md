@@ -69,6 +69,7 @@
 | `speech` | 否 | 说话设置（speech-style-spec §3.3，B16），子字段见下 |
 | `feed` | 否 | 她的动态（feed-spec §8，D1），子字段见下；不写时没有动态 |
 | `model_outage` | 否 | 模型连不上时的重试和补回（model-outage-spec §8，B21），子字段见该节 |
+| `web_image_sharing` | 否 | B26 网页图分享授权。省略或来源列表为空时关闭，见本节下文 |
 
 **A3.2 新配置**（按 `agent-spec.md` 第 14 节同步）：
 
@@ -184,6 +185,12 @@
 **`catch_up`**（B11，全部可选）：掉线期间的消息补收，字段和默认值见 catch-up-spec §10；B11b 新增的字段见 §16.4。
 
 **`abilities`**（B14，可选）：`public` 是要公开的私人能力，写工具名或插件 ID，默认为空。名字不属于已启用的插件，或不是私人能力时，只给出提示（ability-spec §10）。
+
+**`web_image_sharing`**（B26，可选，待实现）
+
+- `sources` 为空列表时关闭，缺省同样关闭。每项为 `{plugin: id, tool: 工具名}`，成对精确匹配，拒绝通配、重复组合、未知字段和错误类型。来源缺失或停用只提示并停用该来源。
+- `scope` 可省略。其 `private`、`group`、`exclude` 沿用 [工具使用范围第 2 节](tool-scopes-spec.md)，与来源权限取交集。
+- 管理员修改伴侣配置并重启伴侣后生效。禁止通过自我配置开启或扩大权限。示例及逐次授权见 [B26 第 3 节](web-image-sharing-spec.md)。
 
 ## 4. 插件清单 `plugin.json`
 
