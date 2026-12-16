@@ -25,6 +25,8 @@ class Choices(list):
 
     def __init__(self, names, candidates, skipped):
         super().__init__(names)
+        # A refusal is terminal even if this backend cropped every candidate.
+        self.selecting = bool(candidates)
         self.images = {
             c.number: c.image_index - skipped for c in candidates if c.image_index > skipped
         }
@@ -75,7 +77,7 @@ async def prepare(req, folder, profile, assets, cancel, log, *, rows=None):
     count = sum(p.type == "image" for m in req.messages for p in m.parts)
     skipped = max(0, count - profile["max_images"])
     names = Choices(names, req.reply_image_candidates, skipped)
-    if req.tools or names.images:
+    if req.tools or names.selecting:
         if not profile.get("schema_flag"):
             raise CheckFailed("invalid_request")
         if folder is not None:
@@ -176,7 +178,7 @@ def decode(result, profile, names=None, *, stats=None):
                 result,
                 profile,
                 stats if stats is not None else {},
-                selecting=bool(getattr(names, "images", None)),
+                selecting=getattr(names, "selecting", False),
             )
         if result.truncated or not text.strip():
             raise ValueError

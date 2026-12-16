@@ -558,14 +558,20 @@ class Kernel:
                 if self.clock.now() >= record_end:
                     token.cancel("deadline")
                 child.cancel(token.reason or "deadline")
-                if not task.done() and self.clock.now() < record_end:
-                    until = min(record_end, self.clock.now() + timedelta(seconds=self.grace))
-                    grace = asyncio.create_task(self.clock.sleep_until(until))
+                if not task.done():
+                    # Cleanup has its own grace even when the record expires
+                    # first. A tool already in grace never gets a second one.
+                    until = self.clock.now() + timedelta(seconds=self.grace)
+
+                    async def cleanup_deadline():
+                        if not token.cancelled and record_end < until:
+                            await self.clock.sleep_until(record_end)
+                            token.cancel("deadline")
+                        await self.clock.sleep_until(until)
+
+                    grace = asyncio.create_task(cleanup_deadline())
                     try:
-                        waits = {task, grace}
-                        if not token.cancelled:
-                            waits.add(cancelled)
-                        await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+                        await asyncio.wait({task, grace}, return_when=asyncio.FIRST_COMPLETED)
                     finally:
                         grace.cancel()
                         await asyncio.gather(grace, return_exceptions=True)

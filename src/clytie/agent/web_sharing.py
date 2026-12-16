@@ -17,19 +17,23 @@ from .image_context import web_slots
 # public URL itself: changing separators can point a citation at another resource.
 _PRIVATE_PATH = re.compile(
     r"(?:^|[^a-z0-9])(?:token|auth(?:orization|key)?|sig(?:nature|ned)?|expires?|"
-    r"credentials?|password|session(?:id)?|secret|temp(?:orary)?|tmp|key|policy|"
+    r"credentials?|password|(?:j|php)?session(?:[_-]?id)?|sid|secret|temp(?:orary)?|tmp|key|policy|"
     r"bearer|access[_-]?(?:key|token)|api[_-]?key|private)(?:$|[^a-z0-9])"
     r"|[a-z0-9_-]{40,}|eyJ[a-z0-9_-]+\.[a-z0-9_-]+\.",
     re.I | re.ASCII,
 )
 
 
-def _unsafe_location(value):
+def _unsafe_location(value, *, path=False):
     for _ in range(5):
         if _PRIVATE_PATH.search(value):
             return True
         if "%" not in value:
-            return False
+            # Only cite plain public path components. Matrix parameters and
+            # other delimiters can carry arbitrary keys, even very short ones.
+            return path and any(not (c.isalnum() or c in "/-._~ ") for c in value)
+        if path and re.search(r"%2f", value, re.I):
+            return True
         value = unquote(value)
     return True
 
@@ -59,7 +63,7 @@ def public_source(url):
                 (".local", ".localhost", ".internal")
             ):
                 return None
-        if _unsafe_location(parsed.path) or _unsafe_location(parsed.query):
+        if _unsafe_location(parsed.path, path=True) or _unsafe_location(parsed.query):
             return host
         pairs = parse_qsl(parsed.query)
         # A signed download is not a stable public source.
@@ -261,29 +265,60 @@ class Sharing:
                 valid[key] = (inv["plugin_id"], inv["tool"], link)
         return valid
 
+    def delivery_source(self, row, index, ref):
+        """On the storage owner, follow one delivered position, never a content hash."""
+        links = row.get("web_image_sources") or ()
+        parts = row.get("parts") or ()
+        c = self.conversation
+        if (
+            row.get("status") != "sent"
+            or row["channel_id"] != c.channel_id
+            or row["conversation_id"] != c.conversation_id
+            or index >= len(links)
+            or not (source := links[index])
+            or index >= len(parts)
+            or parts[index].get("asset") != ref.model_dump(mode="json")
+        ):
+            return None
+        key = (source["invocation_id"], source["source_offset"])
+        return key if self.live([(key, ref)]) else None
+
+    def readable(self, slots):
+        # Ordinary material reads (including V3) don't require sharing consent.
+        valid = self.live([(s.key, s.asset) for s in slots if s.web_host], False)
+        for slot in slots:
+            if slot.delivery_source:
+                intent, index = slot.key
+                row = self.agent.ledger.get("intent", intent)
+                if row and self.delivery_source(row, index, slot.asset) == slot.delivery_source:
+                    valid[slot.key] = (None, None, None)
+        return valid
+
     async def check_picks(self, images, numbers, finalization):
-        pairs = [
-            (k, s.asset)
+        slots = [
+            s
             for k, s in images.slots.items()
-            if s.web_host and images.numbers[k] in numbers
+            if (s.web_host or s.delivery_source) and images.numbers[k] in numbers
         ]
-        return not pairs or len(await finalization.read(self.live, pairs, False)) == len(pairs)
+        return not slots or len(await finalization.read(self.readable, slots)) == len(slots)
 
     async def prepare_request(self, snapshot, request, finalization):
         """Rebuild grants from the exact, still readable parts on each backend attempt."""
         self.offered.clear()
-        if not snapshot.web_messages:
+        if not snapshot.web_messages and not snapshot.delivery_message:
             return request
-        can_offer = snapshot.sharing and self.sources() and await self.admitted()
         attached = {
             mid: [s for s in slots if s.key in snapshot.images.attached]
             for mid, slots in snapshot.web_messages.items()
         }
-        pairs = [(s.key, s.asset) for slots in attached.values() for s in slots]
-        if not pairs:
+        if snapshot.delivery_message:
+            mid, slots = snapshot.delivery_message
+            attached[mid] = [s if s.delivery_source else None for s in slots]
+        checked = [s for slots in attached.values() for s in slots if s]
+        if not checked:
             return request
-        valid = await finalization.read(self.live, pairs, False)
-        sources = self.sources() if can_offer else set()
+        valid = await finalization.read(self.readable, checked)
+        sources = self.sources() if snapshot.sharing else set()
         position = 0
         candidates = []
         messages = []

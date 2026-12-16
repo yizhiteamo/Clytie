@@ -14,18 +14,22 @@ class InvalidImageInput(ValueError):
     """只向模型报告图片编号。"""
 
 
-def _verify_sources(ledger, selected):
+def _verify_sources(ledger, selected, *, scope=None):
+    def from_web(slot):
+        return slot.web_host or (slot.outgoing and not slot.product and slot.delivery_source)
+
+    linked = [s for _, s in selected if from_web(s)]
+    valid = scope.readable(linked) if linked and scope else {}
     for number, slot in selected:
         record, index = slot.key[:2]
         if slot.product:
             invocation = ledger.get("invocation", record)
             refs = ((invocation or {}).get("result") or {}).get("assets") or []
             asset = refs[index] if index < len(refs) else {}
-        elif slot.web_host:
-            invocation = ledger.get("invocation", record)
-            material = ((invocation or {}).get("result") or {}).get("material") or {}
-            refs = material.get("images") or []
-            asset = refs[index] if index < len(refs) else {}
+        elif from_web(slot):
+            if slot.key not in valid:
+                raise InvalidImageInput(f"图片 #{number} 没能加载")
+            continue
         elif slot.outgoing:
             intent = ledger.get("intent", record)
             parts = (intent or {}).get("parts") or []
@@ -54,7 +58,7 @@ def _pin_asset(store, snapshot, cid, slot):
     return GrantedAsset(ref.model_copy(update={"origin": "chat"}), read, False)
 
 
-async def resolve_image_inputs(images, numbers, ledger, store, cid, fetcher, cancel):
+async def resolve_image_inputs(images, numbers, ledger, store, cid, fetcher, cancel, *, scope=None):
     by_number = {images.numbers[k]: slot for k, slot in images.slots.items()} if images else {}
     selected = []
     for number in numbers:
@@ -82,5 +86,5 @@ async def resolve_image_inputs(images, numbers, ledger, store, cid, fetcher, can
         grants.append(grant)
     cancel.raise_if_cancelled()
     # 即使相同内容仍作为别的资产存在，也不能使用已经从账本过期的消息。
-    await run_sync(ledger, partial(_verify_sources, ledger), selected)
+    await run_sync(ledger, partial(_verify_sources, ledger, scope=scope), selected)
     return grants

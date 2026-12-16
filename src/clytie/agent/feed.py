@@ -178,7 +178,9 @@ async def prepare_post(agent, trace, text, assets, token, *, writing_context=Non
     )
 
 
-async def owner_tool(agent, trace, actor, call, images, token):
+async def owner_tool(agent, trace, actor, call, images, token, *, conversation=None):
+    from .web_sharing import Sharing
+
     config = agent.config.get("feed")
     delivery = agent.kernel.delivery
 
@@ -251,6 +253,7 @@ async def owner_tool(agent, trace, actor, call, images, token):
                     agent.cid,
                     agent.image_fetcher,
                     token,
+                    scope=Sharing(agent, conversation, actor) if conversation else None,
                 )
                 by_number = {images.numbers[key]: slot.asset for key, slot in images.slots.items()}
                 assets = [by_number[n] for n in numbers]

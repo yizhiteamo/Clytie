@@ -233,7 +233,16 @@ class Delivery:
         return True
 
     async def _call(
-        self, intent, channel, token, cutoff, n, finalization, receipt_recorded, web=False
+        self,
+        intent,
+        channel,
+        token,
+        cutoff,
+        n,
+        finalization,
+        receipt_recorded,
+        web=False,
+        started=False,
     ):
         admission_pending = self.admission is not None
 
@@ -268,6 +277,7 @@ class Delivery:
                 if receipt.status == "sent" and not receipt.platform_message_id:
                     return self._receipt(intent, "unknown", "missing_post_id")
                 return receipt
+            inbound = None
             if self.admission is not None:
                 record = await finalization.persist(self.ledger.get, "record", intent.trace_id)
                 if record.get("feed_share_of"):
@@ -281,23 +291,34 @@ class Delivery:
                         or token.cancelled
                     ):
                         return self._receipt(intent, "failed", "not_admitted")
-            admission_pending = False
+            selection = self.web_selections.get(intent.trace_id)
+            guarded = selection and intent.intent_id in selection.guarded
+            if guarded:
+                # Until the final gate opens, no platform call can have started.
+                admission_pending = True
+                if not await selection.allow_send(intent, finalization):
+                    return self._receipt(intent, "failed", "not_admitted")
+                record = await finalization.read(self.ledger.get, "record", intent.trace_id)
+                if self.admission and not await self.admission.allows_delivery_checked(
+                    intent, inbound
+                ):
+                    return self._receipt(intent, "failed", "not_admitted")
+                if (
+                    token.cancelled
+                    or self.clock.monotonic() >= cutoff
+                    or not started
+                    and self._record_cancelled(record)
+                ):
+                    return self._receipt(intent, "failed", "cancelled_before_send")
+            elif web:
+                return self._receipt(intent, "failed", "not_admitted")
             if blocked := self._blocked(intent.channel_id):
                 return self._receipt(intent, "failed", blocked)
             function = channel.react if intent.kind == "react" else channel.send
-            selection = self.web_selections.get(intent.trace_id)
-            if selection and intent.intent_id in selection.guarded:
-                if (
-                    not await selection.allow_send(intent, finalization)
-                    or token.cancelled
-                    or self.silenced
-                ):
-                    return self._receipt(intent, "failed", "not_admitted")
-                if intent.intent_id in selection.sources:
-                    with selection.grant(intent, token):
-                        return await function(intent, token)
-            elif web:
-                return self._receipt(intent, "failed", "not_admitted")
+            admission_pending = False
+            if guarded and intent.intent_id in selection.sources:
+                with selection.grant(intent, token):
+                    return await function(intent, token)
             return await function(intent, token)
 
         task = asyncio.create_task(invoke())
@@ -341,7 +362,9 @@ class Delivery:
             await asyncio.gather(timer, cancelled, return_exceptions=True)
 
     def _cancelled(self, row):
-        r = self.ledger.get("record", row["trace_id"])
+        return self._record_cancelled(self.ledger.get("record", row["trace_id"]))
+
+    def _record_cancelled(self, r):
         return r["cancelled"] or bool(
             r["deadline"] and self.clock.now() >= datetime.fromisoformat(r["deadline"])
         )
@@ -458,6 +481,7 @@ class Delivery:
                     finalization,
                     receipt_recorded,
                     web=bool(row.get("web_image_sources")),
+                    started=started,
                 )
             if receipt.intent_id != intent_id and self.log:
                 self.log.warning("delivery.receipt_mismatch", intent_id=intent_id, attempt=n)

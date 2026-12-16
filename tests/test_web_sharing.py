@@ -1326,10 +1326,29 @@ async def test_no_selection_on_text_or_vision_only_backend(
         "/a?%2574oken=mockOpaqueValue",
         "/download/authkey=mockOpaqueValue/file",
         "/temporary/mockOpaqueValue",
+        "/view;jsessionid=zx8/cover",
+        "/view%253Bx%253Dzx8/cover",
+        "/view%3Bs%3Dzx8",
+        "/view/z=zx8/cover",
+        "/view;zx8",
+        "/view/jsessionid/zx8",
+        "/view/%2573id/zx8",
+        "/gallery/summer%20sky/sample.jpg?v=abc123&page=2",
     ],
 )
 async def test_safe_redirect_citation_across_turns(tmp_path, monkeypatch, path):
-    a, c, m = await setup(tmp_path, monkeypatch, read_page(), choose(1))
+    import re
+
+    async def view(req, cancel):
+        number = int(re.search(r"第1张：\s*\[网页图片 #(\d+)", context_text(req))[1])
+        return ModelTurn(usage={}, **tool_round("core_view_image", {"numbers": [number]}))
+
+    async def resend(req, cancel):
+        return ModelTurn(usage={}, **choose(req.reply_image_candidates[0].number, text="fixture"))
+
+    a, c, m = await setup(
+        tmp_path, monkeypatch, read_page(), choose(1), choose(text="fixture"), view, resend
+    )
     location = "https://cdn.example" + path
 
     async def redirect(self, method, url, **kwargs):
@@ -1342,12 +1361,15 @@ async def test_safe_redirect_citation_across_turns(tmp_path, monkeypatch, path):
         first = await run(a)
         await run(a)
         await run(a, reply_to=first.message.ref)
-        assert len(photos(c)) == 1 and len(m.requests) == 4
+        assert len(photos(c)) == 2 and len(m.requests) == 5
         assert a.ledger.rows("invocation")[0]["result"]["material"]["url"] == location
+        safe = location if path.startswith("/gallery/") else "cdn.example"
         for req in m.requests[1:]:
-            assert "cdn.example" in context_text(req)
-        assert "发现于 cdn.example）" in context_text(m.requests[-1])
-        assert "mockOpaqueValue" not in str((m.requests, c.sent, a.ledger.rows("audit")))
+            assert safe in context_text(req)
+        assert f"发现于 {safe}）" in context_text(m.requests[-1])
+        for exposed in (*m.requests, c.sent, a.ledger.rows("audit")):
+            assert "mockOpaqueValue" not in str(exposed)
+            assert "zx8" not in str(exposed)
     finally:
         await finish(a)
 
@@ -1538,7 +1560,18 @@ async def test_image_task_deadline_before_plugin_start(tmp_path, monkeypatch, st
 
 @pytest.mark.parametrize(
     "mode",
-    ["cooperate", "ignore", "search", "rejected", "images", "exception", "record", "external"],
+    [
+        "cooperate",
+        "ignore",
+        "search",
+        "rejected",
+        "images",
+        "exception",
+        "record",
+        "external",
+        "total",
+        "unresponsive",
+    ],
 )
 async def test_scoped_image_timeout_and_late_metadata(tmp_path, monkeypatch, mode):
     from clytie.agent.service import Capability
@@ -1558,7 +1591,11 @@ async def test_scoped_image_timeout_and_late_metadata(tmp_path, monkeypatch, mod
         initial,
         read_page(4),
         choose(1),
-        tasks={"default_deadline_seconds": 38 if mode == "record" else 90},
+        tasks={
+            "default_deadline_seconds": {"record": 38, "total": 10, "unresponsive": 10}.get(
+                mode, 90
+            )
+        },
     )
     execute = a.kernel.execute
 
@@ -1575,7 +1612,7 @@ async def test_scoped_image_timeout_and_late_metadata(tmp_path, monkeypatch, mod
             return await original(self, plan, inv, cancel)
         start.set()
         try:
-            if mode in {"ignore", "record", "external"}:
+            if mode in {"ignore", "record", "external", "unresponsive"}:
                 await asyncio.Event().wait()
             else:
                 await cancel.wait()
@@ -1614,16 +1651,37 @@ async def test_scoped_image_timeout_and_late_metadata(tmp_path, monkeypatch, mod
     try:
         trace = await a.receive(event(a))
         await wait_for_call(a, start)
-        await a.clock.advance_and_drain(35)
-        if mode == "external":
-            a.kernel.tokens[trace].cancel("cancelled")
-        await a.clock.advance_and_drain(5)
+        if mode in {"total", "unresponsive"}:
+            await a.clock.advance_and_drain(10)
+            assert not reasons and a.kernel.tokens[trace].cancelled
+            await a.clock.advance_and_drain(1)
+            if mode == "total":
+                assert reasons == [("cooperative", "deadline")]
+            else:
+                assert not reasons
+                await a.clock.advance_and_drain(4)
+        else:
+            await a.clock.advance_and_drain(35)
+            if mode in {"record", "external"}:
+                await a.clock.advance_and_drain(3)
+                if mode == "external":
+                    a.kernel.tokens[trace].cancel("cancelled")
+                    await a.clock.drain(100)
+                assert a.kernel.tokens[trace].cancelled and not reasons
+                await a.clock.advance_and_drain(2)
+            else:
+                await a.clock.advance_and_drain(5)
         await a.drain()
         await a.clock.drain(100)
         assert reasons == [
-            ("forced" if mode in {"ignore", "record", "external"} else "cooperative", "deadline")
+            (
+                "forced"
+                if mode in {"ignore", "record", "external", "unresponsive"}
+                else "cooperative",
+                "deadline",
+            )
         ]
-        ended = mode in {"record", "external"}
+        ended = mode in {"record", "external", "total", "unresponsive"}
         row = a.ledger.rows("invocation")[0]
         assert not row.get("web_images_shareable") and row["status"] == (
             "cancelled" if ended else "error"
@@ -1876,7 +1934,9 @@ async def test_only_same_conversation_web_supplements_are_candidates(tmp_path, m
         )
         for conv in (incoming.conversation, group(a).conversation):
             scope = Sharing(a, conv, incoming.message.sender)
-            snapshot = SimpleNamespace(web_messages={id(page): slots}, images=images, sharing=scope)
+            snapshot = SimpleNamespace(
+                web_messages={id(page): slots}, delivery_message=None, images=images, sharing=scope
+            )
             safe = await scope.prepare_request(snapshot, request, SimpleNamespace(read=read))
             if conv.kind == "private":
                 assert [(x.number, x.image_index) for x in safe.reply_image_candidates] == [(7, 4)]
@@ -1885,3 +1945,367 @@ async def test_only_same_conversation_web_supplements_are_candidates(tmp_path, m
                 assert not any(p.type == "image" for p in safe.messages[-1].parts)
     finally:
         await finish(a)
+
+
+@pytest.mark.parametrize("target", ["request", "receipt", "history"])
+@pytest.mark.parametrize("when", ["expired", "cleared", "submitted", "other_position"])
+async def test_outgoing_web_position_still_requires_live_source(
+    tmp_path, monkeypatch, target, when
+):
+    import re
+
+    async def last(req, cancel):
+        a.clock.advance(5)
+        return ModelTurn(usage={}, **choose(1))
+
+    async def view(req, cancel):
+        match = re.search(r"\[你发的图片 #(\d+)", context_text(req))
+        assert match
+        return ModelTurn(usage={}, **tool_round("core_view_image", {"numbers": [int(match[1])]}))
+
+    a, c, m = await setup(
+        tmp_path,
+        monkeypatch,
+        read_page(),
+        last,
+        view,
+        choose(text="fixture"),
+        formats=("GIF", False),
+    )
+    a.config["ledger"] = {"content_retention_days": 1}
+    try:
+        first = await run(a)
+        intent = c.sent[-1]
+        asset = photos(c)[0]
+        ref = first.message.ref
+        if target == "history":
+            ref = None
+        elif target == "receipt":
+            ref = ref.model_copy(update={"platform_message_id": "out-" + intent.intent_id})
+        if when == "other_position":
+            # An independent second page delivers the same bytes.
+            m.turns.insert(0, read_page())
+
+            async def another(req, cancel):
+                return ModelTurn(usage={}, **choose(req.reply_image_candidates[0].number))
+
+            m.turns.insert(1, another)
+            await run(a)
+            assert photos(c) == [asset, asset]
+        a.clock.advance(24 * 3600 - (6 if when == "submitted" else 5))
+        if when == "cleared":
+            a.ledger.expire_content(1)
+        audit = a._audit_image_numbers
+
+        def after(trace, numbers):
+            audit(trace, numbers)
+            if when == "submitted":
+                a.clock.advance(2)
+
+        monkeypatch.setattr(a, "_audit_image_numbers", after)
+        grants = []
+        from clytie.assets import store
+
+        grant = store.model_image_access
+
+        def observe(cid, pid, refs, **kw):
+            grants.extend(refs)
+            return grant(cid, pid, refs, **kw)
+
+        monkeypatch.setattr(store, "model_image_access", observe)
+        await run(a, reply_to=ref)
+        assert len(m.requests) == (6 if when == "other_position" else 4)
+        req = m.requests[-1]
+        assert not [p for msg in req.messages for p in msg.parts if p.type == "image"]
+        assert not grants and not req.reply_image_candidates
+        assert "已失效" in context_text(req)
+        row = a.ledger.get("intent", intent.intent_id)
+        assert row["status"] == "sent" and row["parts"]
+        if when == "other_position":
+            numbers = re.findall(r"\[你发的图片 #(\d+)，可用", context_text(req))
+            assert len(set(numbers)) == 1
+            m.turns.append(tool_round("core_view_image", {"numbers": [int(numbers[0])]}))
+            await run(a)
+            assert grants == [asset] and not m.requests[-1].reply_image_candidates
+    finally:
+        await finish(a)
+
+
+@pytest.mark.parametrize("stage", ["marked", "plain", "retry", "fallback", "reading"])
+async def test_admission_loss_stops_web_work_before_next_effect(tmp_path, monkeypatch, stage):
+    from clytie.agent.routing import error
+    from clytie.agent.service import Capability
+    from clytie.assets import store
+
+    membership = []
+    allowed = True
+
+    def leave():
+        nonlocal allowed
+        allowed = False
+        a.admission.invalidate("fake", "test_group")
+
+    async def member(*args):
+        membership.append(allowed)
+        return allowed
+
+    async def fail(req, cancel):
+        assert req.reply_image_candidates and any(
+            p.type == "image" for msg in req.messages for p in msg.parts
+        )
+        leave()
+        return error("transient")
+
+    a, c, m = await setup(
+        tmp_path,
+        monkeypatch,
+        read_page(**({"image_task": True} if stage == "marked" else {})),
+        fail if stage in ("retry", "fallback") else choose(text="fixture"),
+        formats=("GIF", False),
+        model_outage={"retry_backoff_seconds": [0] if stage == "retry" else []},
+    )
+    a.admission.mode = "owner_present"
+    a.admission.conversations.pop("test_group")
+    a.admission.channels["fake"] = c
+    features = c.features().model_copy(update={"supports_membership": True})
+    c.features = lambda: features
+    c.is_member = member
+    original = Capability.execute
+
+    async def execute(self, *args):
+        if stage in ("plain", "marked"):
+            leave()
+        elif stage == "reading":
+            a.config["web_image_sharing"] = {}
+        return await original(self, *args)
+
+    monkeypatch.setattr(Capability, "execute", execute)
+    a.config["model"]["fallbacks"] = [dict(plugin="fallback", config={})]
+    a.routing.chain("chat")
+    attempts = []
+    invoke = a.host.invoke
+
+    async def fallback(cid, pid, point, key, *args, **kwargs):
+        if point == "model":
+            attempts.append(pid)
+            return ModelTurn(usage={}, **choose(text="fixture"))
+        return await invoke(cid, pid, point, key, *args, **kwargs)
+
+    monkeypatch.setattr(a.host, "invoke", fallback)
+    grants = []
+    access = store.model_image_access
+
+    def model_access(cid, pid, refs, **kw):
+        if not allowed:
+            grants.extend(refs)
+        return access(cid, pid, refs, **kw)
+
+    monkeypatch.setattr(store, "model_image_access", model_access)
+    try:
+        await a.receive(group(a))
+        await a.drain()
+        if stage == "reading":
+            assert len(m.downloads) == 3 and len(m.requests) == 2 and c.sent
+            assert not m.requests[-1].reply_image_candidates
+            assert any(p.type == "image" for msg in m.requests[-1].messages for p in msg.parts)
+        else:
+            assert membership == [True, False]
+            assert not attempts and not grants and not c.sent
+            assert len(m.downloads) == (0 if stage in ("plain", "marked") else 3)
+            assert len(m.requests) == (1 if stage in ("plain", "marked") else 2)
+            assert not a.model_outage.status()
+    finally:
+        await finish(a)
+
+
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize(
+    "mode",
+    ["ok", "stop", "deadline", "cancel", "admission", "stop_in_admission", "deadline_in_read"],
+)
+async def test_final_web_gate_precedes_grant_and_send(tmp_path, monkeypatch, mode, retry):
+    from clytie.agent.web_sharing import Selection
+    from clytie.sdk.types import Receipt
+
+    a, c, m = await setup(
+        tmp_path,
+        monkeypatch,
+        read_page(image_task=True),
+        choose(1),
+        tasks={"default_deadline_seconds": 10},
+    )
+    delivery = a.kernel.delivery
+    delivery.backoff = [0]
+    verify = Selection.allow_send
+    grant = Selection.grant
+    send = c.send
+    grants = []
+    calls = []
+    gates = []
+    admitted = a.admission.allows_delivery_checked
+
+    async def check(intent, inbound):
+        result = await admitted(intent, inbound)
+        if mode == "stop_in_admission" and len(gates) > int(retry):
+            await a.clock.drain(1)
+            delivery.session_ending = True
+        return result
+
+    monkeypatch.setattr(a.admission, "allows_delivery_checked", check)
+
+    async def change(self, intent, finalization):
+        ok = await verify(self, intent, finalization)
+        if ok and intent.intent_id in self.sources:
+            gates.append(intent.intent_id)
+            if len(gates) > int(retry):
+                if mode == "stop":
+                    delivery.session_ending = True
+                elif mode == "deadline":
+                    a.clock.advance(10)
+                elif mode == "cancel":
+                    row = a.ledger.get("record", intent.trace_id)
+                    row["cancelled"] = True
+                    with a.ledger.transaction():
+                        a.ledger.put("record", intent.trace_id, row)
+                elif mode == "admission":
+                    a.admission.conversations.pop("test_group")
+                elif mode == "deadline_in_read":
+                    read = finalization.read
+
+                    async def delayed(fn, *args, **kw):
+                        result = await read(fn, *args, **kw)
+                        if args == ("record", intent.trace_id):
+                            a.clock.advance(10)
+                        return result
+
+                    monkeypatch.setattr(finalization, "read", delayed)
+        return ok
+
+    def observe(self, intent, token):
+        grants.append(intent.intent_id)
+        return grant(self, intent, token)
+
+    async def platform(intent, token):
+        if intent.parts[0].type == "image":
+            calls.append(intent.intent_id)
+            if retry and len(calls) == 1:
+                return Receipt(
+                    intent_id=intent.intent_id,
+                    status="failed",
+                    error={"code": "transient", "message": ""},
+                    at=a.clock.now(),
+                )
+        return await send(intent, token)
+
+    monkeypatch.setattr(Selection, "allow_send", change)
+    monkeypatch.setattr(Selection, "grant", observe)
+    c.send = platform
+    try:
+        trace = await a.receive(group(a))
+        await a.drain()
+        assert len(gates) == 1 + int(retry)
+        assert grants == calls and len(grants) == int(retry) + int(mode == "ok")
+        rows = [r for r in a.ledger.intents(trace) if not r.get("status_reaction")]
+        assert len(rows) == 2
+        assert all(r["status"] == ("sent" if mode == "ok" else "failed") for r in rows)
+        assert len(c.sent) == (2 if mode == "ok" else 0)
+    finally:
+        delivery.session_ending = False
+        await finish(a)
+
+
+@pytest.mark.parametrize("backend", ["single", "resident", "retained"])
+@pytest.mark.parametrize("padding", [0, 19, 20])
+async def test_cli_refusal_after_cropping_stops_real_route(tmp_path, monkeypatch, backend, padding):
+    """Run the SDK adapter through the chat router with a scripted process."""
+    import json
+    import runpy
+    import sys
+    from pathlib import Path
+
+    from clytie.sdk.types import ChatMessage, ImagePart, ProcessResult
+
+    root = Path(__file__).resolve().parents[1] / "plugins" / "cli-model"
+    monkeypatch.setitem(sys.modules, "resident_fixture", None)
+    fixture = runpy.run_path(str(root / "tests" / "test_resident.py"))
+    ctx = await fixture["context"](tmp_path / "offline", sessions=backend == "retained")
+    module = sys.modules[fixture["SPEC"].name + ".model"]
+    if backend == "single":
+        adapter = module.Model(
+            ctx,
+            fixture["resolved"](resident=False),
+            "test",
+            "fictional",
+            "low",
+            asyncio.Semaphore(1),
+        )
+        adapter.blocked = None
+
+        async def launch(*args, **kwargs):
+            events = [
+                {"type": "turn.started"},
+                {"type": "refusal"},
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "type": "agent_message",
+                        "text": json.dumps({"result": {"type": "reply", "text": "fixture claim"}}),
+                    },
+                },
+                {"type": "turn.completed"},
+            ]
+            return ProcessResult(
+                stdout="\n".join(map(json.dumps, events)).encode(),
+                stderr=b"",
+                returncode=0,
+                truncated=False,
+            ), None
+
+        monkeypatch.setattr(module, "launch", launch)
+    else:
+        plugin = await fixture["boot"](ctx)
+        adapter = plugin.backend
+        ctx.subprocess.servers[0].mode = "refused_rpc"
+
+    outcomes = []
+
+    async def refuse(req, cancel):
+        refs = [p.asset for msg in req.messages for p in msg.parts if p.type == "image"]
+        assert len(req.reply_image_candidates) == len(refs) == 2
+        parts = []
+        for index in range(2 + padding):
+            ref = await ctx.asset_writer.put(picture(index + 1), "image/png", "fixture")
+            parts.append(ImagePart(asset=ref))
+        trial = fixture["chat"](
+            ctx,
+            ChatMessage(role="user", parts=parts),
+            reply_image_candidates=req.reply_image_candidates,
+        )
+        result = await adapter.generate(trial, cancel)
+        outcomes.append(result.error.code if result.error else result.finish)
+        return result
+
+    a, c, m = await setup(tmp_path, monkeypatch, read_page(), refuse)
+    a.config["model"]["fallbacks"] = [dict(plugin="fallback", config={})]
+    a.routing.chain("chat")
+    invoke = a.host.invoke
+    fallback_calls = []
+
+    async def fallback(cid, pid, point, key, *args, **kwargs):
+        if point == "model":
+            fallback_calls.append(pid)
+            return ModelTurn(usage={}, **choose(text="fixture claim"))
+        return await invoke(cid, pid, point, key, *args, **kwargs)
+
+    monkeypatch.setattr(a.host, "invoke", fallback)
+    try:
+        await run(a)
+        assert outcomes == ["invalid_response"]
+        assert fixture["logged"](ctx)["images"] == min(20, 2 + padding)
+        assert len(m.requests) == 2 and not fallback_calls and not a.model_outage.status()
+        assert not photos(c) and "fixture claim" not in str(c.sent)
+        assert len(a.ledger.rows("invocation")) == 1
+    finally:
+        await finish(a)
+        if backend != "single":
+            await plugin.stop()

@@ -187,7 +187,7 @@ class Resident:
             if prompt:
                 async with conn.sessions.use(prompt, stats) as slot:
                     text, images = prompt.payload(slot.offset)
-                    turn = Turn(stats, False, selecting=bool(getattr(names, "images", None)))
+                    turn = Turn(stats, False, selecting=getattr(names, "selecting", False))
                     answer = await self.invoke(
                         conn,
                         model,
@@ -202,7 +202,7 @@ class Resident:
                     )
                     slot.remember(prompt, turn.id, answer)
                     return answer
-            turn = Turn(stats, bait is not None, selecting=bool(getattr(names, "images", None)))
+            turn = Turn(stats, bait is not None, selecting=getattr(names, "selecting", False))
             return await self.invoke(
                 conn,
                 model,

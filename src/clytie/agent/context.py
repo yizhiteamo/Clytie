@@ -335,7 +335,18 @@ class Context:
         )
 
     def render_with_images(
-        self, parts, media, key, at, rank, prefix, outgoing=False, *, render, sender=None
+        self,
+        parts,
+        media,
+        key,
+        at,
+        rank,
+        prefix,
+        outgoing=False,
+        *,
+        render,
+        sender=None,
+        deliveries=None,
     ):
         positions = []
         forwarded = []
@@ -355,6 +366,7 @@ class Context:
             return text, offsets
         for pos, index, sub in positions:
             row = media.get((key, index, sub))
+            delivery = deliveries.get((key, index)) if outgoing and deliveries else None
             if outgoing:
                 asset = parts[index].asset if sub == -1 else None
                 if not asset:
@@ -367,10 +379,11 @@ class Context:
                 (key, index) if outgoing else (key, index, sub),
                 at,
                 rank,
-                "ok" if outgoing else row["status"],
-                asset,
+                ("expired" if delivery == () else "ok") if outgoing else row["status"],
+                None if delivery == () else asset,
                 bool(row and row.get("first_frame")),
                 outgoing,
+                delivery_source=delivery,
             )
             offsets.images.append((len(prefix) + pos, slot))
         return text, offsets
@@ -438,6 +451,7 @@ class Context:
                         image_rank,
                         prefix + marker,
                         outgoing=True,
+                        deliveries=ledger.tables.get("deliveries"),
                         render=render_parts,
                     )
                     offsets.add_quote(extra)
@@ -514,6 +528,20 @@ class Context:
                 "attempt",
             )
         }
+        # Snapshot the exact source of each linked position. An empty tuple
+        # keeps its number reserved after cleanup. Legacy intents have no entry.
+        scope = Sharing(self.agent, conversation, None)
+        deliveries = {}
+        for row in tables["intent"]:
+            if (
+                "web_image_sources" in row
+                and row["conversation_id"] == conversation.conversation_id
+            ):
+                for i, part in enumerate(row.get("parts") or ()):
+                    if part.get("asset"):
+                        ref = AssetRef.model_validate(part["asset"])
+                        deliveries[row["intent_id"], i] = scope.delivery_source(row, i, ref) or ()
+        tables["deliveries"] = deliveries
         tables["mention_names"] = self.read_mention_names(conversation, tables, messages, quotes)
         return tables
 
@@ -1043,6 +1071,7 @@ class Context:
             2,
             item.display_prefix,
             item.role == "assistant",
+            deliveries=ledger.tables.get("deliveries"),
             sender=item.sender,
             render=render,
         )

@@ -1177,7 +1177,13 @@ async def test_resident_image_reply_cropped_and_rebuilt(tmp_path, retain):
             "content_policy_violation",
         ):
             srv.mode = mode
-            assert (await generate(p, current)).error.code == "invalid_response"
+            for candidates in (
+                current.reply_image_candidates,
+                current.reply_image_candidates[:1],
+                current.reply_image_candidates[1:],
+            ):
+                trial = current.model_copy(update={"reply_image_candidates": candidates})
+                assert (await generate(p, trial)).error.code == "invalid_response"
     finally:
         await p.stop()
 
@@ -1225,11 +1231,19 @@ async def test_single_shot_image_reply_protocol(tmp_path):
         {"type": "error", "error": {"code": "content_filter"}},
     ],
 )
-def test_structured_refusal_never_selects_image(signal):
+@pytest.mark.parametrize("skipped", [0, 1, 2])
+def test_structured_refusal_never_selects_image(signal, skipped):
     protocol = sys.modules[SPEC.name + ".protocol"]
     from clytie.sdk.types import ReplyImageCandidate
 
-    names = protocol.Choices([], [ReplyImageCandidate(number=8, image_index=1)], 0)
+    names = protocol.Choices(
+        [],
+        [
+            ReplyImageCandidate(number=8, image_index=1),
+            ReplyImageCandidate(number=9, image_index=2),
+        ],
+        skipped,
+    )
     events = [
         {"type": "turn.started"},
         signal,
@@ -1237,7 +1251,13 @@ def test_structured_refusal_never_selects_image(signal):
             "type": "item.completed",
             "item": {
                 "type": "agent_message",
-                "text": json.dumps({"result": {"type": "image_reply", "images": [8], "text": ""}}),
+                "text": json.dumps(
+                    {
+                        "result": {"type": "image_reply", "text": "", "images": [8 + skipped]}
+                        if skipped < 2
+                        else {"type": "reply", "text": "unusable"}
+                    }
+                ),
             },
         },
         {"type": "turn.completed"},

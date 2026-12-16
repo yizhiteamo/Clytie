@@ -164,6 +164,8 @@ class ReplyContext:
     media_reminded: bool = False
     web_reminder_key: tuple | None = None
     sharing: Sharing | None = None
+    delivery_message: tuple | None = None
+    viewer: Sharing | None = None
 
     def add_web_images(self, tool_message, invocation_id, host, assets, first_frames):
         fresh = invocation_id not in self.images.web_reads
@@ -201,8 +203,12 @@ class ReplyContext:
         else:
             self.media_reminded = self.images.has_media or bool(self.images.attached)
         self.messages = [*prefix, *self._tool_history(history)]
+        self.delivery_message = None
         if outgoing_pick is not None:
             self.messages.append(outgoing_pick)
+            slots = self.images.supplement_slots
+            if any(s.delivery_source for s in slots):
+                self.delivery_message = (id(outgoing_pick), slots)
         if selected_refs:
             self.messages.append(reference_message(selected_refs))
 
@@ -320,9 +326,11 @@ class Capability:
     async def execute(self, plan, inv, cancel):
         if self.image_frame is not None:
             inv = inv.model_copy(update={"images": self.images})
-        if self.task_check and (denied := await self.task_check()):
-            return denied
-        permitted = self.share_check and await self.share_check()
+        if self.task_check:
+            if denied := await self.task_check():
+                return denied
+            cancel.raise_if_cancelled()
+        permitted = self.share_check and self.share_check()
         result = await self.host.invoke(
             self.cid,
             self.reg.plugin_id,
@@ -338,7 +346,13 @@ class Capability:
             conversation_id=inv.conversation.conversation_id,
         )
         material = result.material
-        if material and material.images and permitted and await self.share_check():
+        if (
+            material
+            and material.images
+            and permitted
+            and not await self.task_check()
+            and self.share_check()
+        ):
             self.web_shareable = True
         if (
             material
@@ -539,6 +553,16 @@ class Agent:
             viewer = target.image_viewer
             viewer.backend = key
             req = await viewer.prepare_request(target.image_context, args[0], target.image_owner)
+            # Admission can change while the storage owner validates the
+            # images, or between attempts. Do not grant even read-only input.
+            context = target.image_context
+            if (
+                context.images.web_attempt or context.web_messages or context.delivery_message
+            ) and not await viewer.admitted():
+                from clytie.sdk.types import ModelTurn
+
+                target.network_failed = False
+                return ModelTurn(finish="cancelled", usage={})
             target.selecting = bool(req.reply_image_candidates)
             args = (req, *args[1:])
         selected = (
@@ -1826,10 +1850,16 @@ class Agent:
         if (
             purpose == "reply"
             and snapshot is not None
-            and (snapshot.sharing or snapshot.web_messages)
+            and snapshot.viewer
+            and (
+                snapshot.sharing
+                or snapshot.images.web_attempt
+                or snapshot.web_messages
+                or snapshot.delivery_message
+            )
         ):
             route.image_context = snapshot
-            route.image_viewer = snapshot.sharing or Sharing(self, conversation, None)
+            route.image_viewer = snapshot.viewer
             route.image_owner = finalization
         child = token.child()
         duration_ms = None
@@ -2112,15 +2142,20 @@ class Agent:
                 available_tools=set() if exhausted else {spec.name for spec in specs},
                 **({"use": use} if use is not None else {}),
             )
+            viewer = (
+                None
+                if isinstance(conversation, FeedScene)
+                else Sharing(self, conversation, scope_actor, proactive)
+            )
             snapshot = ReplyContext(
                 context,
                 images,
                 reply_refs,
                 task_history=task_history,
                 proactive=proactive,
-                sharing=Sharing(self, conversation, scope_actor, proactive)
-                if not isinstance(conversation, FeedScene)
-                and (not proactive or proactive_tools)
+                viewer=viewer,
+                sharing=viewer
+                if (not proactive or proactive_tools)
                 and self.config.get("web_image_sharing", {}).get("sources")
                 else None,
             )
@@ -2802,7 +2837,9 @@ class Agent:
             if call.tool == self_config.ADJUST.name:
                 return await self_config.execute(self, trace, conversation, call, arguments, token)
             if call.tool in {"core_post_feed", "core_delete_feed"}:
-                return await owner_tool(self, trace, actor, call, images, token)
+                return await owner_tool(
+                    self, trace, actor, call, images, token, conversation=conversation
+                )
             if call.tool in {"core_remember", "core_forget", "core_recall"}:
                 return await self.memory.execute(
                     trace,
@@ -2883,6 +2920,7 @@ class Agent:
                 self.cid,
                 self.image_fetcher,
                 token,
+                scope=Sharing(self, conversation, permission_actor, proactive),
             )
             image_frame = Frame(
                 self.cid,
@@ -2909,11 +2947,9 @@ class Agent:
         )
         capability.image_task = marked(reg.declaration, call)
 
-        async def share_check():
-            return (
-                (reg.plugin_id, call.tool) in scope.sources()
-                and await scope.admitted()
-                and any(r is reg for r in self.host.registrations(self.cid, "tool"))
+        def share_check():
+            return (reg.plugin_id, call.tool) in scope.sources() and any(
+                r is reg for r in self.host.registrations(self.cid, "tool")
             )
 
         if reg.declaration.get("web_image_source") and not writing_feed:
@@ -2942,8 +2978,11 @@ class Agent:
                     error={"code": "permission", "message": ""},
                 )
 
-        if capability.image_task:
+        if capability.web_source and not writing_feed:
             capability.task_check = task_check
+            if images is not None:
+                images.web_attempt = True
+        if capability.image_task:
             if denied := await task_check():
                 return denied
         try:
