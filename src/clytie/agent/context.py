@@ -35,6 +35,7 @@ from .reply_window import Line, render_window
 from .task_context import current_tasks
 from .video import source as video_source
 from .voice_context import VOICE_REMINDER, VoiceProjection
+from .web_sharing import Sharing, previous_shares
 
 PART = TypeAdapter(MessagePart)
 PART_LABELS = {
@@ -649,6 +650,9 @@ class Context:
             abilities = catalog.render(
                 "group" if writing_feed else conversation.kind,
                 owner_private=owner_private,
+                sharing_access=None
+                if writing_feed
+                else Sharing(agent, conversation, partner).overview(),
                 supports_images=agent.features.supports_images,
                 has_appearance=bool(agent.appearance.description or agent.appearance.references),
             )
@@ -769,6 +773,9 @@ class Context:
                 agent.config.get("context", {}),
                 memory_trace,
                 videos=images.videos if images else None,
+                sources=Sharing(agent, conversation, partner, proactive).sources()
+                if main_reply and not writing_feed
+                else (),
                 image_offsets=material_offsets
                 if main_reply and images and agent.features.supports_images
                 else None,
@@ -863,6 +870,19 @@ class Context:
             if task_history is not None:
                 task_history.start(window, labels.refs)
             reference = render_materials()
+            if (
+                images
+                and agent.features.supports_images
+                and agent.config.get("web_image_sharing", {}).get("sources")
+            ):
+                reference = previous_shares(
+                    Sharing(agent, conversation, partner, proactive),
+                    ledger,
+                    events,
+                    window.shown_keys,
+                    reference,
+                    material_offsets,
+                )
             if images and images.video_links is not None and reference and materials:
                 images.video_links.update(materials.links)
             if images and (images.videos or images.video_links):

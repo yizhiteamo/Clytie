@@ -41,6 +41,7 @@ class Model:
         return ModelFeatures(
             agent_type=False,
             supports_tools=bool(p.get("schema_flag")),
+            supports_image_reply=bool(p.get("image_flag") and p.get("schema_flag")),
             supports_images=bool(p.get("image_flag")),
             context_chars=p["context_chars"],
             warnings=["unisolated_agent"] if self.warning else [],
@@ -140,7 +141,7 @@ class Model:
                     instructions,
                     text,
                     images,
-                    names if req.tools else None,
+                    names if req.tools or names.images else None,
                     stats,
                     prompt=prompt,
                     wait=self.profile["wait_seconds"] - (started - queued),
@@ -157,7 +158,7 @@ class Model:
                     folder,
                     self.model,
                     self.effort,
-                    schema=bool(req.tools),
+                    schema=bool(req.tools or names.images),
                     images=images,
                 )
                 remaining = (req.budget.deadline - self.ctx.clock.now()).total_seconds()
@@ -174,7 +175,7 @@ class Model:
                 )
                 if self.image and result.returncode in (125, 126, 127):
                     raise CheckFailed("unavailable")
-                turn = decode(result, self.profile, names if req.tools else None)
+                turn = decode(result, self.profile, names if req.tools or names.images else None)
                 return (
                     turn.model_copy(update={"quota": self.reader.latest})
                     if self.reader and self.reader.latest

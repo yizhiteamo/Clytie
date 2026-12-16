@@ -156,6 +156,7 @@ class Delivery:
         self.admission = None
         self.feed_config = None
         self.share_guard = None
+        self.web_selections = {}
         self.feed_platform_plugin = None
         self.safety_belt = None
 
@@ -231,7 +232,9 @@ class Delivery:
                     return False
         return True
 
-    async def _call(self, intent, channel, token, cutoff, n, finalization, receipt_recorded):
+    async def _call(
+        self, intent, channel, token, cutoff, n, finalization, receipt_recorded, web=False
+    ):
         admission_pending = self.admission is not None
 
         async def invoke():
@@ -282,6 +285,19 @@ class Delivery:
             if blocked := self._blocked(intent.channel_id):
                 return self._receipt(intent, "failed", blocked)
             function = channel.react if intent.kind == "react" else channel.send
+            selection = self.web_selections.get(intent.trace_id)
+            if selection and intent.intent_id in selection.guarded:
+                if (
+                    not await selection.allow_send(intent, finalization)
+                    or token.cancelled
+                    or self.silenced
+                ):
+                    return self._receipt(intent, "failed", "not_admitted")
+                if intent.intent_id in selection.sources:
+                    with selection.grant(intent, token):
+                        return await function(intent, token)
+            elif web:
+                return self._receipt(intent, "failed", "not_admitted")
             return await function(intent, token)
 
         task = asyncio.create_task(invoke())
@@ -434,7 +450,14 @@ class Delivery:
                 receipt = self._receipt(intent, "failed", blocked)
             else:
                 receipt = await self._call(
-                    intent, channel, token, cutoff, n, finalization, receipt_recorded
+                    intent,
+                    channel,
+                    token,
+                    cutoff,
+                    n,
+                    finalization,
+                    receipt_recorded,
+                    web=bool(row.get("web_image_sources")),
                 )
             if receipt.intent_id != intent_id and self.log:
                 self.log.warning("delivery.receipt_mismatch", intent_id=intent_id, attempt=n)

@@ -897,7 +897,7 @@ class Ledger:
             self.put("record", r["trace_id"], r)
         return True
 
-    def finish_invocation(self, invocation_id, result):
+    def finish_invocation(self, invocation_id, result, *, web_images_shareable=False):
         with self.transaction():
             inv = self.get("invocation", invocation_id)
             first_frames = ()
@@ -921,6 +921,17 @@ class Ledger:
                     content = dump(result)
                 self.audit("late_result", trace_id=inv["trace_id"], content=content)
                 return False
+            if (
+                web_images_shareable
+                and isinstance(result, HostedToolResult)
+                and result.status == "ok"
+                and result.material
+                and result.material.url
+                and not result.material.sources
+                and result.material.images
+                and not self.get("record", inv["trace_id"])["cancelled"]
+            ):
+                inv["web_images_shareable"] = True
             inv.update(
                 status=result.status,
                 result=dump(result),
@@ -932,7 +943,7 @@ class Ledger:
             self.put("invocation", invocation_id, inv)
         return True
 
-    def _register(self, r, intents, *, reaction=None):
+    def _register(self, r, intents, *, reaction=None, web_sources=None):
         if (r["exec_status"] in EXEC_TERMINAL or r["cancelled"]) and reaction is None:
             raise ValueError("record closed")
         for intent in intents:
@@ -943,6 +954,8 @@ class Ledger:
             if reaction is not None and intent.kind != "react":
                 raise ValueError("status reaction must be react")
             data = dump(intent)
+            if sources := (web_sources or {}).get(intent.intent_id):
+                data["web_image_sources"] = sources
             if intent.kind == "feed":
                 data["feed_image_count"] = sum(p.type == "image" for p in intent.parts)
             data.update(
@@ -968,7 +981,37 @@ class Ledger:
                     intent_ids=[i.intent_id for i in intents],
                 )
 
-    def seal(self, trace, status, intents=(), error=None):
+    def _valid_web_sources(self, record, intents, associations):
+        for intent in intents:
+            if intent.intent_id not in associations:
+                continue
+            sources = associations[intent.intent_id]
+            if not sources or len(sources) != len(intent.parts):
+                return False
+            for source, part in zip(sources, intent.parts, strict=True):
+                if part.type != "image" or not self.web_image_matches(source, part.asset, record):
+                    return False
+        return True
+
+    def web_image_matches(self, source, asset, target):
+        row = self.get("invocation", source["invocation_id"])
+        if not row or not row.get("web_images_shareable") or row["status"] != "ok":
+            return False
+        record = self.get("record", row["trace_id"])
+        material = (row.get("result") or {}).get("material") or {}
+        photos = material.get("images") or []
+        index = source["source_offset"]
+        return bool(
+            record
+            and not record["cancelled"]
+            and material.get("url")
+            and all(record[k] == target[k] for k in ("channel_id", "conversation_id"))
+            and type(index) is int
+            and 0 <= index < len(photos)
+            and photos[index] == dump(asset)
+        )
+
+    def seal(self, trace, status, intents=(), error=None, *, web_sources=None, web_guarded=()):
         if status not in EXEC_TERMINAL:
             raise ValueError("execution must end in terminal state")
         with self.transaction():
@@ -979,7 +1022,18 @@ class Ledger:
             if status == "cancelled":
                 r["cancelled"] = True
             if not r["cancelled"]:
-                self._register(r, intents)
+                if web_sources:
+                    # Retention may have run between the agent's read and this transaction.
+                    # Never register a claim without its pictures. Keep other products.
+                    if not self._valid_web_sources(r, intents, web_sources):
+                        if not web_guarded:
+                            raise ValueError("invalid web image source")
+                        intents = [
+                            i
+                            for i in intents
+                            if i.intent_id not in web_guarded and i.intent_id not in web_sources
+                        ]
+                self._register(r, intents, web_sources=web_sources)
             r.update(exec_status=status, finished_at=self.now(), error=error)
             self.put("record", trace, r)
             self._aggregate(trace)
@@ -1219,6 +1273,7 @@ class Ledger:
                 dirty = False
                 if expired(intent["created_at"]) and intent["parts"] is not None:
                     intent["parts"] = None
+                    intent.pop("web_image_sources", None)
                     self.invalidate_visibility(intent.get("conversation_id"))
                     dirty = True
                 if (
@@ -1228,6 +1283,16 @@ class Ledger:
                 ):
                     intent["error"]["message"] = None
                     dirty = True
+                for n, source in enumerate(intent.get("web_image_sources", ())):
+                    if source:
+                        invocation = self.get("invocation", source["invocation_id"])
+                        if (
+                            not invocation
+                            or not invocation["result"]
+                            or expired(invocation["finished_at"])
+                        ):
+                            intent["web_image_sources"][n] = None
+                            dirty = True
                 if dirty:
                     self.put("intent", intent["intent_id"], intent)
                     changed += 1
@@ -1240,6 +1305,7 @@ class Ledger:
                 if expired(inv["finished_at"]) and inv["result"] is not None:
                     inv["result"], dirty = None, True
                     inv["material_first_frames"] = []
+                    inv.pop("web_images_shareable", None)
                     if inv["error"]:
                         inv["error"]["message"] = None
                 if dirty:

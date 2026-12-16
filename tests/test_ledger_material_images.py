@@ -125,6 +125,7 @@ async def test_material_image_sources_retention_and_encrypted_restore(short_tmp_
         trace = record["trace_id"]
         call = ToolCall(call_id="call", tool="read_page", arguments={})
         tool = ReadPage(clock)
+        tool.web_shareable = True
         result = await kernel.execute(trace, "reader", call, tool, invocation, light=True)
         (inv,) = ledger.rows("invocation")
         assert result.invocation_id == inv["invocation_id"]
@@ -147,6 +148,18 @@ async def test_material_image_sources_retention_and_encrypted_restore(short_tmp_
             source_bytes=345,
             first_frames=1,
         )
+        from clytie.sdk.types import ImagePart
+
+        from .test_kernel_ledger import intent
+
+        assert row["web_images_shareable"] is True
+        message = intent(ledger, trace).model_copy(update={"parts": [ImagePart(asset=second)]})
+        refs = [dict(invocation_id=result.invocation_id, source_offset=1)]
+        with pytest.raises(ValueError, match="duplicate intent"):
+            ledger.seal(trace, "ok", [message, message], web_sources={message.intent_id: refs})
+        assert not ledger.rows("intent")
+        assert ledger.seal(trace, "ok", [message], web_sources={message.intent_id: refs})
+        assert ledger.get("intent", message.intent_id)["web_image_sources"] == refs
         # A separate actual delivery product can outlive its temporary material reference.
         with ledger.transaction():
             ledger.audit("service.call", asset_ids=[previous.asset_id])
@@ -156,6 +169,8 @@ async def test_material_image_sources_retention_and_encrypted_restore(short_tmp_
             row = ledger.get("invocation", inv["invocation_id"])
             assert row["result"] is None and row["material_first_frames"] == []
             assert ledger_references("invocation", row) == set()
+            assert "web_images_shareable" not in row
+            assert "web_image_sources" not in ledger.get("intent", message.intent_id)
         stage = tmp_path / "stage"
         capture = await capture_instance(
             home,
@@ -183,6 +198,9 @@ async def test_material_image_sources_retention_and_encrypted_restore(short_tmp_
     )
     try:
         assert restored.get("invocation", inv["invocation_id"]) == row
+        assert restored.get("intent", message.intent_id).get("web_image_sources") == (
+            None if expired else refs
+        )
         if not expired:
             assert row["result"]["material"]["images"] == [r.model_dump() for r in images]
             from clytie.assets.store import model_image_access

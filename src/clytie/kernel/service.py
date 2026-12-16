@@ -56,6 +56,7 @@ class Kernel:
         self.quota = quota or (lambda actor, tool: False)
         self.observe, self.task_completed = observe, task_completed
         self.log = log or HostLog()
+        self.image_tasks = set()
         self.subscribers, self.events, self.tokens, self.tasks = [], [], {}, {}
         self.bus = event_bus or EventBus(clock, self.log, lambda cid, e: self.subscribers)
         self.queue = ConversationQueue(
@@ -354,7 +355,11 @@ class Kernel:
                 data={},
                 error={"code": "cancelled", "message": ""},
             )
-        seconds = timeout_s or self.config.get("tasks", {}).get("default_deadline_seconds", 600)
+        image_task = getattr(capability, "image_task", False)
+        if image_task and (denial := recheck()):
+            return denial
+        default = self.config.get("tasks", {}).get("default_deadline_seconds", 600)
+        seconds = timeout_s or default
         if seconds > self.max_task_seconds:
             self.log.warning("task.timeout_capped", tool=call.tool)
         claim_id = uuid4().hex
@@ -364,11 +369,11 @@ class Kernel:
             plugin_id,
             call,
             key,
-            timeout=min(seconds, self.max_task_seconds),
+            timeout=min(default if image_task else seconds, self.max_task_seconds),
             invocation_id=claim_id,
             schema=schema or {},
             proactive_limit=proactive_limit,
-            light=light,
+            light=light and not image_task,
         )
         if inv is None:
             return Denial(
@@ -379,6 +384,8 @@ class Kernel:
             return await finalization.persist(self._existing, inv)
         token = self.tokens.setdefault(trace, CancelToken())
         if first:
+            if image_task:
+                self.image_tasks.add(trace)
             self.queue.release(r["conversation_id"], self.queued.get(trace))
             grant = self.task_slots.request(trace, invocation.actor)
             state["enrolled"] = True
@@ -444,7 +451,7 @@ class Kernel:
         state["executing"] = True
 
         async def execute_capability():
-            if first and queued:
+            if first and queued or image_task:
                 denial = (recheck() if recheck is not None else None) or access_denial()
                 if denial is not None:
                     return ToolResult(
@@ -476,6 +483,13 @@ class Kernel:
             else datetime.fromisoformat(inv["claimed_at"])
             + timedelta(seconds=min(seconds, self.max_task_seconds))
         )
+        # A page timeout must not cancel the record's token or extend its deadline.
+        tool_only = False
+        if trace in self.image_tasks:
+            tool_end = self.clock.now() + timedelta(seconds=seconds)
+            if tool_end < deadline_at:
+                deadline_at = tool_end
+                tool_only = True
         with record_scope(trace):
             task = asyncio.create_task(execute_capability())
         self.tasks[trace] = task
@@ -484,7 +498,7 @@ class Kernel:
         settled = False
         task_cancelled = False
 
-        async def cancel_invocation():
+        async def cancel_invocation(*, timed_out=False):
             nonlocal settled
             if settled:
                 return None
@@ -493,10 +507,13 @@ class Kernel:
                 task.cancel()
             result = ToolResult(
                 call_id=call.call_id,
-                status="cancelled",
-                content="",
+                status="error" if timed_out else "cancelled",
+                content="本次工具调用超时" if timed_out else "",
                 data={},
-                error={"code": token.reason or "cancelled", "message": ""},
+                error={
+                    "code": "timeout" if timed_out else token.reason or "cancelled",
+                    "message": "",
+                },
             )
 
             async def finalize():
@@ -524,6 +541,8 @@ class Kernel:
                 {task, deadline, cancelled}, return_when=asyncio.FIRST_COMPLETED
             )
             if task not in done:
+                if deadline in done and tool_only and not token.cancelled:
+                    return await cancel_invocation(timed_out=True)
                 if deadline in done:
                     token.cancel("deadline")
                 grace = asyncio.create_task(self.clock.sleep(self.grace))
@@ -558,7 +577,12 @@ class Kernel:
                 )
             settled = True
             finished = await finalization.persist(
-                self.ledger.finish_invocation, inv["invocation_id"], result
+                self.ledger.finish_invocation,
+                inv["invocation_id"],
+                result,
+                web_images_shareable=bool(
+                    getattr(capability, "web_shareable", False) and not token.cancelled
+                ),
             )
             if (
                 finished
@@ -602,10 +626,21 @@ class Kernel:
             existing.update(invocation_id=inv["invocation_id"], material_first_frames=[])
         return existing
 
-    async def seal(self, trace, status, intents=(), error=None):
+    async def seal(
+        self, trace, status, intents=(), error=None, *, web_sources=None, web_guarded=()
+    ):
         if any(i.kind == "react" and i.intent_id not in self._reaction_exceptions for i in intents):
             raise ValueError("record cannot react without a declared exception")
-        await self.persist(trace, self.ledger.seal, trace, status, intents, error)
+        await self.persist(
+            trace,
+            self.ledger.seal,
+            trace,
+            status,
+            intents,
+            error,
+            web_sources=web_sources,
+            web_guarded=web_guarded,
+        )
         await self.complete(trace)
 
     async def _sent(self, intent, receipt):
@@ -637,6 +672,7 @@ class Kernel:
         r = await self.persist(trace, self._complete_record, trace)
         if r is None:
             return
+        self.image_tasks.discard(trace)
         self.task_slots.release(trace)
         self.log.info(
             "record.completed",

@@ -146,6 +146,7 @@ def normalize_image(
     clean_png: bool = False,
     static_only: bool = False,
     flatten_apng: bool = False,
+    static_gif_png: bool = False,
 ) -> InboundImage:
     """Run in the fetch worker. Validate pixels before publishing any inbound asset."""
     if len(data) > max_bytes:
@@ -180,7 +181,7 @@ def normalize_image(
                 if static_only and animated:
                     raise ValueError("unsupported")
             image.load()
-            if index == 0 and (clean_png or animated):
+            if index == 0 and (clean_png or animated or (static_gif_png and fmt == "GIF")):
                 with image.convert("RGBA") as first, BytesIO() as output:
                     if clean_png:
                         first.thumbnail((2048, 2048), Image.Resampling.LANCZOS)

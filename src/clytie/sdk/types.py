@@ -425,7 +425,16 @@ class ModelSession(SDKModel):
         return self
 
 
+ImageNumber = Annotated[int, Field(gt=0, strict=True)]
+
+
+class ReplyImageCandidate(SDKModel):
+    number: ImageNumber
+    image_index: ImageNumber
+
+
 class ModelRequest(SDKModel):
+    reply_image_candidates: FrozenList[ReplyImageCandidate] = Field(default_factory=FrozenList)
     session: ModelSession | None = None
     callable_tools: FrozenList[str] | None = None
     messages: FrozenList[ChatMessage] = Field(default_factory=FrozenList)
@@ -435,6 +444,15 @@ class ModelRequest(SDKModel):
 
     @model_validator(mode="after")
     def check_session(self):
+        candidates = self.reply_image_candidates
+        if candidates:
+            indices = {c.image_index for c in candidates}
+            if len(indices) != len(candidates) or len({c.number for c in candidates}) != len(
+                candidates
+            ):
+                raise ValueError("duplicate image candidate")
+            if max(indices) > sum(isinstance(p, ImagePart) for m in self.messages for p in m.parts):
+                raise ValueError("missing image part")
         if self.session and self.session.stable_count > len(self.messages):
             raise ValueError("stable_count exceeds messages")
         return self
@@ -499,6 +517,20 @@ class QuotaSnapshot(SDKModel):
 
 class ModelTurn(SDKModel):
     """SDK 0.38 adds error.code=unavailable for a backend that cannot run."""
+
+    reply_images: FrozenList[ImageNumber] = Field(default_factory=FrozenList)
+
+    @model_validator(mode="after")
+    def check_selection(self):
+        if self.reply_images and (
+            self.finish != "stop"
+            or self.error is not None
+            or self.tool_calls
+            or len(self.reply_images) > 4
+            or len(set(self.reply_images)) != len(self.reply_images)
+        ):
+            raise ValueError("invalid final image selection")
+        return self
 
     text: str | None = None
     tool_calls: FrozenList[ToolCall] = Field(default_factory=FrozenList)
@@ -715,6 +747,14 @@ class ChannelFeatures(SDKModel):
 
 
 class ModelFeatures(SDKModel):
+    supports_image_reply: bool = Field(default=False, strict=True)
+
+    @model_validator(mode="after")
+    def check_image_reply(self):
+        if self.supports_image_reply and not self.supports_images:
+            raise ValueError("image replies require vision")
+        return self
+
     warnings: FrozenList[str] = Field(default_factory=FrozenList)
     supports_tools: bool
     supports_images: bool

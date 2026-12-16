@@ -58,6 +58,8 @@ class Prompt:
         self.hint = (
             "按输出格式给出下一步：回复，或者调用这些工具 " + dump(names) if req.tools else ""
         )
+        # Per-request choices live in outputSchema. Tool continuations can
+        # retain this input, so it must not carry a stale eligibility list.
         self.hashes = [
             digest([m.model_dump(mode="json", exclude={"cache_breakpoint"}), row.text, row.images])
             for m, row in zip(req.messages, rows, strict=True)

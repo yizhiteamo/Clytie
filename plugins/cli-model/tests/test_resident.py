@@ -249,6 +249,11 @@ class Server:
             if self.mode in ERRORS:
                 self.emit(id=event["id"], error=dict(message=ERRORS[self.mode]))
                 return
+            if self.mode == "refused_rpc":
+                self.emit(id=event["id"], error=dict(code="content_filter", message="fixture"))
+                return
+            if self.mode == "refused_item":
+                self.notify(k, "item/completed", item=dict(type="refusal"))
             if self.mode == "early_tool":
                 self.notify(k, "item/started", item=dict(type="commandExecution"))
                 return
@@ -306,6 +311,10 @@ class Server:
                 r = dict(type="reply", text="hello")
                 if target and len(p["outputSchema"]["properties"]["result"]["anyOf"]) > 1:
                     r = dict(type="tool_calls", calls=[dict(name=target, arguments='{"value":1}')])
+                if self.mode in ("select", "crop"):
+                    r = dict(
+                        type="image_reply", images=[8] if self.mode == "select" else [8, 3], text=""
+                    )
                 text = json.dumps(dict(result=r))
             elif len(p["input"]) == 3:
                 assert all(x["url"].startswith("data:image/png;base64,") for x in p["input"][:2])
@@ -1117,3 +1126,115 @@ async def test_busy_session_does_not_mix_parallel_keys(tmp_path):
         assert "second" not in str(srv.stable["t1"]) and "first" not in str(srv.stable["t2"])
     finally:
         await p.stop()
+
+
+@pytest.mark.parametrize("retain", [False, True])
+async def test_resident_image_reply_cropped_and_rebuilt(tmp_path, retain):
+    from io import BytesIO
+
+    from PIL import Image
+
+    ctx = await context(tmp_path, sessions=retain)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    try:
+        out = BytesIO()
+        Image.new("RGB", (5, 5)).save(out, "PNG")
+        ref = await ctx.asset_writer.put(out.getvalue(), "image/png", "fixture")
+        image = ChatMessage(role="user", parts=[ImagePart(asset=ref)] * 21)
+        request = chat(
+            ctx,
+            image,
+            reply_image_candidates=[dict(number=3, image_index=1), dict(number=8, image_index=21)],
+        )
+        srv.mode = "select"
+        for epoch in ("first", "first", "second"):
+            current = request.model_copy(
+                update={"session": request.session.model_copy(update={"epoch": epoch})}
+            )
+            result = await generate(p, current)
+            assert list(result.reply_images) == [8]
+            payload = srv.turns[-1][1]
+            options = payload["outputSchema"]["properties"]["result"]["anyOf"]
+            choice = options[-1]["properties"]["images"]
+            assert choice["items"]["enum"] == [8]
+            assert '{"8":20}' in choice["description"]
+            if retain:
+                assert "可选图号" not in str(payload["input"])
+        srv.mode = "crop"
+        assert (await generate(p, current)).error.code == "invalid_response"
+        srv.mode = "ok"
+        assert (await generate(p, chat(ctx, "plain"))).finish == "stop"
+        assert "outputSchema" not in srv.turns[-1][1]
+        for mode in ("refused_item", "refused_rpc"):
+            srv.mode = mode
+            assert (await generate(p, current)).error.code == "invalid_response"
+    finally:
+        await p.stop()
+
+
+async def test_single_shot_image_reply_protocol(tmp_path):
+    from io import BytesIO
+
+    from PIL import Image
+
+    protocol = sys.modules[SPEC.name + ".protocol"]
+    ctx = await context(tmp_path)
+    out = BytesIO()
+    Image.new("RGB", (4, 4)).save(out, "PNG")
+    ref = await ctx.asset_writer.put(out.getvalue(), "image/png", "fixture")
+    msg = ChatMessage(role="user", parts=[ImagePart(asset=ref)] * 3)
+    req = chat(
+        ctx,
+        msg,
+        reply_image_candidates=[dict(number=n, image_index=i) for i, n in enumerate([2, 8, 3], 1)],
+    )
+    profile = {**resolved(), "max_images": 2, "output": "text", "errors": []}
+    _, images, names = await protocol.prepare(
+        req, tmp_path, profile, ctx.assets, CancelToken(), ctx.log
+    )
+    assert len(images) == 2 and names.images == {8: 1, 3: 2}
+    assert "image_reply" in (tmp_path / "schema.json").read_text(encoding="utf8")
+    for numbers in ([8, 3], [8, 2]):
+        data = json.dumps(dict(result=dict(type="image_reply", images=numbers, text=""))).encode()
+        result = ProcessResult(stdout=data, stderr=b"", returncode=0, truncated=False)
+        if 2 in numbers:
+            with pytest.raises(protocol.CheckFailed, match="invalid_response"):
+                protocol.decode(result, profile, names)
+        else:
+            assert list(protocol.decode(result, profile, names).reply_images) == [8, 3]
+
+
+@pytest.mark.parametrize(
+    "signal",
+    [
+        {"type": "refusal"},
+        {"type": "item.completed", "item": {"type": "agent_message", "refusal": "declined"}},
+        {"type": "error", "error": {"code": "content_filter"}},
+    ],
+)
+def test_structured_refusal_never_selects_image(signal):
+    protocol = sys.modules[SPEC.name + ".protocol"]
+    from clytie.sdk.types import ReplyImageCandidate
+
+    names = protocol.Choices([], [ReplyImageCandidate(number=8, image_index=1)], 0)
+    events = [
+        {"type": "turn.started"},
+        signal,
+        {
+            "type": "item.completed",
+            "item": {
+                "type": "agent_message",
+                "text": json.dumps({"result": {"type": "image_reply", "images": [8], "text": ""}}),
+            },
+        },
+        {"type": "turn.completed"},
+    ]
+    result = ProcessResult(
+        stdout="\n".join(map(json.dumps, events)).encode(),
+        stderr=b"",
+        returncode=0,
+        truncated=False,
+    )
+    with pytest.raises(protocol.CheckFailed, match="invalid_response"):
+        protocol.decode(result, resolved(), names)

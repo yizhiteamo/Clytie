@@ -25,6 +25,7 @@ from .types import (
     ModelSession,
     ProactiveOutcome,
     ProactiveSubmission,
+    ReplyImageCandidate,
     Transcript,
     VideoFile,
     VideoInfo,
@@ -33,7 +34,7 @@ from .types import (
 from .video_fetcher import VideoFetcher
 from .video_reader import VideoReader
 
-__version__ = "0.42.0"
+__version__ = "0.43.0"
 __all__ = [
     "BackupEntry",
     "BackupProvider",
@@ -53,6 +54,7 @@ __all__ = [
     "AudioTooLong",
     "MediaTooLarge",
     "ProcessHandle",
+    "ReplyImageCandidate",
     "Transcript",
     "FetchedVideo",
     "LinkVideoInfo",

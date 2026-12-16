@@ -22,6 +22,9 @@ class Call:
     retry_delay: int | None = None
     should_retry: bool = False
     network_failed: bool = False
+    selecting: bool = False
+    image_context: object = None
+    image_owner: object = None
 
     def fields(self):
         return dict(backend=self.backend, fallback_from=list(self.skipped))
@@ -46,6 +49,7 @@ class Routing:
         self.last = {}
         self.changed = {}
         self.budgets = {}
+        self.image_replies = set()
         self._refresh_bindings()
 
     def _refresh_bindings(self):
@@ -75,6 +79,7 @@ class Routing:
         self.warnings.clear()
         self.disabled.clear()
         self.budgets.clear()
+        self.image_replies.clear()
         models = {
             (r.key, r.plugin_id): r.implementation
             for r in agent.host.registrations(agent.cid, "model")
@@ -125,6 +130,8 @@ class Routing:
                         "model.backend_disabled", backend=key, reason=self.disabled[key]
                     )
                     continue
+                if features.supports_image_reply:
+                    self.image_replies.add(key)
                 self.budgets[base] = min(
                     self.budgets.get(base, features.context_chars), features.context_chars
                 )
@@ -277,6 +284,20 @@ class Routing:
             if turn.finish in ("stop", "tool_calls"):
                 if not preferred:
                     self._success(base, call)
+                return turn
+            if (
+                call.selecting
+                and turn.error
+                and turn.error.code
+                in (
+                    "invalid_response",
+                    "incomplete_response",
+                    "refusal",
+                    "content_filter",
+                    "safety",
+                )
+            ):
+                call.network_failed = False
                 return turn
             if turn.finish == "deadline":
                 break

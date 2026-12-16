@@ -11,7 +11,7 @@ from urllib.parse import urljoin, urlsplit
 
 from clytie.sdk.types import Material
 
-from .images import PageImage, download_images
+from .images import PageImage, download_images, media_type
 
 PREVIEW_SHORT_CHARS = 80
 VERIFICATION_SHORT_CHARS = 240
@@ -393,6 +393,18 @@ async def fetch(ctx, url, *, metadata=False):
         raise WebError(f"http_{response.status}")
     if len(response.body) > maximum:
         raise WebError("too_large")
+    source = urlsplit(final_url)._replace(fragment="").geturl()
+    if mime := media_type(response.body):
+        if metadata:
+            return None
+        images = []
+        if ctx.config.get("read_url", {}).get("max_images", 4):
+            images.append(await ctx.asset_writer.put(response.body, mime, "web-tools"))
+        return (
+            Material(title=urlsplit(source).hostname, url=source, text="图片直链。", images=images),
+            1,
+            len(images),
+        )
     header = next((v for k, v in response.headers.items() if k.lower() == "content-type"), "")
     msg = Message()
     msg["content-type"] = header
@@ -422,7 +434,7 @@ async def fetch(ctx, url, *, metadata=False):
     return (
         Material(
             title=title,
-            url=final_url,
+            url=source,
             text=text.strip() or "网页中只有图片。",
             published_at=published,
             images=images,

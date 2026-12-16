@@ -32,7 +32,7 @@
         "url": null
       },
       "summary": "通过隔离的命令行程序调用模型，支持自检、用量和额度读取。",
-      "version": "0.1.0"
+      "version": "0.2.0"
     },
     {
       "category": "tool",
@@ -274,7 +274,7 @@
         "url": null
       },
       "summary": "通过兼容 Chat Completions 的接口调用普通模型",
-      "version": "0.2.0"
+      "version": "0.3.0"
     },
     {
       "category": "model",
@@ -402,7 +402,7 @@
         "url": null
       },
       "summary": "搜索公开来源并阅读网页图文",
-      "version": "0.4.0"
+      "version": "0.5.0"
     }
   ],
   "schema_version": 1

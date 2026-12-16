@@ -346,3 +346,97 @@ async def test_unavailable_credential_does_not_send(setup):
     ctx.credentials.read = missing
     result = await model.generate(sample_request(ctx.clock), CancelToken())
     assert result.error.code == "auth_invalid" and not ctx.http.calls
+
+
+@pytest.mark.parametrize("mode", ["chat", "responses"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ok",
+        "mixed",
+        "empty",
+        "unknown",
+        "duplicate",
+        "conflict",
+        "refused",
+        "blocked",
+        "boolean",
+        "path",
+        "multiple",
+    ],
+)
+async def test_final_image_reply_protocol(setup, mode, case, tmp_path):
+    from io import BytesIO
+
+    from PIL import Image
+
+    from clytie.sdk.testing import FakeContext
+    from clytie.sdk.types import ChatMessage, ImagePart
+
+    ctx, model = setup()
+    model.api = mode
+    model.prompt_cache = True
+    files = FakeContext(root=tmp_path, permissions=["assets.write"])
+    out = BytesIO()
+    Image.new("RGB", (5, 5)).save(out, "PNG")
+    ref = await files.asset_writer.put(out.getvalue(), "image/png", "fixture")
+    ctx.assets = files.assets
+    msg = ChatMessage(role="user", parts=[ImagePart(asset=ref)])
+    req = sample_request(ctx.clock).model_copy(
+        update=dict(
+            messages=[msg],
+            tools=[],
+            callable_tools=[],
+            reply_image_candidates=[dict(number=8, image_index=1)],
+        )
+    )
+    images = {
+        "empty": [],
+        "unknown": [8, 9],
+        "duplicate": [8, 8],
+        "boolean": [True],
+        "path": ["file"],
+    }.get(case, [8])
+    args = json.dumps({"text": "", "images": images})
+    calls = [("core_final_image_reply", args)]
+    if case == "multiple":
+        calls *= 2
+    if case == "mixed":
+        calls.append(("fixture", "{}"))
+    text = "conflict" if case == "conflict" else ""
+    if mode == "responses":
+        output = [
+            dict(type="function_call", call_id=str(i), name=name, arguments=params)
+            for i, (name, params) in enumerate(calls)
+        ]
+        if case == "refused":
+            output.append(dict(type="refusal"))
+        if text:
+            output.append(dict(type="message", content=[dict(type="output_text", text=text)]))
+        data = dict(status="completed", output=output)
+    else:
+        message = dict(
+            content=text,
+            refusal="refusal" if case == "refused" else None,
+            tool_calls=[
+                dict(type="function", id=str(i), function=dict(name=name, arguments=params))
+                for i, (name, params) in enumerate(calls)
+            ],
+        )
+        data = dict(choices=[dict(message=message, finish_reason="tool_calls")])
+    ctx.http.result = (
+        response(status=400, data={"error": {"code": "content_policy_violation"}})
+        if case == "blocked"
+        else response(data=data)
+    )
+    turn = await model.generate(req, CancelToken())
+    assert len(ctx.http.calls) == 1
+    body = json.loads(ctx.http.calls[0][1]["body"])
+    assert "core_final_image_reply" in str(body["tool_choice"])
+    assert "网页图号" in str(body.get("input", body.get("messages"))[-1])
+    if case == "blocked":
+        assert turn.error.code == "incomplete_response"
+    if case == "ok":
+        assert turn.finish == "stop" and list(turn.reply_images) == [8] and not turn.tool_calls
+    else:
+        assert turn.finish == "error" and not turn.reply_images and not turn.tool_calls
