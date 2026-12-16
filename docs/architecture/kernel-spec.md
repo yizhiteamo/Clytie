@@ -28,9 +28,10 @@
 **原子操作**（每个都是一次事务）：
 - `claim_inbound(event)`：写入 `dedupe` 和 `inbound`（`state = received`）。键已存在时返回已有的 `event_id`，不新建任何东西。
 - `open_record(event_id, …)`：把 `inbound.state` 改为 `processing`，同时创建 `record`。经过注意力判断决定不处理的消息改为 `ignored`，不创建记录。
-- `claim_invocation(key, …)`：按第 4 节的幂等键插入，必要时把记录升级为 task。清单声明 `light` 的轻量能力不升级，没有任务编号、任务状态回应和任务单（content-spec §5，B9a）。
+- `claim_invocation(key, …)`：按第 4 节的幂等键插入，必要时把记录升级为 task。清单声明 `light` 的轻量能力不升级，没有任务编号、任务状态回应和任务单（content-spec §5，B9a）。 B26 仅对核准的 `image_task: true` 调用按委托领取，仍禁止轻量工具返回 `assets`。
 - `register_intents([...])`：一次登记一组待交付消息。
 - `begin_attempt(intent_id)`：在调用平台插件**之前**写入 `sending`。
+- B26 的网页图片意图与来源关联在同一事务登记。平台调用和重试前复核权限、来源与取消状态。每条消息保留独立收据，结果未知不自动补发。
 - `record_receipt(intent_id, n, receipt)`：写回收据，并更新 intent 和 record 的交付状态。
 
 账本带模式版本号，迁移规则见第 14 节。代码版本低于账本版本时拒绝打开，报 `schema_too_new`。
@@ -303,6 +304,7 @@ python -m clytie task <task_id> [--companion <cid>] [--json] [--full]
   - 参数、结果；
   - 审计中迟到结果的内容、收据的 `error.message`。
 - 清除后保留骨架：状态、耗时、收据状态与错误码、编号、`dedupe`。账本始终可查。
+- [B26 第 7.2 节](web-image-sharing-spec.md) 在现有 JSON 中增加可选的 `invocation.web_images_shareable` 与 `intent.web_image_sources`。条目缺失不授予权限。来源失效时将对应位置置为 `null`，不得移动其余位置。意图内容过期时一并清除关联。历史资料不回填，若需迁移则先重新确认并执行第 14 节。
 - 日志仍然**不记录正文**（kernel.md §7 不变）。
 
 ### 13.3 任务单

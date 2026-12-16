@@ -112,7 +112,7 @@
 
 **ToolCall**：`call_id: str`、`tool: str`、`arguments: dict`。
 
-**ModelRequest**：`messages: list[ChatMessage]`、`tools: list[ToolSpec]`、`budget: Budget`、`trace_id`。
+**ModelRequest**：`messages: list[ChatMessage]`、`tools: list[ToolSpec]`、`budget: Budget`、`trace_id`。 B26 的可选图片候选见本文 SDK 0.43 节。
 
 **Budget**：`deadline: datetime`（必填）、`max_output_tokens: int?`、`max_tool_rounds: int`（默认 4）。
 
@@ -121,6 +121,7 @@
 |---|---|
 | `text` | str? |
 | `tool_calls` | list[ToolCall] |
+| `reply_images` | `FrozenList[int]`，默认空，仅用于最终回复（B26，见 SDK 0.43 节） |
 | `finish` | `stop` \| `tool_calls` \| `cancelled` \| `error` \| `deadline` |
 | `usage` | `{input_tokens: int?, output_tokens: int?, cached_input_tokens: int?}`（`cached_input_tokens` 为 SDK 0.17 新增） |
 | `quota` | QuotaSnapshot? | 本次调用顺带得到的额度信息 |
@@ -731,3 +732,12 @@ backup.snapshot 的 capture 不得重入被捕获屏障暂停的本体存储队�
 - 新扩展点 `video_fetcher`：`inspect(url, *, cancel) -> LinkVideoInfo`、`fetch(url, *, directory, max_seconds, max_bytes, cancel) -> FetchedVideo`。新类型 `LinkVideoInfo`、`FetchedVideo`。实现它的插件必须声明 `network.public`，不能声明 `network`。
 - 新服务 `ctx.public_proxy`：`url() -> str`，返回本体提供的只访问公网的本机代理地址（带随机的用户名和口令）。只提供给同时声明了 `network.public` 和 `subprocess` 的插件，用于让子进程的网络请求也遵守 content-spec §6 的规则。
 - 都是新增，已有插件不用修改。规格见 video-spec 第 13 节，决策记录见 ADR 0065。
+
+### SDK 0.43 网页图片搜索与分享（B26，设计已确认，待实现）
+
+- `ModelFeatures.supports_image_reply: bool = False`。严格布尔值，要求 `supports_images` 为真，且模型插件能按实际呈现范围验证最终选择。
+- `ReplyImageCandidate` 包含 `number: int`（本轮网页图号）和 `image_index: int`（按请求中的消息顺序和段顺序对所有图片段统一编号）。两者均为从 1 开始的严格正整数。
+- `ModelRequest.reply_image_candidates: FrozenList[ReplyImageCandidate]` 默认空。两个字段在列表中各自唯一，位置须对应实际图片段。模型插件按裁剪后的实际输入筛选，不重新映射图号。
+- `ModelTurn.reply_images: FrozenList[int]` 默认空。非空时只允许 `finish=stop` 且无工具调用。按发送次序选择 1 至 4 个不同的候选图号，元素为严格正整数。允许纯图回复。
+- `contributes.tools[]` 的 `web_image_source` 和 `supports_image_task` 均为可选布尔值，默认 `false`。后者要求轻量工具在参数 Schema 声明可选布尔值 `image_task`，缺省为 `false`。声明、授权、接单见 [B26 第 3、4 节](web-image-sharing-spec.md)。
+- 采用新契约的插件将 `requires.sdk` 下限设为 0.43。旧插件保留原行为。`Material.images`、`ToolResult.assets` 与 `DeliveryIntent` 的公共含义不变。账本关联只在本体内部保存。详见 [ADR 0067](../adr/0067-web-image-sharing.md)。
