@@ -2121,7 +2121,19 @@ async def test_admission_loss_stops_web_work_before_next_effect(tmp_path, monkey
 @pytest.mark.parametrize("retry", [False, True])
 @pytest.mark.parametrize(
     "mode",
-    ["ok", "stop", "deadline", "cancel", "admission", "stop_in_admission", "deadline_in_read"],
+    [
+        "ok",
+        "stop",
+        "deadline",
+        "cancel",
+        "admission",
+        "stop_in_admission",
+        "deadline_in_read",
+        "expiry_in_read",
+        "revoke_in_read",
+        "expiry",
+        "revoke",
+    ],
 )
 async def test_final_web_gate_precedes_grant_and_send(tmp_path, monkeypatch, mode, retry):
     from clytie.agent.web_sharing import Selection
@@ -2136,6 +2148,7 @@ async def test_final_web_gate_precedes_grant_and_send(tmp_path, monkeypatch, mod
     )
     delivery = a.kernel.delivery
     delivery.backoff = [0]
+    a.config["ledger"] = {"content_retention_days": 1}
     verify = Selection.allow_send
     grant = Selection.grant
     send = c.send
@@ -2146,6 +2159,13 @@ async def test_final_web_gate_precedes_grant_and_send(tmp_path, monkeypatch, mod
 
     async def check(intent, inbound):
         result = await admitted(intent, inbound)
+        if len(gates) > int(retry) and mode in {"expiry", "revoke"}:
+            assert result
+            await a.clock.drain(1)
+            if mode == "expiry":
+                a.clock.advance(1)
+            else:
+                a.config["web_image_sharing"] = {}
         if mode == "stop_in_admission" and len(gates) > int(retry):
             await a.clock.drain(1)
             delivery.session_ending = True
@@ -2154,6 +2174,8 @@ async def test_final_web_gate_precedes_grant_and_send(tmp_path, monkeypatch, mod
     monkeypatch.setattr(a.admission, "allows_delivery_checked", check)
 
     async def change(self, intent, finalization):
+        if mode in {"expiry", "expiry_in_read"} and not gates and intent.intent_id in self.sources:
+            near_expiry(a)
         ok = await verify(self, intent, finalization)
         if ok and intent.intent_id in self.sources:
             gates.append(intent.intent_id)
@@ -2169,13 +2191,16 @@ async def test_final_web_gate_precedes_grant_and_send(tmp_path, monkeypatch, mod
                         a.ledger.put("record", intent.trace_id, row)
                 elif mode == "admission":
                     a.admission.conversations.pop("test_group")
-                elif mode == "deadline_in_read":
+                elif mode in {"deadline_in_read", "expiry_in_read", "revoke_in_read"}:
                     read = finalization.read
 
                     async def delayed(fn, *args, **kw):
                         result = await read(fn, *args, **kw)
-                        if args == ("record", intent.trace_id):
-                            a.clock.advance(10)
+                        if fn == self.delivery_state and args == (intent.trace_id,):
+                            if mode == "revoke_in_read":
+                                a.config["web_image_sharing"] = {}
+                            else:
+                                a.clock.advance(10 if mode == "deadline_in_read" else 1)
                         return result
 
                     monkeypatch.setattr(finalization, "read", delayed)
@@ -2309,3 +2334,221 @@ async def test_cli_refusal_after_cropping_stops_real_route(tmp_path, monkeypatch
         await finish(a)
         if backend != "single":
             await plugin.stop()
+
+
+def near_expiry(agent):
+    from datetime import timedelta
+
+    row = agent.ledger.rows("invocation")[0]
+    row["finished_at"] = (agent.clock.now() - timedelta(days=1) + timedelta(seconds=1)).isoformat()
+    with agent.ledger.transaction():
+        agent.ledger.put("invocation", row["invocation_id"], row)
+
+
+@pytest.mark.parametrize("source", ["material", "receipt"])
+@pytest.mark.parametrize("attempt", ["first", "retry", "fallback"])
+@pytest.mark.parametrize("change", ["expire", "expire_in_read", "disable", "valid"])
+async def test_web_model_access_after_admission(tmp_path, monkeypatch, source, attempt, change):
+    import re
+
+    from clytie.agent.routing import error
+    from clytie.agent.web_sharing import Sharing
+    from clytie.assets import store
+
+    a, c, m = await setup(
+        tmp_path,
+        monkeypatch,
+        read_page(3),
+        choose(1),
+        formats=("GIF", False),
+        model_outage={"retry_backoff_seconds": [0] if attempt == "retry" else []},
+    )
+    a.config["ledger"] = {"content_retention_days": 1}
+    if attempt == "fallback":
+        a.config["model"]["fallbacks"] = [dict(plugin="fallback", config={})]
+        a.routing.chain("chat")
+        a.routing.image_replies.add(a.routing.chains["model"][1][0])
+    try:
+        original = await run(a)
+        (asset,) = photos(c)
+        near_expiry(a)
+        picked = []
+        checks = []
+        grants = []
+        observed = []
+        admit = Sharing.admitted
+        access = store.model_image_access
+        invoke = a.host.invoke
+
+        async def view(req, cancel):
+            pattern = (
+                r"\[你发的图片 #(\d+)" if source == "receipt" else r"第1张：\s*\[网页图片 #(\d+)"
+            )
+            number = int(re.search(pattern, context_text(req))[1])
+            picked.append(number)
+            return ModelTurn(usage={}, **tool_round("core_view_image", {"numbers": [number]}))
+
+        async def admission(scope):
+            result = await admit(scope)
+            if picked:
+                checks.append(result)
+                if len(checks) == (1 if attempt == "first" else 2):
+                    await a.clock.drain(1)
+                    if change == "expire":
+                        a.clock.advance(1)
+                    elif change == "disable":
+                        a.config["web_image_sharing"] = {}
+            return result
+
+        def grant(cid, pid, refs, **kwargs):
+            if picked:
+                grants.append((pid, refs))
+            return access(cid, pid, refs, **kwargs)
+
+        async def observe(req, cancel):
+            pid, _ = grants[-1]
+            reader = a.host.asset_store.bind(a.cid, pid)
+            try:
+                data = await reader.read(asset.asset_id)
+            except KeyError:
+                data = None
+            observed.append((req, data))
+            if attempt != "first" and len(observed) == 1:
+                return error("transient")
+            return ModelTurn(usage={}, **choose(text="fixture"))
+
+        async def fallback(cid, pid, point, key, *args, **kwargs):
+            if point == "model" and pid == "fallback":
+                return await observe(*args)
+            return await invoke(cid, pid, point, key, *args, **kwargs)
+
+        from clytie.kernel.delivery import OwnedFinalization
+
+        read = OwnedFinalization.read
+
+        async def delayed(owner, fn, *args, **kwargs):
+            value = await read(owner, fn, *args, **kwargs)
+            if (
+                change == "expire_in_read"
+                and getattr(fn, "__func__", None) is Sharing.readable
+                and len(checks) == (1 if attempt == "first" else 2)
+            ):
+                a.clock.advance(1)
+            return value
+
+        monkeypatch.setattr(OwnedFinalization, "read", delayed)
+        monkeypatch.setattr(Sharing, "admitted", admission)
+        monkeypatch.setattr(store, "model_image_access", grant)
+        monkeypatch.setattr(a.host, "invoke", fallback)
+        m.turns.extend([view, observe, observe])
+        await run(a, reply_to=original.message.ref)
+        assert checks == [True] * (1 if attempt == "first" else 2)
+        assert len(grants) == len(observed) == len(checks)
+        assert grants[-1][0] == ("fallback" if attempt == "fallback" else "fake-model")
+        for i, (request, data) in enumerate(observed):
+            last = i == len(observed) - 1
+            expired = last and change in {"expire", "expire_in_read"}
+            refs = [p.asset for msg in request.messages for p in msg.parts if p.type == "image"]
+            assert refs == grants[i][1] == ([] if expired else [asset])
+            assert bool(data) is not expired
+            if expired:
+                assert f"网页图片 #{picked[0]}，已失效" in context_text(request)
+            offer = source == "material" and (not last or change == "valid")
+            assert [x.number for x in request.reply_image_candidates] == (picked if offer else [])
+    finally:
+        await finish(a)
+
+
+@pytest.mark.parametrize("source", ["material", "receipt"])
+@pytest.mark.parametrize(
+    "change",
+    ["expired", "lost", "unknown", "disabled", "valid", "expired_in_read", "invalidated_in_read"],
+)
+async def test_web_v3_access_before_any_grant(tmp_path, monkeypatch, source, change):
+    import re
+
+    from clytie.plugin_host.invocations import Frame
+    from clytie.sdk.types import ToolResult
+
+    from .test_agent_materials import ARTICLE
+    from .test_tool_image_inputs import assembled, tool_turn
+
+    a, m, caller, _ = await assembled(tmp_path)
+    try:
+        data = await start_web_reader(a, monkeypatch)
+        enable_structured_model(a, monkeypatch)
+        a.features = a.features.model_copy(update={"supports_image_reply": True})
+        a.config["ledger"] = {"content_retention_days": 1}
+        a.config["web_image_sharing"] = {"sources": [{"plugin": "web-tools", "tool": "read_url"}]}
+        c = a.kernel.delivery.channels["fake"]
+        features = c.features().model_copy(update={"supports_membership": True})
+        c.features = lambda: features
+        a.admission.mode = "owner_present"
+        a.admission.conversations.pop("test_group")
+        a.admission.channels["fake"] = c
+        selected = []
+        checks = []
+        grants = []
+        prepared = []
+        prepare = caller.prepare
+        grant = Frame.grant
+
+        async def membership(*args):
+            if not selected:
+                return True
+            checks.append(change)
+            await a.clock.drain(1)
+            if change == "expired":
+                a.clock.advance(1)
+            if change == "disabled":
+                a.config["web_image_sharing"] = {}
+            return {"lost": False, "unknown": None}.get(change, True)
+
+        async def select(req, cancel):
+            pattern = (
+                r"\[你发的图片 #(\d+)" if source == "receipt" else r"第1张：\s*\[网页图片 #(\d+)"
+            )
+            selected.append(int(re.search(pattern, context_text(req))[1]))
+            a.admission.invalidate("fake", "test_group")
+            return ModelTurn(usage={}, **tool_turn(selected))
+
+        async def observe(call, inv):
+            prepared.append([await caller.ctx.assets.read(ref.asset_id) for ref in inv.images])
+            return await prepare(call, inv)
+
+        async def execute(plan, inv, cancel):
+            return ToolResult(call_id=plan.data["call_id"], status="ok", content="ok", data={})
+
+        def capture(frame, value):
+            grants.append(value)
+            return grant(frame, value)
+
+        from clytie.agent import image_inputs
+
+        read = image_inputs.run_sync
+
+        async def delayed(*args, **kwargs):
+            value = await read(*args, **kwargs)
+            if change == "expired_in_read":
+                a.clock.advance(1)
+            elif change == "invalidated_in_read":
+                a.admission.invalidate("fake", "test_group")
+            return value
+
+        monkeypatch.setattr(image_inputs, "run_sync", delayed)
+        c.is_member = membership
+        caller.prepare, caller.run_tool = observe, execute
+        m.turns.extend([tool_round("read_url", {"url": ARTICLE["url"]}), choose(1), select])
+        first = await run(a, scene="public_group", mention=True)
+        assert len(photos(c)) == 1
+        near_expiry(a)
+        monkeypatch.setattr(Frame, "grant", capture)
+        await run(a, scene="public_group", mention=True, reply_to=first.message.ref)
+        assert selected and checks
+        allowed = change in ("valid", "disabled")
+        assert len(grants) == int(allowed)
+        assert prepared == ([[data]] if allowed else [])
+        if change in {"expired", "expired_in_read"}:
+            assert f"图片 #{selected[0]} 没能加载" in context_text(m.requests[-1])
+    finally:
+        await finish(a)

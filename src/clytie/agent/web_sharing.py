@@ -100,6 +100,31 @@ def marked(declaration, call):
     return bool(declaration.get("supports_image_task") and call.arguments.get("image_task") is True)
 
 
+@dataclass(frozen=True)
+class WebSource:
+    """Storage-owner evidence for one position, never authority to read by itself."""
+
+    key: tuple
+    asset: AssetRef
+    finished: datetime
+    scene: str
+    conversation_id: str
+    provider: tuple
+    link: str | None
+
+    def active(self, scope):
+        a = scope.agent
+        days = a.config.get("ledger", {}).get("content_retention_days")
+        record = dict(scene=self.scene, conversation_id=self.conversation_id)
+        return a.context.visible(record, scope.conversation) and (
+            not days or a.clock.now() < self.finished + timedelta(days=days)
+        )
+
+    def current(self, scope, slot):
+        origin = slot.key if slot.web_host else slot.delivery_source
+        return self.key == origin and self.asset == slot.asset and self.active(scope)
+
+
 @dataclass
 class Sharing:
     agent: object
@@ -220,6 +245,9 @@ class Sharing:
             return False
         return not await self.agent.admission.checked_reason(self.conversation, self.actor)
 
+    def still_admitted(self):
+        return self.agent.admission.still_allows(self.conversation, self.actor)
+
     def fits(self, ref):
         features = self.agent.kernel.delivery.channels[self.conversation.channel_id].features()
         limits = features.media_limits.get("image")
@@ -234,7 +262,6 @@ class Sharing:
     def live(self, pairs, sharing=True):
         # Storage-owner callback. Return only the matching provenance and safe citation.
         a, c = self.agent, self.conversation
-        days = a.config.get("ledger", {}).get("content_retention_days")
         valid = {}
         for key, ref in pairs:
             inv = a.ledger.get("invocation", key[0])
@@ -249,12 +276,7 @@ class Sharing:
             ):
                 continue
             r = a.ledger.get("record", inv["trace_id"])
-            if (
-                not a.context.visible(r, c)
-                or days
-                and datetime.fromisoformat(inv["finished_at"]) + timedelta(days=days)
-                <= a.clock.now()
-            ):
+            if not inv.get("finished_at"):
                 continue
             link = (
                 public_source(inv["result"]["material"]["url"])
@@ -262,10 +284,20 @@ class Sharing:
                 else None
             )
             if link or not sharing:
-                valid[key] = (inv["plugin_id"], inv["tool"], link)
+                evidence = WebSource(
+                    key,
+                    ref,
+                    datetime.fromisoformat(inv["finished_at"]),
+                    r["scene"],
+                    r["conversation_id"],
+                    (inv["plugin_id"], inv["tool"]),
+                    link,
+                )
+                if evidence.active(self):
+                    valid[key] = evidence
         return valid
 
-    def delivery_source(self, row, index, ref):
+    def _delivered(self, row, index, ref):
         """On the storage owner, follow one delivered position, never a content hash."""
         links = row.get("web_image_sources") or ()
         parts = row.get("parts") or ()
@@ -281,7 +313,11 @@ class Sharing:
         ):
             return None
         key = (source["invocation_id"], source["source_offset"])
-        return key if self.live([(key, ref)]) else None
+        return self.live([(key, ref)]).get(key)
+
+    def delivery_source(self, row, index, ref):
+        source = self._delivered(row, index, ref)
+        return source.key if source else None
 
     def readable(self, slots):
         # Ordinary material reads (including V3) don't require sharing consent.
@@ -290,8 +326,9 @@ class Sharing:
             if slot.delivery_source:
                 intent, index = slot.key
                 row = self.agent.ledger.get("intent", intent)
-                if row and self.delivery_source(row, index, slot.asset) == slot.delivery_source:
-                    valid[slot.key] = (None, None, None)
+                if row and (source := self._delivered(row, index, slot.asset)):
+                    if source.key == slot.delivery_source:
+                        valid[slot.key] = source
         return valid
 
     async def check_picks(self, images, numbers, finalization):
@@ -330,14 +367,15 @@ class Sharing:
                     slot = next(slots, None)
                     if slot:
                         n = snapshot.images.numbers[slot.key]
-                        if slot.key not in valid or part.asset != slot.asset:
+                        source = valid.get(slot.key)
+                        if not source or not source.current(self, slot) or part.asset != slot.asset:
                             # web_message emits a label directly before each image.
                             parts[-1] = TextPart(text=f"[网页图片 #{n}，已失效]")
                             continue
-                        pid, tool, link = valid[slot.key]
                         if (
-                            link
-                            and (pid, tool) in sources
+                            slot.web_host
+                            and source.link
+                            and source.provider in sources
                             and n not in self.offered
                             and self.fits(slot.asset)
                         ):
@@ -404,10 +442,26 @@ class Selection:
         except (OSError, ValueError, KeyError):
             return False
         valid = await finalization.read(self.scope.live, [(s.key, s.asset) for s in self.slots])
+        return self.can_share(valid)
+
+    def delivery_state(self, trace):
+        # Snapshot cancellation and the exact source positions together after
+        # platform admission. No further wait between checking this and send.
+        record = self.scope.agent.ledger.get("record", trace)
+        return record, self.scope.live([(s.key, s.asset) for s in self.slots])
+
+    def can_share(self, valid):
         allowed = self.scope.sources()
-        return all(
-            s.key in valid and valid[s.key][:2] in allowed and self.scope.fits(s.asset)
-            for s in self.slots
+        return (
+            not self.failed
+            and self.scope.still_admitted()
+            and all(
+                s.key in valid
+                and valid[s.key].provider in allowed
+                and self.scope.fits(s.asset)
+                and valid[s.key].current(self.scope, s)
+                for s in self.slots
+            )
         )
 
     async def append(self, record, kind, intents):

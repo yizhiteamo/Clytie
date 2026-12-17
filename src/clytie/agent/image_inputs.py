@@ -14,11 +14,14 @@ class InvalidImageInput(ValueError):
     """只向模型报告图片编号。"""
 
 
-def _verify_sources(ledger, selected, *, scope=None):
-    def from_web(slot):
-        return slot.web_host or (slot.outgoing and not slot.product and slot.delivery_source)
+def _from_web(slot):
+    return slot.web_host or (
+        slot.outgoing and not slot.product and slot.delivery_source is not None
+    )
 
-    linked = [s for _, s in selected if from_web(s)]
+
+def _verify_sources(ledger, selected, *, scope=None):
+    linked = [s for _, s in selected if _from_web(s)]
     valid = scope.readable(linked) if linked and scope else {}
     for number, slot in selected:
         record, index = slot.key[:2]
@@ -26,7 +29,7 @@ def _verify_sources(ledger, selected, *, scope=None):
             invocation = ledger.get("invocation", record)
             refs = ((invocation or {}).get("result") or {}).get("assets") or []
             asset = refs[index] if index < len(refs) else {}
-        elif from_web(slot):
+        elif _from_web(slot):
             if slot.key not in valid:
                 raise InvalidImageInput(f"图片 #{number} 没能加载")
             continue
@@ -39,6 +42,8 @@ def _verify_sources(ledger, selected, *, scope=None):
             asset = (row or {}).get("asset") or {}
         if asset.get("asset_id") != slot.asset.asset_id:
             raise InvalidImageInput(f"图片 #{number} 没能加载")
+
+    return valid
 
 
 def _pin_asset(store, snapshot, cid, slot):
@@ -86,5 +91,13 @@ async def resolve_image_inputs(images, numbers, ledger, store, cid, fetcher, can
         grants.append(grant)
     cancel.raise_if_cancelled()
     # 即使相同内容仍作为别的资产存在，也不能使用已经从账本过期的消息。
-    await run_sync(ledger, partial(_verify_sources, ledger, scope=scope), selected)
+    linked = [(n, s) for n, s in selected if _from_web(s)]
+    if linked and (not scope or not await scope.admitted()):
+        raise InvalidImageInput(f"图片 #{linked[0][0]} 没能加载")
+    valid = await run_sync(ledger, partial(_verify_sources, ledger, scope=scope), selected)
+    cancel.raise_if_cancelled()
+    # Validate the whole batch before the caller grants even its first alias.
+    for number, slot in linked:
+        if not scope.still_admitted() or not valid[slot.key].current(scope, slot):
+            raise InvalidImageInput(f"图片 #{number} 没能加载")
     return grants

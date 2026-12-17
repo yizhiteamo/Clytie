@@ -298,10 +298,13 @@ class Delivery:
                 admission_pending = True
                 if not await selection.allow_send(intent, finalization):
                     return self._receipt(intent, "failed", "not_admitted")
-                record = await finalization.read(self.ledger.get, "record", intent.trace_id)
                 if self.admission and not await self.admission.allows_delivery_checked(
                     intent, inbound
                 ):
+                    return self._receipt(intent, "failed", "not_admitted")
+                record, sources = await finalization.read(selection.delivery_state, intent.trace_id)
+                if not selection.can_share(sources):
+                    selection.failed = True
                     return self._receipt(intent, "failed", "not_admitted")
                 if (
                     token.cancelled

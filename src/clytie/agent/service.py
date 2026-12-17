@@ -552,13 +552,13 @@ class Agent:
         if method == "generate" and target.image_context is not None:
             viewer = target.image_viewer
             viewer.backend = key
-            req = await viewer.prepare_request(target.image_context, args[0], target.image_owner)
-            # Admission can change while the storage owner validates the
-            # images, or between attempts. Do not grant even read-only input.
             context = target.image_context
-            if (
-                context.images.web_attempt or context.web_messages or context.delivery_message
-            ) and not await viewer.admitted():
+            guarded = context.images.web_attempt or context.web_messages or context.delivery_message
+            req = None
+            if not guarded or await viewer.admitted():
+                req = await viewer.prepare_request(context, args[0], target.image_owner)
+            # Membership can expire or be invalidated during the storage read.
+            if req is None or (guarded and not viewer.still_admitted()):
                 from clytie.sdk.types import ModelTurn
 
                 target.network_failed = False
