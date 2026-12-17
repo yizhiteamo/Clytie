@@ -143,6 +143,7 @@ class Sharing:
     backend: str | None = None
     trace: str | None = None
     reads: WebImageReads = field(default_factory=WebImageReads)
+    pause_revision: int | None = None
 
     def supported(self, key):
         entries = self.agent.routing.chains["model"]
@@ -250,15 +251,19 @@ class Sharing:
         )
 
     async def admitted(self):
-        if self.proactive and (await self.agent.proactive_pause.status())["paused"]:
-            return False
+        if self.proactive:
+            self.pause_revision = await self.agent.proactive_pause.unpaused_revision()
+            if self.pause_revision is None:
+                return False
         return not await self.agent.admission.checked_reason(self.conversation, self.actor)
 
     def still_admitted(self):
         return self.agent.admission.still_allows(self.conversation, self.actor)
 
     def current_request(self):
-        return self.trace not in self.reads.revoked
+        return self.trace not in self.reads.revoked and (
+            not self.proactive or self.agent.proactive_pause.still_unpaused(self.pause_revision)
+        )
 
     def fits(self, ref):
         features = self.agent.kernel.delivery.channels[self.conversation.channel_id].features()

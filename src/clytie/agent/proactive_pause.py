@@ -17,6 +17,8 @@ class ProactivePause:
     def __init__(self, home, cid, clock):
         self.home, self.cid, self.clock = Path(home), identifier(cid), clock
         self.base = self.home / "companions" / self.cid
+        self._writes = asyncio.Lock()
+        self._pause_revision = 0
 
     def _read(self, path):
         try:
@@ -39,6 +41,15 @@ class ProactivePause:
     async def status(self):
         return await asyncio.to_thread(self._status)
 
+    async def unpaused_revision(self):
+        revision = self._pause_revision
+        if not (await self.status())["paused"] and self.still_unpaused(revision):
+            return revision
+        return None
+
+    def still_unpaused(self, revision):
+        return not self._writes.locked() and revision == self._pause_revision
+
     def _set(self, paused, stopped):
         with ExitStack() as guards:
             if stopped:
@@ -58,7 +69,17 @@ class ProactivePause:
     async def set(self, paused, *, stopped=False):
         if type(paused) is not bool:
             raise ValueError("invalid_request")
-        value, cancelled = await finish_cleanup(asyncio.to_thread(self._set, paused, stopped))
+        # Running updates and image handoffs share the companion loop. Block
+        # new grants before dispatching the file write, through cancellation
+        # cleanup. An uncertain write also requires fresh evidence from disk.
+        async with self._writes:
+            try:
+                value, cancelled = await finish_cleanup(
+                    asyncio.to_thread(self._set, paused, stopped)
+                )
+            finally:
+                if paused:
+                    self._pause_revision += 1
         if cancelled:
             raise asyncio.CancelledError
         return value
