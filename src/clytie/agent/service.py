@@ -564,7 +564,16 @@ class Agent:
                         req = await viewer.prepare_request(
                             context, args[0], target.image_owner, handoff=handoff
                         )
-                    if req is None or (guarded and not viewer.current_request()):
+                    # Reading source metadata may have consumed the rest of
+                    # this attempt's budget before the timer task could run.
+                    if req is None or (
+                        guarded
+                        and (
+                            args[1].cancelled
+                            or self.clock.now() >= req.budget.deadline
+                            or not viewer.current_request()
+                        )
+                    ):
                         from clytie.sdk.types import ModelTurn
 
                         target.network_failed = False

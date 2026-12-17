@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import nullcontext
+from datetime import datetime
 from functools import partial
 
 from clytie.backup.coordination import run_sync
@@ -44,7 +45,13 @@ def _verify_sources(ledger, selected, *, scope=None):
         if asset.get("asset_id") != slot.asset.asset_id:
             raise InvalidImageInput(f"图片 #{number} 没能加载")
 
-    return valid
+    # Use the requesting record, not the original image's task or retention.
+    deadline = None
+    if linked and scope and scope.trace:
+        record = ledger.get("record", scope.trace)
+        if record["deadline"]:
+            deadline = datetime.fromisoformat(record["deadline"])
+    return valid, deadline
 
 
 def _pin_asset(store, snapshot, cid, slot):
@@ -97,7 +104,9 @@ async def resolve_image_inputs(
     linked = [(n, s) for n, s in selected if _from_web(s)]
     if linked and (not scope or not await scope.admitted()):
         raise InvalidImageInput(f"图片 #{linked[0][0]} 没能加载")
-    valid = await run_sync(ledger, partial(_verify_sources, ledger, scope=scope), selected)
+    valid, deadline = await run_sync(
+        ledger, partial(_verify_sources, ledger, scope=scope), selected
+    )
     cancel.raise_if_cancelled()
     # Validate the whole batch before the caller grants even its first alias.
     if linked and not scope.still_admitted():
@@ -106,4 +115,7 @@ async def resolve_image_inputs(
         for number, slot in linked:
             if not scope.current_request() or not valid[slot.key].current(scope, slot):
                 raise InvalidImageInput(f"图片 #{number} 没能加载")
+        if deadline is not None and scope.agent.clock.now() >= deadline:
+            cancel.cancel("deadline")
+        cancel.raise_if_cancelled()
         return [grant_alias(item) for item in grants] if grant_alias else grants
