@@ -1,7 +1,7 @@
 """持久化发送尝试之后才调用已注入的平台；unknown 永不重发。"""
 
 import asyncio
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from datetime import datetime
 from weakref import WeakValueDictionary
 
@@ -318,11 +318,16 @@ class Delivery:
             if blocked := self._blocked(intent.channel_id):
                 return self._receipt(intent, "failed", blocked)
             function = channel.react if intent.kind == "react" else channel.send
-            admission_pending = False
-            if guarded and intent.intent_id in selection.sources:
-                with selection.grant(intent, token):
-                    return await function(intent, token)
-            return await function(intent, token)
+            with ExitStack() as access:
+                if guarded:
+                    with selection.scope.reads.lock:
+                        if not selection.current(sources):
+                            selection.failed = True
+                            return self._receipt(intent, "failed", "not_admitted")
+                        if intent.intent_id in selection.sources:
+                            access.enter_context(selection.grant(intent, token))
+                admission_pending = False
+                return await function(intent, token)
 
         task = asyncio.create_task(invoke())
         timer = asyncio.create_task(self.clock.sleep(max(0, cutoff - self.clock.monotonic())))

@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
 from clytie.abilities import RoleAccess, scope_allows_role, tool_access
+from clytie.kernel.ledger import WebImageReads
 from clytie.plugin_host.registry import requires_sdk_at_least
 from clytie.sdk.types import AssetRef, ReplyImageCandidate, TextPart
 
@@ -106,6 +107,7 @@ class WebSource:
 
     key: tuple
     asset: AssetRef
+    trace: str
     finished: datetime
     scene: str
     conversation_id: str
@@ -122,7 +124,12 @@ class WebSource:
 
     def current(self, scope, slot):
         origin = slot.key if slot.web_host else slot.delivery_source
-        return self.key == origin and self.asset == slot.asset and self.active(scope)
+        return (
+            self.trace not in scope.reads.revoked
+            and self.key == origin
+            and self.asset == slot.asset
+            and self.active(scope)
+        )
 
 
 @dataclass
@@ -134,6 +141,8 @@ class Sharing:
     offered: dict = field(default_factory=dict)
 
     backend: str | None = None
+    trace: str | None = None
+    reads: WebImageReads = field(default_factory=WebImageReads)
 
     def supported(self, key):
         entries = self.agent.routing.chains["model"]
@@ -248,6 +257,9 @@ class Sharing:
     def still_admitted(self):
         return self.agent.admission.still_allows(self.conversation, self.actor)
 
+    def current_request(self):
+        return self.trace not in self.reads.revoked
+
     def fits(self, ref):
         features = self.agent.kernel.delivery.channels[self.conversation.channel_id].features()
         limits = features.media_limits.get("image")
@@ -263,6 +275,8 @@ class Sharing:
         # Storage-owner callback. Return only the matching provenance and safe citation.
         a, c = self.agent, self.conversation
         valid = {}
+        if self.trace and (current := a.ledger.get("record", self.trace)):
+            a.ledger.watch_web_reads(self.reads, current)
         for key, ref in pairs:
             inv = a.ledger.get("invocation", key[0])
             if not inv or sharing and not inv.get("web_images_shareable"):
@@ -287,6 +301,7 @@ class Sharing:
                 evidence = WebSource(
                     key,
                     ref,
+                    inv["trace_id"],
                     datetime.fromisoformat(inv["finished_at"]),
                     r["scene"],
                     r["conversation_id"],
@@ -294,6 +309,7 @@ class Sharing:
                     link,
                 )
                 if evidence.active(self):
+                    a.ledger.watch_web_reads(self.reads, r)
                     valid[key] = evidence
         return valid
 
@@ -339,7 +355,7 @@ class Sharing:
         ]
         return not slots or len(await finalization.read(self.readable, slots)) == len(slots)
 
-    async def prepare_request(self, snapshot, request, finalization):
+    async def prepare_request(self, snapshot, request, finalization, *, handoff=None):
         """Rebuild grants from the exact, still readable parts on each backend attempt."""
         self.offered.clear()
         if not snapshot.web_messages and not snapshot.delivery_message:
@@ -356,6 +372,13 @@ class Sharing:
             return request
         valid = await finalization.read(self.readable, checked)
         sources = self.sources() if snapshot.sharing else set()
+        eligible = {s.key for s in checked if s.web_host and sources and self.fits(s.asset)}
+        if not self.still_admitted():
+            return None
+        # The caller releases this after binding the exact filtered request,
+        # before calling the backend. No plugin or storage call inside.
+        if handoff is not None:
+            handoff.enter_context(self.reads.lock)
         position = 0
         candidates = []
         messages = []
@@ -377,7 +400,7 @@ class Sharing:
                             and source.link
                             and source.provider in sources
                             and n not in self.offered
-                            and self.fits(slot.asset)
+                            and slot.key in eligible
                         ):
                             candidates.append(
                                 ReplyImageCandidate(number=n, image_index=position + 1)
@@ -453,15 +476,19 @@ class Selection:
     def can_share(self, valid):
         allowed = self.scope.sources()
         return (
-            not self.failed
-            and self.scope.still_admitted()
-            and all(
-                s.key in valid
-                and valid[s.key].provider in allowed
-                and self.scope.fits(s.asset)
-                and valid[s.key].current(self.scope, s)
+            all(
+                s.key in valid and valid[s.key].provider in allowed and self.scope.fits(s.asset)
                 for s in self.slots
             )
+            and self.scope.still_admitted()
+            and self.current(valid)
+        )
+
+    def current(self, valid):
+        return (
+            not self.failed
+            and self.scope.current_request()
+            and all(valid[s.key].current(self.scope, s) for s in self.slots)
         )
 
     async def append(self, record, kind, intents):

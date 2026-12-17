@@ -3,7 +3,7 @@
 import asyncio
 import json
 import re
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import ExitStack, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import partial
@@ -306,8 +306,7 @@ class Capability:
     async def prepare(self, call, inv):
         if self.image_reader:
             self.image_frame.check()
-            grants = await self.image_reader()
-            self.images = FrozenList(self.image_frame.grant(grant) for grant in grants)
+            self.images = FrozenList(await self.image_reader(grant_alias=self.image_frame.grant))
             inv = inv.model_copy(update={"images": self.images})
         return await self.host.invoke(
             self.cid,
@@ -549,33 +548,49 @@ class Agent:
         from .routing import error
 
         plugin_id, key = target.plugin, target.backend
-        if method == "generate" and target.image_context is not None:
-            viewer = target.image_viewer
-            viewer.backend = key
-            context = target.image_context
-            guarded = context.images.web_attempt or context.web_messages or context.delivery_message
-            req = None
-            if not guarded or await viewer.admitted():
-                req = await viewer.prepare_request(context, args[0], target.image_owner)
-            # Membership can expire or be invalidated during the storage read.
-            if req is None or (guarded and not viewer.still_admitted()):
-                from clytie.sdk.types import ModelTurn
+        with ExitStack() as access:
+            with ExitStack() as handoff:
+                if method == "generate" and target.image_context is not None:
+                    viewer = target.image_viewer
+                    viewer.backend = key
+                    context = target.image_context
+                    guarded = (
+                        context.images.web_attempt
+                        or context.web_messages
+                        or context.delivery_message
+                    )
+                    req = None
+                    if not guarded or await viewer.admitted():
+                        req = await viewer.prepare_request(
+                            context, args[0], target.image_owner, handoff=handoff
+                        )
+                    if req is None or (guarded and not viewer.current_request()):
+                        from clytie.sdk.types import ModelTurn
 
-                target.network_failed = False
-                return ModelTurn(finish="cancelled", usage={})
-            target.selecting = bool(req.reply_image_candidates)
-            args = (req, *args[1:])
-        selected = (
-            [p.asset for m in args[0].messages for p in m.parts if p.type == "image" and p.asset]
-            if method == "generate"
-            else []
-        )
-        with model_image_access(
-            self.cid,
-            plugin_id,
-            selected,
-            appearance={r.asset.asset_id: r.resolved for r in self.appearance.references},
-        ):
+                        target.network_failed = False
+                        return ModelTurn(finish="cancelled", usage={})
+                    target.selecting = bool(req.reply_image_candidates)
+                    args = (req, *args[1:])
+                selected = (
+                    [
+                        p.asset
+                        for m in args[0].messages
+                        for p in m.parts
+                        if p.type == "image" and p.asset
+                    ]
+                    if method == "generate"
+                    else []
+                )
+                access.enter_context(
+                    model_image_access(
+                        self.cid,
+                        plugin_id,
+                        selected,
+                        appearance={
+                            r.asset.asset_id: r.resolved for r in self.appearance.references
+                        },
+                    )
+                )
             try:
                 if key == "model" and self.model_registration is None:
                     answer = await getattr(self.model, method)(*args)
@@ -2145,7 +2160,7 @@ class Agent:
             viewer = (
                 None
                 if isinstance(conversation, FeedScene)
-                else Sharing(self, conversation, scope_actor, proactive)
+                else Sharing(self, conversation, scope_actor, proactive, trace=trace)
             )
             snapshot = ReplyContext(
                 context,
@@ -2920,7 +2935,7 @@ class Agent:
                 self.cid,
                 self.image_fetcher,
                 token,
-                scope=Sharing(self, conversation, permission_actor, proactive),
+                scope=Sharing(self, conversation, permission_actor, proactive, trace=trace),
             )
             image_frame = Frame(
                 self.cid,

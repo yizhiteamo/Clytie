@@ -1,6 +1,7 @@
 """将这次上下文的图片编号换成只读授权。编号只来自结构化占位。"""
 
 import asyncio
+from contextlib import nullcontext
 from functools import partial
 
 from clytie.backup.coordination import run_sync
@@ -63,7 +64,9 @@ def _pin_asset(store, snapshot, cid, slot):
     return GrantedAsset(ref.model_copy(update={"origin": "chat"}), read, False)
 
 
-async def resolve_image_inputs(images, numbers, ledger, store, cid, fetcher, cancel, *, scope=None):
+async def resolve_image_inputs(
+    images, numbers, ledger, store, cid, fetcher, cancel, *, scope=None, grant_alias=None
+):
     by_number = {images.numbers[k]: slot for k, slot in images.slots.items()} if images else {}
     selected = []
     for number in numbers:
@@ -97,7 +100,10 @@ async def resolve_image_inputs(images, numbers, ledger, store, cid, fetcher, can
     valid = await run_sync(ledger, partial(_verify_sources, ledger, scope=scope), selected)
     cancel.raise_if_cancelled()
     # Validate the whole batch before the caller grants even its first alias.
-    for number, slot in linked:
-        if not scope.still_admitted() or not valid[slot.key].current(scope, slot):
-            raise InvalidImageInput(f"图片 #{number} 没能加载")
-    return grants
+    if linked and not scope.still_admitted():
+        raise InvalidImageInput(f"图片 #{linked[0][0]} 没能加载")
+    with scope.reads.lock if linked else nullcontext():
+        for number, slot in linked:
+            if not scope.current_request() or not valid[slot.key].current(scope, slot):
+                raise InvalidImageInput(f"图片 #{number} 没能加载")
+        return [grant_alias(item) for item in grants] if grant_alias else grants

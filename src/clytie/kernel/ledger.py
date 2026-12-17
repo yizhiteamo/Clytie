@@ -5,7 +5,9 @@ import sqlite3
 from collections import deque
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, time, timedelta, timezone
+from threading import Lock
 from uuid import uuid4
+from weakref import WeakSet
 
 from clytie.plugin_host.material_images import HostedToolResult
 from clytie.sdk.types import FeedStats, ProactiveOutcome
@@ -101,12 +103,40 @@ def material_image_first_frames(row):
     return tuple(row.get("material_first_frames", ()))
 
 
+class WebImageReads:
+    """One reply's live source records. No database objects cross the owner boundary."""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.traces = set()
+        self.revoked = frozenset()
+
+    def observe(self, record):
+        # Only the storage owner adds traces or publishes a cancellation.
+        trace = record["trace_id"]
+        self.traces.add(trace)
+        with self.lock:
+            if record["cancelled"]:
+                self.revoked |= {trace}
+            else:
+                # A fresh read also resolves any previously uncertain commit.
+                self.revoked -= {trace}
+
+    def revoke(self, cancelled):
+        if self.traces.isdisjoint(cancelled):
+            return
+        with self.lock:
+            self.revoked |= self.traces.intersection(cancelled)
+
+
 class Ledger:
     """运行期间由上层持有 ledger/.lock；只读实例不修正或创建任何文件。"""
 
     def __init__(self, path, companion_id, clock, *, readonly=False, coordination=None):
         self._visible_receipts = {}
         self._receipt_revision = 0
+        self._web_readers = WeakSet()
+        self._cancellations = set()
         # In-memory only. A fresh process cannot reuse the old model sessions.
         self.on_visibility_change = None
         self.path, self.companion_id, self.clock = path, companion_id, clock
@@ -157,8 +187,19 @@ class Ledger:
             raise LedgerError("read_only", "ledger is read-only")
         with self.coordination.commit() if self.coordination else nullcontext(), self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            self._cancellations.clear()
             yield
             before_storage_commit()
+            # Order grants against the commit, not its future on the event loop.
+            # No lock spans SQLite I/O. An uncertain commit blocks old evidence
+            # until another owner read. A rollback before this point does nothing.
+            if self._cancellations:
+                for reader in self._web_readers:
+                    reader.revoke(self._cancellations)
+
+    def watch_web_reads(self, reader, record):
+        self._web_readers.add(reader)
+        reader.observe(record)
 
     def get(self, table, key):
         assert table in TABLES
@@ -240,6 +281,8 @@ class Ledger:
             f'INSERT INTO "{table}" VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data',
             (key, encode(value)),
         )
+        if table == "record" and value.get("cancelled"):
+            self._cancellations.add(key)
         if table == "inbound" and value.get("reason") == "boundary_paused":
             self.invalidate_visibility(value.get("conversation_id"))
 

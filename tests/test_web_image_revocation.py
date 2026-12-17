@@ -1,0 +1,448 @@
+"""Revocation between a successful storage read and the next image grant."""
+
+import asyncio
+import re
+
+import pytest
+
+from clytie.agent import image_inputs
+from clytie.agent.routing import error
+from clytie.agent.web_sharing import Selection, Sharing
+from clytie.assets import store
+from clytie.backup.coordination import run_sync
+from clytie.kernel import service
+from clytie.kernel.delivery import OwnedFinalization
+from clytie.plugin_host.invocations import Frame
+from clytie.sdk.types import ImagePart, ModelTurn, Receipt, ToolResult
+
+from . import test_agent
+from .test_agent import event
+from .test_agent_materials import ARTICLE, context_text, tool_round
+from .test_agent_placeholders import with_parts
+from .test_storage_agent import storage  # noqa: F401
+from .test_tool_image_inputs import assembled, tool_turn
+from .test_web_image_context import start_web_reader
+from .test_web_sharing import choose, enable_structured_model, photos, read_page, setup
+
+
+@pytest.fixture
+def owned_agent(storage, monkeypatch):  # noqa: F811
+    from clytie.memory.store import MemoryStore
+    from clytie.storage.handle import StoreHandle
+
+    owner, ledger, clock = storage
+    host = test_agent.host
+
+    def owned_host(*args, **kw):
+        h = host(*args, **kw)
+        memory = StoreHandle(
+            owner,
+            "memory",
+            MemoryStore,
+            {"clock": clock, "config": {}, "instance": {}, "transient": False},
+        )
+        h.memory_resources["companion_a"] = (memory, None)
+        h.storage_owners["companion_a"] = owner
+        return h
+
+    monkeypatch.setattr(test_agent, "host", owned_host)
+    monkeypatch.setattr(test_agent, "Ledger", lambda *args: ledger)
+    monkeypatch.setattr(test_agent, "MockClock", lambda: clock)
+
+
+class LiveSource:
+    def __init__(self, agent, model):
+        self.a = agent
+        self.model = model
+        self.first = event(agent)
+        self.ready = asyncio.Event()
+        self.release = asyncio.Event()
+        self.committed = asyncio.Event()
+        self.resume = asyncio.Event()
+        self.cancelling = None
+
+    async def hold(self, req, cancel):
+        self.asset = next(p.asset for msg in req.messages for p in msg.parts if p.type == "image")
+        self.ready.set()
+        await self.release.wait()
+        return ModelTurn(usage={}, **choose(text="fixture"))
+
+    async def start(self, monkeypatch, page):
+        a = self.a
+        self.model.turns.extend([page, self.hold])
+        self.trace = await a.receive(self.first)
+        waiter = asyncio.create_task(self.ready.wait())
+        try:
+            await asyncio.wait(
+                {waiter, a.kernel.queued[self.trace]}, return_when=asyncio.FIRST_COMPLETED
+            )
+            assert self.ready.is_set(), len(self.model.requests)
+        finally:
+            waiter.cancel()
+        row = await self.record(self.trace)
+        self.task_id = row["task_id"]
+        assert self.task_id and not row["finished_at"]
+
+        async def intercept(ledger, fn, *args, **kwargs):
+            result = await run_sync(ledger, fn, *args, **kwargs)
+            if fn == a.kernel._cancel_target and isinstance(result, dict):
+                self.committed.set()
+                await self.resume.wait()
+            return result
+
+        monkeypatch.setattr(service, "run_sync", intercept)
+
+    async def record(self, trace):
+        return await run_sync(self.a.ledger, self.a.ledger.get, "record", trace)
+
+    async def cancel(self, target=None, incoming=None):
+        a = self.a
+        trace = target or self.trace
+        with service.record_scope(None):
+            self.cancelling = asyncio.create_task(
+                a.kernel.cancel(
+                    a.cid,
+                    self.first.message.sender,
+                    "owner_private",
+                    None if incoming else self.task_id,
+                    reply_to=incoming.message.ref if incoming else None,
+                )
+            )
+        waiter = asyncio.create_task(self.committed.wait())
+        try:
+            await asyncio.wait({waiter, self.cancelling}, return_when=asyncio.FIRST_COMPLETED)
+            assert self.committed.is_set()
+        finally:
+            waiter.cancel()
+        assert (await self.record(trace))["cancelled"]
+        assert not a.kernel.tokens[trace].cancelled
+
+    async def reply(self, incoming):
+        trace = await self.a.receive(incoming)
+        await self.a.kernel.queued[trace]
+        assert not (await self.record(trace))["cancelled"]
+        return trace
+
+    async def close(self):
+        self.resume.set()
+        self.release.set()
+        try:
+            if self.cancelling:
+                assert await self.cancelling == "cancelled"
+        finally:
+            await self.a.drain()
+            await self.a.host.close()
+
+
+def web_number(req):
+    return int(re.search(r"\[网页图片 #(\d+)", context_text(req))[1])
+
+
+@pytest.mark.parametrize(
+    "case", ["normal", "before", "after", "retry", "fallback", "denied", "rollback"]
+)
+async def test_source_cancel_at_model_handoff(tmp_path, monkeypatch, owned_agent, case):
+    a, c, m = await setup(
+        tmp_path,
+        monkeypatch,
+        formats=("GIF", False),
+        model_outage={"retry_backoff_seconds": [0] if case == "retry" else []},
+    )
+    source = LiveSource(a, m)
+    if case == "fallback":
+        a.config["model"]["fallbacks"] = [dict(plugin="fallback", config={})]
+        a.routing.chain("chat")
+        a.routing.image_replies.add(a.routing.chains["model"][1][0])
+    try:
+        await source.start(monkeypatch, read_page(3, image_task=True))
+        picks = []
+        grants = []
+        observed = []
+        reads = []
+        read = OwnedFinalization.read
+        access = store.model_image_access
+        invoke = a.host.invoke
+
+        async def view(req, cancel):
+            picks.append(web_number(req))
+            return ModelTurn(usage={}, **tool_round("core_view_image", {"numbers": picks}))
+
+        async def delayed(owner, fn, *args, **kwargs):
+            if getattr(fn, "__func__", None) is not Sharing.readable or not picks:
+                return await read(owner, fn, *args, **kwargs)
+            # The view command validates positions before the next model attempt.
+            if not getattr(fn.__self__, "actor", None):
+                return await read(owner, fn, *args, **kwargs)
+            if case == "before":
+                await source.cancel()
+            result = await read(owner, fn, *args, **kwargs)
+            reads.append(bool(result))
+            if case == "after" or (case in ("retry", "fallback") and len(reads) == 2):
+                await source.cancel()
+            if case == "denied":
+                assert (
+                    await a.kernel.cancel(
+                        a.cid,
+                        event(a, role="member").message.sender,
+                        "owner_private",
+                        source.task_id,
+                    )
+                    == "denied"
+                )
+            if case == "rollback":
+
+                def rollback():
+                    with a.ledger.transaction():
+                        row = a.ledger.get("record", source.trace)
+                        row["cancelled"] = True
+                        a.ledger.put("record", source.trace, row)
+                        raise ValueError("rollback")
+
+                with pytest.raises(ValueError, match="rollback"):
+                    await run_sync(a.ledger, rollback)
+            return result
+
+        def grant(cid, pid, refs, **kwargs):
+            if picks:
+                grants.append((pid, refs))
+            return access(cid, pid, refs, **kwargs)
+
+        async def observe(req, cancel):
+            reader = a.host.asset_store.bind(a.cid, grants[-1][0])
+            try:
+                data = await reader.read(source.asset.asset_id)
+            except KeyError:
+                data = None
+            observed.append((req, data))
+            if case in ("retry", "fallback") and len(observed) == 1:
+                return error("transient")
+            return ModelTurn(usage={}, **choose(text="fixture"))
+
+        async def fallback(cid, pid, point, key, *args, **kwargs):
+            if point == "model" and pid == "fallback":
+                return await observe(*args)
+            return await invoke(cid, pid, point, key, *args, **kwargs)
+
+        monkeypatch.setattr(OwnedFinalization, "read", delayed)
+        monkeypatch.setattr(store, "model_image_access", grant)
+        monkeypatch.setattr(a.host, "invoke", fallback)
+        m.turns.extend([view, observe, observe])
+        await source.reply(event(a, reply_to=source.first.message.ref))
+        assert reads == [case != "before"] * (2 if case in ("retry", "fallback") else 1)
+        assert len(grants) == len(observed) == len(reads)
+        assert grants[-1][0] == ("fallback" if case == "fallback" else "fake-model")
+        for i, (req, data) in enumerate(observed):
+            revoked = i == len(reads) - 1 and case in ("after", "before", "retry", "fallback")
+            refs = [p.asset for msg in req.messages for p in msg.parts if p.type == "image"]
+            assert refs == grants[i][1] == ([] if revoked else [source.asset])
+            assert [x.number for x in req.reply_image_candidates] == ([] if revoked else picks)
+            assert bool(data) is not revoked
+            if revoked:
+                assert f"网页图片 #{picks[0]}，已失效" in context_text(req)
+    finally:
+        await source.close()
+
+
+@pytest.mark.parametrize("mode", ["mixed", "ordinary", "normal"])
+async def test_source_cancel_before_first_v3_alias(tmp_path, monkeypatch, owned_agent, mode):
+    a, m, caller, _ = await assembled(tmp_path)
+    source = LiveSource(a, m)
+    try:
+        await start_web_reader(a, monkeypatch)
+        enable_structured_model(a, monkeypatch)
+        a.features = a.features.model_copy(update={"supports_image_reply": True})
+        a.config["web_image_sharing"] = {"sources": [{"plugin": "web-tools", "tool": "read_url"}]}
+        await source.start(
+            monkeypatch, tool_round("read_url", {"url": ARTICLE["url"], "image_task": True})
+        )
+        read = image_inputs.run_sync
+        grant = Frame.grant
+        prepare = caller.prepare
+        aliases = []
+        prepared = []
+        batches = []
+
+        async def delayed(ledger, fn, selected):
+            result = await read(ledger, fn, selected)
+            batches.append([bool(s.web_host) for n, s in selected])
+            if mode != "normal":
+                await source.cancel()
+            return result
+
+        def capture(frame, asset):
+            ref = grant(frame, asset)
+            aliases.append(ref)
+            return ref
+
+        async def select(req, cancel):
+            n = int(re.search(r"\[图片 #(\d+)", context_text(req))[1])
+            return ModelTurn(
+                usage={}, **tool_turn([n] if mode == "ordinary" else [n, web_number(req)])
+            )
+
+        async def observe(call, inv):
+            prepared.append([await caller.ctx.assets.read(ref.asset_id) for ref in inv.images])
+            return await prepare(call, inv)
+
+        async def execute(plan, inv, cancel):
+            return ToolResult(call_id=plan.data["call_id"], status="ok", content="ok", data={})
+
+        caller.prepare, caller.run_tool = observe, execute
+        monkeypatch.setattr(image_inputs, "run_sync", delayed)
+        monkeypatch.setattr(Frame, "grant", capture)
+        m.turns.append(select)
+        incoming = event(a, reply_to=source.first.message.ref)
+        await source.reply(
+            with_parts(incoming, [*incoming.message.parts, ImagePart(raw_ref="red")])
+        )
+        assert batches == ([[False]] if mode == "ordinary" else [[False, True]])
+        expected = {"mixed": 0, "ordinary": 1, "normal": 2}[mode]
+        assert len(aliases) == expected
+        assert [len(batch) for batch in prepared] == ([expected] if expected else [])
+        for ref in aliases:
+            with pytest.raises(KeyError):
+                await caller.ctx.assets.read(ref.asset_id)
+    finally:
+        await source.close()
+
+
+@pytest.mark.parametrize("mode", ["first", "retry", "delivered", "second", "normal"])
+async def test_source_cancel_at_platform_handoff(tmp_path, monkeypatch, owned_agent, mode):
+    a, c, m = await setup(tmp_path, monkeypatch, formats=("GIF", False))
+    source = LiveSource(a, m)
+    try:
+        await source.start(monkeypatch, read_page(image_task=True))
+        read = OwnedFinalization.read
+        grant = Selection.grant
+        send = c.send
+        features = c.features().model_copy(update={"max_images_per_message": 1})
+        c.features = lambda: features
+        a.kernel.delivery.backoff = [0]
+        calls = []
+        grants = []
+        gates = []
+        reader = a.host.asset_store.bind(a.cid, "fake-channel")
+
+        async def view(req, cancel):
+            numbers = sorted(set(map(int, re.findall(r"\[网页图片 #(\d+)", context_text(req)))))
+            return ModelTurn(usage={}, **tool_round("core_view_image", {"numbers": numbers}))
+
+        async def select(req, cancel):
+            numbers = [x.number for x in req.reply_image_candidates]
+            return ModelTurn(usage={}, **choose(*numbers[: 2 if mode == "second" else 1]))
+
+        async def delayed(owner, fn, *args, **kwargs):
+            result = await read(owner, fn, *args, **kwargs)
+            if getattr(fn, "__func__", None) is Selection.delivery_state:
+                gates.append(bool(result[1]))
+                if mode in ("first", "retry", "second") and len(gates) == (
+                    1 if mode == "first" else 2
+                ):
+                    await source.cancel()
+            return result
+
+        def capture(selection, intent, token):
+            grants.append(intent.intent_id)
+            return grant(selection, intent, token)
+
+        async def platform(intent, token):
+            if intent.parts[0].type == "image":
+                calls.append(intent.intent_id)
+                assert await reader.read(intent.parts[0].asset.asset_id)
+                if mode == "retry" and len(calls) == 1:
+                    return Receipt(
+                        intent_id=intent.intent_id,
+                        status="failed",
+                        error={"code": "transient", "message": ""},
+                        at=a.clock.now(),
+                    )
+                if mode == "delivered":
+                    await source.cancel()
+            return await send(intent, token)
+
+        monkeypatch.setattr(OwnedFinalization, "read", delayed)
+        monkeypatch.setattr(Selection, "grant", capture)
+        c.send = platform
+        m.turns.extend([view, select])
+        trace = await source.reply(event(a, reply_to=source.first.message.ref))
+        rows = [
+            i
+            for i in await run_sync(a.ledger, a.ledger.intents, trace)
+            if i.get("web_image_sources")
+        ]
+        assert gates == [True] * (2 if mode in ("retry", "second") else 1)
+        assert grants == calls and len(calls) == int(mode != "first")
+        expected = {"first": ["failed"], "retry": ["failed"], "second": ["sent", "failed"]}.get(
+            mode, ["sent"]
+        )
+        assert [i["status"] for i in rows] == expected
+        assert len(photos(c)) == expected.count("sent")
+        receipts = [
+            attempt["receipt"]["status"]
+            for attempt in await run_sync(a.ledger, a.ledger.rows, "attempt")
+            if attempt["intent_id"] in {i["intent_id"] for i in rows}
+        ]
+        assert receipts == (["failed", "failed"] if mode == "retry" else expected)
+        with pytest.raises(KeyError):
+            await reader.read(source.asset.asset_id)
+    finally:
+        await source.close()
+
+
+@pytest.mark.parametrize("case", ["independent", "same_record", "current_reply"])
+async def test_cancel_only_the_affected_record(tmp_path, monkeypatch, owned_agent, case):
+    a, c, m = await setup(tmp_path, monkeypatch, formats=("GIF", False))
+    source = LiveSource(a, m)
+    try:
+        await source.start(monkeypatch, read_page(3, image_task=True))
+        incoming = event(a, reply_to=source.first.message.ref)
+        read = OwnedFinalization.read
+        grant = Selection.grant
+        grants, gates = [], []
+
+        async def select(req, cancel):
+            return ModelTurn(usage={}, **choose(req.reply_image_candidates[-1].number))
+
+        async def view(req, cancel):
+            return ModelTurn(
+                usage={}, **tool_round("core_view_image", {"numbers": [web_number(req)]})
+            )
+
+        async def delayed(owner, fn, *args, **kwargs):
+            result = await read(owner, fn, *args, **kwargs)
+            if getattr(fn, "__func__", None) is Selection.delivery_state:
+                record, valid = result
+                b = record["trace_id"]
+                (item,) = valid.values()
+                gates.append((item.trace, b, item.asset.asset_id))
+                if case == "independent":
+                    await source.cancel()
+                else:
+                    await source.cancel(b, incoming)
+            return result
+
+        def capture(selection, intent, token):
+            grants.append(intent.intent_id)
+            return grant(selection, intent, token)
+
+        monkeypatch.setattr(OwnedFinalization, "read", delayed)
+        monkeypatch.setattr(Selection, "grant", capture)
+        # The second page yields identical bytes under a separate invocation.
+        m.turns.extend([view if case == "current_reply" else read_page(3), select])
+        trace = await a.receive(incoming)
+        await a.kernel.queued[trace]
+        assert gates == [
+            (source.trace if case == "current_reply" else trace, trace, source.asset.asset_id)
+        ]
+        assert (await source.record(source.trace))["cancelled"] == (case == "independent")
+        assert (await source.record(trace))["cancelled"] == (case != "independent")
+        assert len(grants) == len(photos(c)) == int(case == "independent")
+        if case == "independent":
+            assert (
+                await a.kernel.cancel(
+                    a.cid, incoming.message.sender, "owner_private", reply_to=incoming.message.ref
+                )
+                == "already_finished"
+            )
+    finally:
+        await source.close()
