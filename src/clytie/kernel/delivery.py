@@ -293,6 +293,15 @@ class Delivery:
                         return self._receipt(intent, "failed", "not_admitted")
             selection = self.web_selections.get(intent.trace_id)
             guarded = selection and intent.intent_id in selection.guarded
+            # A started text split (including retries) owns its delivery token.
+            # Only its first attempt depends on the selection. Images, notices
+            # and standalone cards are separate intents and stay guarded.
+            if guarded and started and not web and all(p.type == "text" for p in intent.parts):
+                if self.clock.monotonic() >= cutoff:
+                    return self._receipt(intent, "failed", "group_timeout")
+                if not selection.scope.still_admitted():
+                    return self._receipt(intent, "failed", "not_admitted")
+                guarded = False
             if guarded:
                 # Until the final gate opens, no platform call can have started.
                 admission_pending = True
