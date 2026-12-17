@@ -6,7 +6,6 @@ from datetime import datetime
 import pytest
 
 from clytie.agent import image_inputs
-from clytie.agent.routing import error
 from clytie.agent.web_sharing import Sharing
 from clytie.assets import store
 from clytie.kernel.delivery import OwnedFinalization
@@ -35,7 +34,7 @@ def advance_at_read(a, trace, when):
 
 
 @pytest.mark.parametrize("attempt", ["first", "retry", "fallback"])
-@pytest.mark.parametrize("when", [9, 10, 11, "cancel"])
+@pytest.mark.parametrize("when", [9, 10, 11, "cancel", "notified", "superseded"])
 async def test_model_grant_at_execution_limit(tmp_path, monkeypatch, attempt, when):
     a, c, m = await setup(
         tmp_path,
@@ -50,6 +49,21 @@ async def test_model_grant_at_execution_limit(tmp_path, monkeypatch, attempt, wh
         a.routing.image_replies.add(a.routing.chains["model"][1][0])
     reads, grants, observed = [], [], []
     read, access, invoke = OwnedFinalization.read, store.model_image_access, a.host.invoke
+    parents, children = [], []
+    prefixes = []
+
+    def emitted(request, conversation, snapshot, result, retry, backend):
+        prefixes.append((backend, result.finish if result else None))
+
+    monkeypatch.setattr(a.prefix_trace, "record", emitted)
+    invoke_model = a._invoke_model
+
+    async def watch_token(method, *args, **kwargs):
+        if method == "generate":
+            children.append(args[1])
+        return await invoke_model(method, *args, **kwargs)
+
+    monkeypatch.setattr(a, "_invoke_model", watch_token)
     count = 1 if attempt == "first" else 2
 
     async def delayed(owner, fn, *args, **kwargs):
@@ -58,7 +72,15 @@ async def test_model_grant_at_execution_limit(tmp_path, monkeypatch, attempt, wh
             assert result
             reads.append(fn.__self__.trace)
             if len(reads) == count:
-                advance_at_read(a, reads[-1], when)
+                parents.append(a.kernel.tokens[reads[-1]])
+                if when == "superseded":
+                    parents[0].cancel("superseded")
+                    a.clock.advance(10)
+                elif when == "notified":
+                    advance_at_read(a, reads[-1], 10)
+                    await children[-1].wait()
+                else:
+                    advance_at_read(a, reads[-1], when)
         return result
 
     def grant(cid, pid, refs, **kwargs):
@@ -72,7 +94,11 @@ async def test_model_grant_at_execution_limit(tmp_path, monkeypatch, attempt, wh
         data = await a.host.asset_store.bind(a.cid, pid).read(refs[0].asset_id)
         observed.append((pid, pixels == refs, bool(data), cancel.cancelled))
         if count == 2 and len(observed) == 1:
-            return error("transient")
+            return ModelTurn(
+                finish="error",
+                usage={"input_tokens": 14, "output_tokens": 4},
+                error={"code": "transient", "message": ""},
+            )
         return ModelTurn(usage={}, **choose(text="fixture"))
 
     async def fallback(cid, pid, point, key, *args, **kwargs):
@@ -95,8 +121,93 @@ async def test_model_grant_at_execution_limit(tmp_path, monkeypatch, attempt, wh
             [(p, True, True, False) for p in expected],
         )
         assert len(m.requests) == 1 + expected.count("fake-model")
+        record = a.ledger.get("record", reads[-1])
+        events = [r for r in a.ledger.rows("audit") if r.get("trace_id") == reads[-1]]
+        usage = [r for r in events if r["kind"] == "model.usage"]
+        assert not [r for r in events if r["kind"] == "model.late_result"]
+        assert len([r for r in events if r["kind"] == "model.retry"]) == int(
+            attempt == "retry" and when == 9
+        )
+        assert (
+            record["model_calls"]
+            == len(usage)
+            == 1 + int(bool(expected)) + int(attempt == "retry" and when == 9)
+        )
+        assert prefixes == [(r["backend"], r["finish"]) for r in usage]
+        assert usage[0]["finish"] == "tool_calls"
+        assert all(r["timing"] == "on_time" for r in usage)
+        if attempt == "retry" or (attempt == "fallback" and when != 9):
+            primary = usage[1]
+            assert (primary["plugin"], primary["backend"], primary["fallback_from"]) == (
+                "fake-model",
+                "model",
+                [],
+            )
+            assert (
+                primary["finish"],
+                primary["input_tokens"],
+                primary["output_tokens"],
+                primary["duration_ms"],
+            ) == ("error", 14, 4, 0)
         if when == 9:
             assert len(c.sent) == 1
+            last = usage[-1]
+            assert (last["finish"], last["plugin"], last["duration_ms"]) == (
+                "stop",
+                expected[-1],
+                0,
+            )
+            assert last["backend"] == ("model:2" if attempt == "fallback" else "model")
+            assert last["fallback_from"] == (
+                [{"backend": "model", "code": "transient"}] if attempt == "fallback" else []
+            )
+        else:
+            reason = {"cancel": "cancelled", "superseded": "superseded"}.get(when, "deadline")
+            assert parents[0].reason == children[-1].reason == reason
+    finally:
+        await finish(a)
+
+
+@pytest.mark.parametrize("outcome", ["cancelled", "late", "exception"])
+async def test_dispatched_web_request_accounting(tmp_path, monkeypatch, outcome):
+    a, c, m = await setup(
+        tmp_path, monkeypatch, read_page(3, image_task=True), tasks={"default_deadline_seconds": 10}
+    )
+    tokens = []
+
+    async def provider(req, cancel):
+        tokens.append(a.kernel.tokens[req.trace_id])
+        assert req.reply_image_candidates
+        a.clock.advance(1)
+        if outcome == "exception":
+            raise ValueError("synthetic")
+        if outcome == "late":
+            tokens[0].cancel("superseded")
+            assert cancel.cancelled
+        return ModelTurn(finish="cancelled", usage={"input_tokens": 17, "output_tokens": 2})
+
+    m.turns.append(provider)
+    try:
+        await run(a)
+        assert len(m.requests) == 2
+        # A raised exception still gets the existing private failure notice.
+        assert len(c.sent) == int(outcome == "exception")
+        assert all(p.type == "text" for item in c.sent for p in item.parts)
+        assert a.ledger.get("record", m.requests[-1].trace_id)["model_calls"] == 2
+        rows = a.ledger.rows("audit")
+        usage = [r for r in rows if r["kind"] == "model.usage"]
+        assert len([r for r in rows if r["kind"] == "model.late_result"]) == int(outcome == "late")
+        assert len(usage) == (1 if outcome == "exception" else 2)
+        if outcome != "exception":
+            result = usage[-1]
+            assert (
+                result["input_tokens"],
+                result["output_tokens"],
+                result["finish"],
+                result["duration_ms"],
+            ) == (17, 2, "cancelled", 1000)
+            assert result["timing"] == ("late" if outcome == "late" else "on_time")
+            assert tokens[0].reason == ("superseded" if outcome == "late" else "model_cancelled")
     finally:
         await finish(a)
 

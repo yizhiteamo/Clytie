@@ -93,7 +93,7 @@ from .prewrite import Prewrites
 from .proactive_pause import ProactivePause
 from .reply_notices import ReplyNotices
 from .reply_references import parse_reply
-from .routing import Call, Cursor, Routing
+from .routing import Call, Cursor, ImageDispatch, Routing
 from .safety_belt import SafetyBelt
 from .task_context import TaskHistory
 from .video import WATCH, VideoService
@@ -529,9 +529,12 @@ class Agent:
         call = route or Call()
 
         async def invoke():
-            return await self._invoke_model(
+            result = await self._invoke_model(
                 method, *args, scene=scene, conversation_id=conversation_id, target=call
             )
+            if call.dispatch:
+                call.dispatch.returned(result, args[1])
+            return result
 
         if method == "generate":
             return await self.routing.run(
@@ -554,11 +557,7 @@ class Agent:
                     viewer = target.image_viewer
                     viewer.backend = key
                     context = target.image_context
-                    guarded = (
-                        context.images.web_attempt
-                        or context.web_messages
-                        or context.delivery_message
-                    )
+                    guarded = target.dispatch is not None
                     req = None
                     if not guarded or await viewer.admitted():
                         req = await viewer.prepare_request(
@@ -574,10 +573,15 @@ class Agent:
                             or not viewer.current_request()
                         )
                     ):
-                        from clytie.sdk.types import ModelTurn
-
-                        target.network_failed = False
-                        return ModelTurn(finish="cancelled", usage={})
+                        # A local veto is not a provider response. The parent
+                        # propagates the first reason to the attempt token.
+                        reason = (
+                            "deadline"
+                            if self.clock.now() >= args[0].budget.deadline
+                            else "cancelled"
+                        )
+                        target.dispatch.token.cancel(args[1].reason or reason)
+                        raise asyncio.CancelledError
                     target.selecting = bool(req.reply_image_candidates)
                     args = (req, *args[1:])
                 selected = (
@@ -600,6 +604,8 @@ class Agent:
                         },
                     )
                 )
+            if target.dispatch:
+                target.dispatch.start(target, args[0])
             try:
                 if key == "model" and self.model_registration is None:
                     answer = await getattr(self.model, method)(*args)
@@ -1742,9 +1748,9 @@ class Agent:
             deadline = datetime.fromisoformat(record["deadline"])
             limit = min(limit, deadline) if rewrite else deadline
 
-        def record_model_call(retry=None):
+        def record_model_call(retry=None, dispatched=False):
             with self.ledger.transaction():
-                if retry and (token.cancelled or self.clock.now() >= limit):
+                if retry and not dispatched and (token.cancelled or self.clock.now() >= limit):
                     return False
                 record = self.ledger.get("record", trace)
                 record["model_calls"] = record.get("model_calls", 0) + 1
@@ -1813,7 +1819,25 @@ class Agent:
 
         async def attempt(route, retry=None):
             token.raise_if_cancelled()
-            if not prepared and not share_lead:
+            if (
+                purpose == "reply"
+                and snapshot is not None
+                and snapshot.viewer
+                and (
+                    snapshot.images.web_attempt
+                    or snapshot.web_messages
+                    or snapshot.delivery_message
+                )
+            ):
+                # Do not await storage between authorizing the image and handing
+                # it to the backend. A fallback shares this one count.
+                def count():
+                    return finalization.track(
+                        background(finalization.persist(record_model_call, retry, True))
+                    )
+
+                route.dispatch = ImageDispatch(self.clock, token, None if prepared else count)
+            elif not prepared and not share_lead:
                 if not await finalization.persist(record_model_call, retry):
                     token.raise_if_cancelled()
                     raise ModelUnreachable()
@@ -1871,16 +1895,9 @@ class Agent:
     ):
         trace, messages, limit = request.trace_id, request.messages, request.budget.deadline
         share_lead = purpose == "feed_share_lead"
-        if (
-            purpose == "reply"
-            and snapshot is not None
-            and snapshot.viewer
-            and (
-                snapshot.sharing
-                or snapshot.images.web_attempt
-                or snapshot.web_messages
-                or snapshot.delivery_message
-            )
+        dispatch = route.dispatch
+        if dispatch or (
+            purpose == "reply" and snapshot is not None and snapshot.viewer and snapshot.sharing
         ):
             route.image_context = snapshot
             route.image_viewer = snapshot.viewer
@@ -1903,15 +1920,24 @@ class Agent:
                 )
                 return result
             finally:
-                duration_ms = round((self.clock.monotonic() - started) * 1000)
-                if snapshot is not None and not isinstance(conversation, FeedScene):
+                duration_ms = (
+                    dispatch.duration_ms
+                    if dispatch
+                    else round((self.clock.monotonic() - started) * 1000)
+                )
+                submitted = dispatch.request if dispatch else request
+                if (
+                    submitted is not None
+                    and snapshot is not None
+                    and not isinstance(conversation, FeedScene)
+                ):
                     self.prefix_trace.record(
-                        request,
+                        submitted,
                         conversation,
                         snapshot,
-                        result,
+                        dispatch.result if dispatch else result,
                         retry["attempt"] if retry else 0,
-                        route.backend,
+                        dispatch.fields["backend"] if dispatch else route.backend,
                     )
 
         task = asyncio.create_task(call())
@@ -1930,23 +1956,27 @@ class Agent:
 
         def audit_usage(result, timing):
             nonlocal usage_recorded
-            if usage_recorded:
+            if usage_recorded or (dispatch and dispatch.result is None):
                 return
+            submitted = dispatch.request.messages if dispatch else messages
             self.ledger.audit(
                 "model.usage",
                 trace_id=trace,
                 purpose=purpose,
-                plugin=route.plugin,
-                **route.fields(),
+                plugin=dispatch.plugin if dispatch else route.plugin,
+                **(dispatch.fields if dispatch else route.fields()),
                 input_tokens=result.usage.input_tokens,
                 output_tokens=result.usage.output_tokens,
                 duration_ms=duration_ms,
                 cached_input_tokens=result.usage.cached_input_tokens,
                 cache_write_input_tokens=result.usage.cache_write_input_tokens,
                 **({"prepared": prepared} if purpose == "reply" else {}),
-                image_count=sum(p.type == "image" for m in messages for p in m.parts),
+                image_count=sum(p.type == "image" for m in submitted for p in m.parts),
                 image_bytes=sum(
-                    p.asset.size for m in messages for p in m.parts if p.type == "image" and p.asset
+                    p.asset.size
+                    for m in submitted
+                    for p in m.parts
+                    if p.type == "image" and p.asset
                 ),
                 finish=result.finish,
                 timing=timing,
@@ -1957,12 +1987,18 @@ class Agent:
             try:
                 result = await task
             except (Exception, asyncio.CancelledError):
+                if not dispatch or dispatch.result is None:
+                    return
+                # A fallback may have been blocked after the primary returned.
+                result = dispatch.result
+            if dispatch and (dispatch.result is None or usage_recorded):
                 return
+            timing = "on_time" if dispatch and not dispatch.late else "late"
 
             def audit_late_model_result():
                 with self.ledger.transaction():
-                    audit_usage(result, "late")
-                    if not prepared and not share_lead:
+                    audit_usage(result, timing)
+                    if timing == "late" and not prepared and not share_lead:
                         # The tool arguments or a follow-up reply may contain the
                         # private reason. Do not store either in a late-result audit.
                         adjusted = any(
@@ -1998,6 +2034,8 @@ class Agent:
                 if task not in done or self.clock.now() >= limit:
                     child.cancel("deadline")
                     raise TimeoutError("model deadline")
+            if dispatch and self.clock.now() >= limit:
+                token.cancel("deadline")
             if task not in done:
                 child.cancel("cancelled" if token.cancelled else "deadline")
                 if retry and not token.cancelled:
@@ -2049,6 +2087,8 @@ class Agent:
             for waiter in interrupts:
                 waiter.cancel()
             await asyncio.gather(timer, cancelled, *interrupts, return_exceptions=True)
+            if dispatch and dispatch.pending:
+                await asyncio.shield(dispatch.pending)
 
     @asynccontextmanager
     async def _presence(self, trace, conversation, actor, events):

@@ -12,6 +12,33 @@ from .model_outage import ModelUnreachable
 COOLDOWNS = {"auth_invalid": 1800, "quota_exhausted": 1800, "unavailable": 300}
 
 
+class ImageDispatch:
+    """Last backend actually entered in one logical web-image call."""
+
+    def __init__(self, clock, token, count):
+        self.clock = clock
+        self.token = token
+        self.count = count
+        self.pending = None
+        self.request = self.result = None
+        self.duration_ms = 0
+        self.late = False
+
+    def start(self, route, request):
+        if self.request is None and self.count:
+            self.pending = self.count()
+        self.request = request
+        self.plugin = route.plugin
+        self.fields = route.fields()
+        self.result = None
+        self.started = self.clock.monotonic()
+
+    def returned(self, result, cancel):
+        self.result = result
+        self.duration_ms += round((self.clock.monotonic() - self.started) * 1000)
+        self.late = cancel.cancelled or self.clock.now() >= self.request.budget.deadline
+
+
 @dataclass
 class Call:
     backend: str = "model"
@@ -26,6 +53,7 @@ class Call:
     image_context: object = None
     image_viewer: object = None
     image_owner: object = None
+    dispatch: ImageDispatch | None = None
 
     def fields(self):
         return dict(backend=self.backend, fallback_from=list(self.skipped))
