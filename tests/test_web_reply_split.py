@@ -5,6 +5,7 @@ import asyncio
 import pytest
 
 from clytie.agent.web_sharing import Selection
+from clytie.kernel.delivery import OwnedFinalization
 from clytie.sdk.types import ModelTurn, Receipt, TextPart
 
 from .test_agent import event, finish
@@ -18,6 +19,14 @@ from .test_web_sharing import choose, photos, read_page, run, setup
     [
         "normal",
         "before",
+        "queued_cancel",
+        "queued_deadline",
+        "queued_source",
+        "committed_cancel",
+        "committed_deadline",
+        "plain_committed_cancel",
+        "plain_committed_deadline",
+        "revoke",
         "sending",
         "confirmed",
         "plain",
@@ -42,6 +51,11 @@ async def test_web_reply_split_delivery(tmp_path, monkeypatch, case):
     calls, grants = [], []
     source = None
     cancelling = None
+    plain = case.startswith("plain")
+    queued = case.startswith("queued_")
+    committed = "committed_" in case
+    snapshots = []
+    persist = OwnedFinalization.persist
 
     async def split(cid, phase, value, **kwargs):
         if phase == "after_generation" and value.parts and value.parts[0].text == "one two":
@@ -61,13 +75,28 @@ async def test_web_reply_split_delivery(tmp_path, monkeypatch, case):
         reached.set()
         await resume.wait()
 
+    async def boundary(owner, fn, *args, **kwargs):
+        if (queued or committed) and fn == delivery._begin_attempt and not snapshots:
+            row = a.ledger.get("intent", args[0])
+            if row.get("split") and row["split"]["index"] == 0:
+                if committed:
+                    result = await persist(owner, fn, *args, **kwargs)
+                    row = a.ledger.get("intent", args[0])
+                snapshots.append(
+                    (delivery.group_started(row), row["status"], row["attempts"], list(calls))
+                )
+                await pause()
+                if committed:
+                    return result
+        return await persist(owner, fn, *args, **kwargs)
+
     async def one(key, *args, **kwargs):
         row = a.ledger.get("intent", key)
         if row.get("split"):
             index = row["split"]["index"]
             if (
                 index == 0
-                and case == "before"
+                and case in ("before", "revoke")
                 or index == 1
                 and case
                 in ("confirmed", "source", "deadline", "shutdown", "admission", "group_timeout")
@@ -99,14 +128,16 @@ async def test_web_reply_split_delivery(tmp_path, monkeypatch, case):
         return await send(intent, token)
 
     try:
-        if case == "plain":
+        if plain:
             incoming = event(a)
+            if case.endswith("deadline"):
+                m.turns.append(read_page(3, image_task=True))
             m.turns.append(choose(text="one two"))
-        elif case in ("same", "deadline"):
+        elif case == "same" or case.endswith("deadline"):
             incoming = event(a)
             m.turns.extend([read_page(3, image_task=True), pick])
         else:
-            if case == "source":
+            if case in ("source", "queued_source"):
                 source = LiveSource(a, m)
                 await source.start(monkeypatch, read_page(3, image_task=True))
                 first = source.first
@@ -115,6 +146,7 @@ async def test_web_reply_split_delivery(tmp_path, monkeypatch, case):
                 first = await run(a)
             incoming = event(a, reply_to=first.message.ref)
             m.turns.extend([view, pick])
+        monkeypatch.setattr(OwnedFinalization, "persist", boundary)
         monkeypatch.setattr(Selection, "grant", capture)
         delivery._send_one, a.host.behavior, c.send = one, split, platform
         trace = await a.receive(incoming)
@@ -126,9 +158,11 @@ async def test_web_reply_split_delivery(tmp_path, monkeypatch, case):
                 assert reached.is_set(), calls
             finally:
                 waiter.cancel()
-            if case == "source":
+            if case in ("source", "queued_source"):
                 await source.cancel()
-            elif case == "deadline":
+            elif case == "revoke":
+                a.config["web_image_sharing"] = {}
+            elif case.endswith("deadline"):
                 a.clock.advance(10)
             else:
                 cancelling = asyncio.create_task(
@@ -154,13 +188,31 @@ async def test_web_reply_split_delivery(tmp_path, monkeypatch, case):
         rows = [r for r in a.ledger.intents(trace) if not r["status_reaction"]]
         texts = [r for r in rows if r.get("split")]
         pictures = [r for r in rows if r.get("web_image_sources")]
+        if queued or committed:
+            state, count = ("sending", 1) if committed else ("pending", 0)
+            assert snapshots == [(committed, state, count, [])]
+            assert all(
+                t["attempts"] == count and delivery.group_started(t) == committed for t in texts
+            )
+            attempts = [
+                r
+                for r in a.ledger.rows("attempt")
+                if r["intent_id"] in {t["intent_id"] for t in texts}
+            ]
+            assert [r["receipt"]["status"] for r in attempts] == (
+                ["sent", "sent"] if committed else []
+            )
         assert len(texts) == 2 and len(rows) == 2 + len(pictures)
         assert len(grants) == len(photos(c)) == int(case == "normal")
         assert [r["status"] for r in pictures] == (
-            [] if case == "plain" else ["sent" if case == "normal" else "failed"]
+            [] if plain else ["sent" if case == "normal" else "failed"]
         )
         blocked = {
             "before": "cancelled_before_send",
+            "queued_cancel": "cancelled_before_send",
+            "queued_deadline": "cancelled_before_send",
+            "revoke": "skipped_after_failure",
+            "queued_source": "skipped_after_failure",
             "unknown": "skipped_after_unknown",
             "permanent": "skipped_after_failure",
             "group_timeout": "group_timeout",
@@ -168,10 +220,14 @@ async def test_web_reply_split_delivery(tmp_path, monkeypatch, case):
             "admission": "not_admitted",
         }
         if case in blocked:
-            assert calls == ([] if case == "before" else [0])
+            assert calls == ([] if queued or case in ("before", "revoke") else [0])
             assert texts[1]["error"]["code"] == blocked[case]
             assert texts[0]["status"] == {
                 "before": "failed",
+                "queued_cancel": "failed",
+                "queued_deadline": "failed",
+                "revoke": "failed",
+                "queued_source": "failed",
                 "unknown": "unknown",
                 "permanent": "failed",
             }.get(case, "sent")
@@ -180,9 +236,9 @@ async def test_web_reply_split_delivery(tmp_path, monkeypatch, case):
                 texts[1]["error"]
             )
             assert [r["status"] for r in texts] == ["sent", "sent"]
-        if cancelling and pictures:
+        if (cancelling or case.endswith("deadline")) and pictures:
             assert pictures[0]["error"]["code"] == "cancelled_before_send"
-        if case == "source":
+        if case in ("source", "queued_source"):
             assert not a.ledger.get("record", trace)["cancelled"]
     finally:
         resume.set()

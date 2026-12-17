@@ -202,6 +202,10 @@ class Delivery:
         split = row.get("split")
         return split and (row["trace_id"], split["group_id"]) in self.groups
 
+    @staticmethod
+    def _text_split(intent, web):
+        return intent.split is not None and not web and all(p.type == "text" for p in intent.parts)
+
     def asset_valid(self, intent, channel):
         features = channel.features()
         image_count = image_bytes = 0
@@ -242,7 +246,6 @@ class Delivery:
         finalization,
         receipt_recorded,
         web=False,
-        started=False,
     ):
         admission_pending = self.admission is not None
 
@@ -293,10 +296,9 @@ class Delivery:
                         return self._receipt(intent, "failed", "not_admitted")
             selection = self.web_selections.get(intent.trace_id)
             guarded = selection and intent.intent_id in selection.guarded
-            # A started text split (including retries) owns its delivery token.
-            # Only its first attempt depends on the selection. Images, notices
-            # and standalone cards are separate intents and stay guarded.
-            if guarded and started and not web and all(p.type == "text" for p in intent.parts):
+            # begin_attempt has committed, including for the very first segment.
+            # Ordinary text now has its own budget. Attachments never inherit it.
+            if guarded and self._text_split(intent, web):
                 if self.clock.monotonic() >= cutoff:
                     return self._receipt(intent, "failed", "group_timeout")
                 if not selection.scope.still_admitted():
@@ -318,8 +320,7 @@ class Delivery:
                 if (
                     token.cancelled
                     or self.clock.monotonic() >= cutoff
-                    or not started
-                    and self._record_cancelled(record)
+                    or self._record_cancelled(record)
                 ):
                     return self._receipt(intent, "failed", "cancelled_before_send")
             elif web:
@@ -433,7 +434,7 @@ class Delivery:
                     else "auth_invalid",
                 )
                 return "failed"
-            started = group in self.groups if group else False
+            started = self.group_started(row)
             if (
                 not row["status_reaction"]
                 and not started
@@ -465,8 +466,6 @@ class Delivery:
                     self.ledger.fail_intent, intent_id, "cancelled_before_send"
                 )
                 return "failed"
-            if group and not started:
-                self.groups[group] = (self.clock.monotonic() + self.group_max, CancelToken())
             first = self.clock.monotonic()
             previous = [
                 a
@@ -477,13 +476,25 @@ class Delivery:
                 first -= (
                     self.clock.now() - datetime.fromisoformat(previous[0]["started_at"])
                 ).total_seconds()
-            cutoff, token = self.groups[group] if group else (first + self.window, CancelToken())
             if previous and self.clock.monotonic() >= first + self.window:
                 await finalization.persist(self.ledger.fail_intent, intent_id, row["error"]["code"])
                 return "failed"
-            status, n = await finalization.persist(self._begin_attempt, intent_id, started)
+            web = bool(row.get("web_image_sources"))
+            # Authorize the selection before committing to the text group.
+            # This does not grant access to any image.
+            selection = self.web_selections.get(intent.trace_id)
+            authorized = True
+            if (
+                not started
+                and selection
+                and intent_id in selection.guarded
+                and self._text_split(intent, web)
+            ):
+                authorized = await selection.allow_send(intent, finalization)
+            status, n = await finalization.persist(self._begin_attempt, intent_id, authorized)
             if status is not None:
                 return status
+            cutoff, token = self.groups[group] if group else (first + self.window, CancelToken())
             receipt_recorded = asyncio.Event()
             blocked = self._blocked(intent.channel_id)
             if blocked:
@@ -497,8 +508,7 @@ class Delivery:
                     n,
                     finalization,
                     receipt_recorded,
-                    web=bool(row.get("web_image_sources")),
-                    started=started,
+                    web=web,
                 )
             if receipt.intent_id != intent_id and self.log:
                 self.log.warning("delivery.receipt_mismatch", intent_id=intent_id, attempt=n)
@@ -635,15 +645,35 @@ class Delivery:
             else None
         )
 
-    def _begin_attempt(self, intent_id, started):
+    def _begin_attempt(self, intent_id, authorized):
         row = self.ledger.get("intent", intent_id)
+        started = self.group_started(row)
         if row["status"] in INTENT_TERMINAL:
             return row["status"], None
         if not row["status_reaction"] and not started and self._cancelled(row):
             self.ledger.fail_intent(intent_id, "cancelled_before_send")
             return "failed", None
+        split = row.get("split")
+        if split and not started:
+            selection = self.web_selections.get(row["trace_id"])
+            if selection and intent_id in selection.guarded:
+                # A different source can be cancelled while the first attempt
+                # waits for the storage owner. Check its exact positions again.
+                _, sources = selection.delivery_state(row["trace_id"])
+                if not authorized or any(s.key not in sources for s in selection.slots):
+                    self.ledger.fail_intent(intent_id, "not_admitted")
+                    return "failed", None
+            if self._cancelled(row):
+                self.ledger.fail_intent(intent_id, "cancelled_before_send")
+                return "failed", None
         blocked = self._blocked(row["channel_id"])
         if blocked:
             self.ledger.fail_intent(intent_id, blocked)
             return "failed", None
-        return None, self.ledger.begin_attempt(intent_id)
+        attempt = self.ledger.begin_attempt(intent_id)
+        if split and not started:
+            # Publish on the storage owner after commit, before a later cancel
+            # can observe the attempt or the event loop resumes the sender.
+            group = row["trace_id"], split["group_id"]
+            self.groups[group] = (self.clock.monotonic() + self.group_max, CancelToken())
+        return None, attempt
