@@ -507,11 +507,23 @@ class Selection:
         valid = await finalization.read(self.scope.live, [(s.key, s.asset) for s in self.slots])
         return self.can_share(valid)
 
-    def pin_caption(self, sources, stack):
-        # Storage owner: only the ledger evidence and thread-safe signals.
+    def pin_caption(self, stack):
+        # On the owner, after all writes and before the final commit decision.
+        _, sources = self.delivery_state(self.scope.trace)
         for gate in sorted(self.gates, key=id):
             stack.enter_context(gate.lock)
-        return self.matches(sources)
+        retained = self.scope.agent.config.get("ledger", {}).get("content_retention_days")
+        expires = (
+            min(v.finished for v in self.origins.values()) + timedelta(days=retained)
+            if retained
+            else None
+        )
+        matched = self.matches(sources)
+        return lambda now: (
+            matched
+            and (expires is None or now < expires)
+            and not any(g.retired.is_set() for g in self.gates)
+        )
 
     def delivery_state(self, trace):
         # Snapshot cancellation and the exact source positions together after

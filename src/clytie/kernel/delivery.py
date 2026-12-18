@@ -13,7 +13,7 @@ from clytie.storage.finalization import finalizer_scope, release_finalizer, rese
 
 from .events import background
 from .feed import FeedIntent
-from .ledger import INTENT_TERMINAL
+from .ledger import INTENT_TERMINAL, AttemptRejected
 
 
 class OwnedFinalization:
@@ -382,9 +382,9 @@ class Delivery:
     def _cancelled(self, row):
         return self._record_cancelled(self.ledger.get("record", row["trace_id"]))
 
-    def _record_cancelled(self, r):
+    def _record_cancelled(self, r, *, now=None):
         return r["cancelled"] or bool(
-            r["deadline"] and self.clock.now() >= datetime.fromisoformat(r["deadline"])
+            r["deadline"] and (now or self.clock.now()) >= datetime.fromisoformat(r["deadline"])
         )
 
     async def send_one(self, intent_id, *, finalization=None, allow_retry=True):
@@ -657,24 +657,44 @@ class Delivery:
             self.ledger.fail_intent(intent_id, "cancelled_before_send")
             return "failed", None
         split = row.get("split")
+        blocked = self._blocked(row["channel_id"])
+        if blocked:
+            self.ledger.fail_intent(intent_id, blocked)
+            return "failed", None
         with ExitStack() as commit:
-            if split and not started:
+            first = (
+                split
+                and not started
+                and self._text_split(intent_value(row), row.get("web_image_sources"))
+            )
+
+            def prepare():
+                record = self.ledger.get("record", row["trace_id"])
                 selection = self.web_selections.get(row["trace_id"])
-                if selection and intent_id in selection.guarded:
-                    # A different source can be cancelled while the first attempt
-                    # waits for the storage owner. Check its exact positions again.
-                    _, sources = selection.delivery_state(row["trace_id"])
-                    if not authorized or not selection.pin_caption(sources, commit):
-                        self.ledger.fail_intent(intent_id, "not_admitted")
-                        return "selection_revoked", None
-                if self._cancelled(row):
-                    self.ledger.fail_intent(intent_id, "cancelled_before_send")
-                    return "failed", None
-            blocked = self._blocked(row["channel_id"])
-            if blocked:
-                self.ledger.fail_intent(intent_id, blocked)
-                return "failed", None
-            attempt = self.ledger.begin_attempt(intent_id)
+                caption = selection if selection and intent_id in selection.guarded else None
+                pinned = caption.pin_caption(commit) if caption and authorized else None
+
+                def check():
+                    # No I/O or waits inside the storage owner's commit decision.
+                    now = self.clock.now()
+                    if self._record_cancelled(record, now=now):
+                        raise AttemptRejected("cancelled_before_send")
+                    if reason := self._blocked(row["channel_id"]):
+                        raise AttemptRejected(reason)
+                    if caption and (not pinned or not pinned(now)):
+                        raise AttemptRejected("not_admitted")
+
+                return check
+
+            try:
+                attempt = self.ledger.begin_attempt(
+                    intent_id, prepare_commit=prepare if first else None
+                )
+            except AttemptRejected as exc:
+                commit.close()
+                reason = exc.args[0]
+                self.ledger.fail_intent(intent_id, reason)
+                return ("selection_revoked" if reason == "not_admitted" else "failed"), None
             if split and not started:
                 # Publish on the storage owner after commit, before a later cancel
                 # can observe the attempt or the event loop resumes the sender.

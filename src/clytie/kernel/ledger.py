@@ -84,6 +84,10 @@ HEALTH_SQL = (
 )
 
 
+class AttemptRejected(Exception):
+    """A business veto raised from the last reversible commit check."""
+
+
 class LedgerError(ValueError):
     def __init__(self, code, message):
         self.code = code
@@ -182,14 +186,17 @@ class Ledger:
         return self.clock.now().isoformat()
 
     @contextmanager
-    def transaction(self):
+    def transaction(self, *, prepare_commit=None):
         if self.readonly:
             raise LedgerError("read_only", "ledger is read-only")
         with self.coordination.commit() if self.coordination else nullcontext(), self.db:
             self.db.execute("BEGIN IMMEDIATE")
             self._cancellations.clear()
             yield
-            before_storage_commit()
+            if prepare_commit is None:
+                before_storage_commit()
+            else:
+                before_storage_commit(check=prepare_commit())
             # Order grants against the commit, not its future on the event loop.
             # No lock spans SQLite I/O. An uncertain commit blocks old evidence
             # until another owner read. A rollback before this point does nothing.
@@ -1108,8 +1115,28 @@ class Ledger:
         r["delivery_status"] = status
         self.put("record", trace, r)
 
-    def begin_attempt(self, intent_id):
-        with self.transaction():
+    @contextmanager
+    def _attempt_transaction(self, intent_id, prepare_commit):
+        try:
+            with self.transaction(prepare_commit=prepare_commit):
+                yield
+        except AttemptRejected:
+            # sqlite3.Connection.__exit__ has rolled back. A failed rollback
+            # propagates its own exception. Never turn uncertainty into "unsent".
+            row = self.get("intent", intent_id)
+            if (
+                self.db.in_transaction
+                or row["status"] != "pending"
+                or row["attempts"]
+                or self.get("attempt", encode([intent_id, 1])) is not None
+            ):
+                raise LedgerError(
+                    "attempt_rollback_unknown", "attempt rollback not confirmed"
+                ) from None
+            raise
+
+    def begin_attempt(self, intent_id, *, prepare_commit=None):
+        with self._attempt_transaction(intent_id, prepare_commit):
             intent = self.get("intent", intent_id)
             if intent["status"] not in {"pending", "retry_wait"}:
                 raise ValueError("intent cannot be attempted")

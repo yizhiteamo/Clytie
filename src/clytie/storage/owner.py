@@ -69,14 +69,17 @@ def bind_storage_context(context):
         _context.reset(binding)
 
 
-def before_storage_commit():
+def before_storage_commit(*, check=None):
     command = _command.get()
     decision = _commit_cancel.get()
     token = decision.token if decision is not None else None
     if command is not None:
-        command.begin_commit(token)
-    elif token is not None:
-        token.raise_if_cancelled()
+        command.begin_commit(token, check=check)
+    else:
+        if token is not None:
+            token.raise_if_cancelled()
+        if check is not None:
+            check()
 
 
 @dataclasses.dataclass
@@ -267,7 +270,7 @@ class Command:
             if self.finalizer is None and self._phase != "committing" and self.cancel_token:
                 self.cancel_token.raise_if_cancelled()
 
-    def begin_commit(self, explicit_cancel=None):
+    def begin_commit(self, explicit_cancel=None, *, check=None):
         """由领域事务在提交前调用；取消与提交开始用同一控制锁裁决。"""
         with self.owner._condition:
             if self._cancelled:
@@ -276,6 +279,10 @@ class Command:
                 explicit_cancel.raise_if_cancelled()
             if self.finalizer is None and self._phase != "committing" and self.cancel_token:
                 self.cancel_token.raise_if_cancelled()
+            # A domain condition belongs to this transaction even if a previous
+            # transaction already made cancellation of the command impossible.
+            if check is not None:
+                check()
             self._phase = "committing"
 
     async def result(self):

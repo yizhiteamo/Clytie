@@ -671,3 +671,121 @@ async def test_caption_and_pause_with_backup_coordination(
             assert await a.proactive_pause.unpaused_revision() is not None
     finally:
         await a.host.close()
+
+
+@pytest.mark.parametrize(
+    "point,second,picture,started",
+    [
+        ("pending", 9, True, True),
+        ("pending", 10, True, False),
+        ("pending", 11, True, False),
+        ("pending", 10, False, False),
+        ("written", 10, True, False),
+        ("decided", 10, True, True),
+    ],
+)
+async def test_first_text_commit_deadline(
+    tmp_path, monkeypatch, owned_agent, point, second, picture, started
+):
+    from clytie.kernel.ledger import Ledger
+    from clytie.storage.owner import Command
+
+    from .test_web_sharing import register_web_models
+
+    a, c, m = await setup(
+        tmp_path,
+        monkeypatch,
+        read_page(3, image_task=True),
+        choose(*([1] if picture else []), text="Two words"),
+        tasks={"default_deadline_seconds": 10},
+    )
+    await register_web_models(a, m, tmp_path)
+    delivery = a.kernel.delivery
+    get, put, begin = Ledger.get, Ledger.put, Ledger.begin_attempt
+    commit = Command.begin_commit
+    split = a.host.behavior
+    grant = Selection.grant
+    current = threading.local()
+    calls, grants, observed = [], [], []
+    send = c.send
+
+    async def two(cid, phase, value, **kw):
+        if phase == "after_generation" and value.parts and value.parts[0].text == "Two words":
+            return value.model_copy(
+                update={"form": "split", "parts": [TextPart(text="Two "), TextPart(text="words")]}
+            )
+        return await split(cid, phase, value, **kw)
+
+    def capture(selection, intent, token):
+        grants.append(intent.intent_id)
+        return grant(selection, intent, token)
+
+    async def sent(intent, token):
+        calls.append(intent.split.index if intent.split else intent.parts[0].type)
+        return await send(intent, token)
+
+    def first(db, key, *args, **kw):
+        row = get(db, "intent", key)
+        if row.get("split") and not row["split"]["index"]:
+            # A previous commit in this command must not bypass the attempt check.
+            with db.transaction():
+                db.audit("fixture")
+            current.intent = key
+            if point == "decided":
+                db.clock.advance(9.999)
+        try:
+            return begin(db, key, *args, **kw)
+        finally:
+            current.intent = None
+
+    def advance(db, stage):
+        if point != stage or not getattr(current, "intent", None) or observed:
+            return
+        row = get(db, "intent", current.intent)
+        assert db.db.in_transaction and not delivery.group_started(row)
+        observed.append((row["status"], row["attempts"]))
+        db.clock.advance(0.002 if point == "decided" else second)
+
+    def lookup(db, table, key):
+        row = get(db, table, key)
+        if table == "intent" and key == getattr(current, "intent", None):
+            advance(db, "pending")
+        return row
+
+    def write(db, table, key, row):
+        put(db, table, key, row)
+        if table == "attempt":
+            advance(db, "written")
+
+    def decide(cmd, *args, **kw):
+        commit(cmd, *args, **kw)
+        if getattr(current, "intent", None):
+            advance(a.ledger._resolve(), "decided")
+
+    monkeypatch.setattr(a.host, "behavior", two)
+    monkeypatch.setattr(Selection, "grant", capture)
+    monkeypatch.setattr(c, "send", sent)
+    monkeypatch.setattr(Ledger, "get", lookup)
+    monkeypatch.setattr(Ledger, "put", write)
+    monkeypatch.setattr(Ledger, "begin_attempt", first)
+    monkeypatch.setattr(Command, "begin_commit", decide)
+    try:
+        trace = await a.receive(event(a))
+        await a.drain()
+        rows = await run_sync(a.ledger, a.ledger.intents, trace)
+        texts = [r for r in rows if r.get("split")]
+        attempts = await run_sync(a.ledger, a.ledger.rows, "attempt")
+        assert observed == [("pending", 0) if point == "pending" else ("sending", 1)]
+        assert [(r["attempts"], delivery.group_started(r)) for r in texts] == [
+            (int(started), started)
+        ] * 2
+        assert [
+            t["receipt"]["status"]
+            for t in attempts
+            if t["intent_id"] in {r["intent_id"] for r in texts}
+        ] == ["sent"] * (2 * started)
+        assert calls == [0, 1] * started + ["image"] * (second == 9)
+        assert len(grants) == len(photos(c)) == int(second == 9)
+        assert a.ledger._owner.status()["finalizers"] == 0
+    finally:
+        await a.host.close()
