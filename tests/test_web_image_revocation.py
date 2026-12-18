@@ -450,16 +450,25 @@ async def test_cancel_only_the_affected_record(tmp_path, monkeypatch, owned_agen
         await source.close()
 
 
-@pytest.mark.parametrize("disable", ["never", "before", "after"])
+@pytest.mark.parametrize("disable", ["never", "before", "after", "replace", "replace_two"])
 async def test_split_caption_source_lifetime(tmp_path, monkeypatch, owned_agent, disable):
     """Stop a real source instance on the loop while the storage owner is paused."""
     words = ["Here is ", "the picture!"]
 
     async def select(req, token):
-        pick = choose(req.reply_image_candidates[0].number, text="".join(words))
+        pick = choose(*(p.number for p in req.reply_image_candidates), text="".join(words))
         return ModelTurn(usage={}, **pick)
 
-    a, channel, _ = await setup(tmp_path, monkeypatch, read_page(3), select)
+    from .host_helpers import enable
+    from .test_web_sharing import register_web_models
+
+    replace = disable.startswith("replace")
+    a, channel, model = await setup(
+        tmp_path, monkeypatch, read_page(2 if disable == "replace_two" else 3), select
+    )
+    await register_web_models(a, model, tmp_path)
+    features = channel.features().model_copy(update={"max_images_per_message": 1})
+    channel.features = lambda: features
     delivery = a.kernel.delivery
     behavior, send, grant = a.host.behavior, channel.send, Selection.grant
     begin = delivery._begin_attempt
@@ -510,24 +519,155 @@ async def test_split_caption_source_lifetime(tmp_path, monkeypatch, owned_agent,
             ("sending", 1, True) if disable == "after" else ("pending", 0, False)
         )
         assert a.host.is_active(a.cid, "web-tools")
+        old = a.host.runtimes[a.cid, "web-tools"]
         if disable != "never":
             plan = a.host.plan_disable(a.cid, "web-tools")
             outcome = await a.host.apply(plan.plan_id)
             assert outcome["stopped"] == ["web-tools"]
             assert not a.host.is_active(a.cid, "web-tools")
+            if replace:
+                assert await enable(a.host, "web-tools") is not old
+                assert a.host.manifests["picture-model-0"].data["requires"]["sdk"] == ">=0.43,<1"
         assert not calls and not grants
         release.set()
         await worker
         rows = await run_sync(a.ledger, a.ledger.intents, trace)
         text_rows = [r for r in rows if r.get("split")]
-        expected = [] if disable == "before" else words
+        expected = [] if disable == "before" or replace else words
         assert [p.text for msg in channel.sent for p in msg.parts if p.type == "text"] == expected
         assert [(r["status"], r["attempts"]) for r in text_rows] == (
             [("sent", 1)] * 2 if expected else [("failed", 0)] * 2
         )
         assert calls == ["text"] * len(expected) + ["image"] * int(disable == "never")
         assert len(photos(channel)) == len(grants) == int(disable == "never")
+        if replace:
+            assert sum(bool(r.get("web_image_sources")) for r in rows) == (
+                2 if disable == "replace_two" else 1
+            )
+            model.turns.extend([read_page(3), select])
+            await a.receive(event(a))
+            await a.drain()
+            assert calls == ["text", "text", "image"]
+            assert len(photos(channel)) == len(grants) == 1
     finally:
         release.set()
         await a.drain()
+        await a.host.close()
+
+
+@pytest.mark.parametrize(
+    "order", ["pause", "resume", "both", "committed", "write_failed", "cancel_writer"]
+)
+async def test_caption_and_pause_with_backup_coordination(
+    tmp_path, monkeypatch, owned_agent, order
+):
+    from clytie.agent import proactive_pause
+    from clytie.backup.coordination import companion_coordinator
+
+    from .test_web_sharing import register_web_models
+
+    a, channel, model = await setup(
+        tmp_path,
+        monkeypatch,
+        read_page(3),
+        choose(1, text="Two words"),
+        proactive={"tools": {"read_url": {"daily": 2}}},
+    )
+    await register_web_models(a, model, tmp_path)
+    coord = companion_coordinator(tmp_path, a.cid, a.clock)
+    await run_sync(a.ledger, lambda: setattr(a.ledger._resolve(), "coordination", coord))
+    original = a.host.behavior
+    persist = OwnedFinalization.persist
+    delivery = a.kernel.delivery
+    seen = []
+    grants = []
+    grant = Selection.grant
+
+    async def split(cid, phase, value, **kw):
+        if phase == "after_generation" and value.parts and value.parts[0].text == "Two words":
+            return value.model_copy(
+                update={"form": "split", "parts": [TextPart(text="Two "), TextPart(text="words")]}
+            )
+        return await original(cid, phase, value, **kw)
+
+    def capture(selection, intent, token):
+        grants.append(intent.intent_id)
+        return grant(selection, intent, token)
+
+    async def switch():
+        if order == "write_failed":
+            with monkeypatch.context() as patch:
+
+                def fail(*args, **kwargs):
+                    raise OSError("unavailable")
+
+                patch.setattr(proactive_pause, "atomic_write", fail)
+                with pytest.raises(OSError, match="unavailable"):
+                    await a.proactive_pause.set(True)
+        elif order == "cancel_writer":
+            with monkeypatch.context() as patch:
+                write = a.proactive_pause._set
+                entered, release = asyncio.Event(), threading.Event()
+                loop = asyncio.get_running_loop()
+
+                def wait(*args):
+                    loop.call_soon_threadsafe(entered.set)
+                    assert release.wait(PROCESS_WAIT_TIMEOUT)
+                    return write(*args)
+
+                patch.setattr(a.proactive_pause, "_set", wait)
+                task = asyncio.create_task(a.proactive_pause.set(True))
+                try:
+                    await entered.wait()
+                    task.cancel()
+                finally:
+                    release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            assert (await a.proactive_pause.status())["paused"]
+            await a.proactive_pause.set(False)
+        elif order == "both":
+            plan = a.host.plan_disable(a.cid, "web-tools")
+            stopped, paused = await asyncio.gather(
+                a.host.apply(plan.plan_id), a.proactive_pause.set(True)
+            )
+            assert stopped["stopped"] == ["web-tools"] and paused["paused"]
+        else:
+            assert (await a.proactive_pause.set(True))["paused"]
+            if order == "resume":
+                assert not (await a.proactive_pause.set(False))["paused"]
+
+    async def at_owner(owner, fn, *args, **kwargs):
+        if fn == delivery._begin_attempt and not seen:
+            # Pause outside the shared backup lock, on either side of the owner command.
+            if order == "committed":
+                result = await persist(owner, fn, *args, **kwargs)
+            row = await owner.read(a.ledger.get, "intent", args[0])
+            assert row["split"]["index"] == 0
+            seen.append((row["attempts"], delivery.group_started(row)))
+            await switch()
+            if order == "committed":
+                return result
+        return await persist(owner, fn, *args, **kwargs)
+
+    monkeypatch.setattr(OwnedFinalization, "persist", at_owner)
+    monkeypatch.setattr(a.host, "behavior", split)
+    monkeypatch.setattr(Selection, "grant", capture)
+    try:
+        trace = (
+            await a.submit("owner_private", topic="scenery", reason="fixture", tools=True)
+        ).trace_id
+        await a.drain()
+        rows = await run_sync(a.ledger, a.ledger.intents, trace)
+        started = order == "committed"
+        assert seen == [(int(started), started)]
+        assert [(r["status"], r["attempts"]) for r in rows if r.get("split")] == (
+            [("sent", 1)] * 2 if started else [("failed", 0)] * 2
+        )
+        assert not grants and not photos(channel)
+        assert len(channel.sent) == 2 * int(started)
+        assert a.ledger._owner.status()["finalizers"] == 0
+        if order in ("cancel_writer", "write_failed", "resume"):
+            assert await a.proactive_pause.unpaused_revision() is not None
+    finally:
         await a.host.close()

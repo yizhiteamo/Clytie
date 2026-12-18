@@ -7,7 +7,6 @@ import hashlib
 import inspect
 import json
 import sys
-import threading
 from collections import deque
 from dataclasses import dataclass, field
 from functools import partial
@@ -55,7 +54,7 @@ from .migration import MigrationMixin
 from .processes import ProcessPool
 from .registry import assemble, transcriber_options, validate_result
 from .snapshots import UpgradeSnapshots, atomic_write, canonical, contained, identifier
-from .support import FileStorage, HostLog, finish_cleanup, json_copy, timed
+from .support import CaptionCommits, FileStorage, HostLog, finish_cleanup, json_copy, timed
 
 CORE_MODULES = frozenset(
     {
@@ -115,25 +114,6 @@ class HostPlan:
         )
 
 
-class _CaptionCommits:
-    """One source instance's lifetime, shared with the storage owner."""
-
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.retired = threading.Event()
-
-    async def retire(self):
-        # Revoke queued captions immediately. Only a registration already
-        # inside the commit can delay shutdown, never a platform call.
-        self.retired.set()
-        if self.lock.locked():
-            await asyncio.to_thread(self._drain)
-
-    def _drain(self):
-        with self.lock:
-            pass
-
-
 @dataclass
 class Runtime:
     companion_id: str
@@ -158,7 +138,7 @@ class Runtime:
     owned_websocket: object = None
     processes: ProcessPool = field(default_factory=ProcessPool)
     granted_permissions: frozenset[str] = frozenset()
-    caption_commits: _CaptionCommits = field(default_factory=_CaptionCommits)
+    caption_commits: CaptionCommits = field(default_factory=CaptionCommits)
 
 
 class PluginHost(MigrationMixin):

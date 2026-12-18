@@ -2606,11 +2606,8 @@ class Agent:
                 if not snapshot.sharing:
                     text = ""
                 else:
-                    selection = Selection(
-                        snapshot.sharing,
-                        [snapshot.sharing.offered.get(n) for n in turn.reply_images],
-                    )
-                    if not await selection.valid(self.kernel.finalizations[trace]):
+                    selection = Selection.from_reply(snapshot.sharing, turn.reply_images)
+                    if not selection or not await selection.valid(self.kernel.finalizations[trace]):
                         selection = None
                         text = ""
             intents = await self.outgoing(

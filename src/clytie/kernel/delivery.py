@@ -492,6 +492,9 @@ class Delivery:
             ):
                 authorized = await selection.allow_send(intent, finalization)
             status, n = await finalization.persist(self._begin_attempt, intent_id, authorized)
+            if status == "selection_revoked":
+                selection.failed = True
+                return "failed"
             if status is not None:
                 return status
             cutoff, token = self.groups[group] if group else (first + self.window, CancelToken())
@@ -663,7 +666,7 @@ class Delivery:
                     _, sources = selection.delivery_state(row["trace_id"])
                     if not authorized or not selection.pin_caption(sources, commit):
                         self.ledger.fail_intent(intent_id, "not_admitted")
-                        return "failed", None
+                        return "selection_revoked", None
                 if self._cancelled(row):
                     self.ledger.fail_intent(intent_id, "cancelled_before_send")
                     return "failed", None

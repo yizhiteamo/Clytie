@@ -3,11 +3,31 @@
 import asyncio
 import json
 import logging
+import threading
 from pathlib import Path
 
 from clytie.sdk.immutable import thaw
 
 from .snapshots import atomic_write, contained
+
+
+class CaptionCommits:
+    """One source instance or unpaused interval, shared with the storage owner."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.retired = threading.Event()
+
+    async def retire(self):
+        # Revoke queued captions immediately. Only a registration already
+        # inside the commit can delay shutdown, never a platform call.
+        self.retired.set()
+        if self.lock.locked():
+            await asyncio.to_thread(self._drain)
+
+    def _drain(self):
+        with self.lock:
+            pass
 
 
 def json_copy(value):

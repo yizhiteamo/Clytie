@@ -10,7 +10,7 @@ from clytie.backup.coordination import companion_coordinator
 from clytie.backup.old_instances import startup_gate
 from clytie.plugin_host.locking import file_lock
 from clytie.plugin_host.snapshots import atomic_read, atomic_write, canonical, contained, identifier
-from clytie.plugin_host.support import finish_cleanup
+from clytie.plugin_host.support import CaptionCommits, finish_cleanup
 
 
 class ProactivePause:
@@ -18,7 +18,7 @@ class ProactivePause:
         self.home, self.cid, self.clock = Path(home), identifier(cid), clock
         self.base = self.home / "companions" / self.cid
         self._writes = asyncio.Lock()
-        self._pause_revision = 0
+        self._pause_revision = CaptionCommits()
 
     def _read(self, path):
         try:
@@ -48,7 +48,11 @@ class ProactivePause:
         return None
 
     def still_unpaused(self, revision):
-        return not self._writes.locked() and revision == self._pause_revision
+        return (
+            not self._writes.locked()
+            and revision is self._pause_revision
+            and not revision.retired.is_set()
+        )
 
     def _set(self, paused, stopped):
         with ExitStack() as guards:
@@ -73,13 +77,18 @@ class ProactivePause:
         # new grants before dispatching the file write, through cancellation
         # cleanup. An uncertain write also requires fresh evidence from disk.
         async with self._writes:
+
+            async def write():
+                # Never wait for a caption commit while holding backup coordination.
+                if paused:
+                    await self._pause_revision.retire()
+                return await asyncio.to_thread(self._set, paused, stopped)
+
             try:
-                value, cancelled = await finish_cleanup(
-                    asyncio.to_thread(self._set, paused, stopped)
-                )
+                value, cancelled = await finish_cleanup(write())
             finally:
                 if paused:
-                    self._pause_revision += 1
+                    self._pause_revision = CaptionCommits()
         if cancelled:
             raise asyncio.CancelledError
         return value

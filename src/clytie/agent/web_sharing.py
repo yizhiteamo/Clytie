@@ -9,6 +9,7 @@ from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 from clytie.abilities import RoleAccess, scope_allows_role, tool_access
 from clytie.kernel.ledger import WebImageReads
 from clytie.plugin_host.registry import requires_sdk_at_least
+from clytie.plugin_host.support import CaptionCommits
 from clytie.sdk.types import AssetRef, ReplyImageCandidate, TextPart
 
 from .delivery_parts import asset_part_groups
@@ -143,7 +144,7 @@ class Sharing:
     backend: str | None = None
     trace: str | None = None
     reads: WebImageReads = field(default_factory=WebImageReads)
-    pause_revision: int | None = None
+    pause_revision: CaptionCommits | None = None
 
     def supported(self, key):
         entries = self.agent.routing.chains["model"]
@@ -252,9 +253,12 @@ class Sharing:
 
     async def admitted(self):
         if self.proactive:
-            self.pause_revision = await self.agent.proactive_pause.unpaused_revision()
-            if self.pause_revision is None:
+            revision = await self.agent.proactive_pause.unpaused_revision()
+            if revision is None or (
+                self.pause_revision is not None and revision is not self.pause_revision
+            ):
                 return False
+            self.pause_revision = revision
         return not await self.agent.admission.checked_reason(self.conversation, self.actor)
 
     def still_admitted(self):
@@ -376,7 +380,10 @@ class Sharing:
         if not checked:
             return request
         valid = await finalization.read(self.readable, checked)
-        sources = self.sources() if snapshot.sharing else set()
+        sources = {
+            provider: self.agent.host.runtimes[self.agent.cid, provider[0]].caption_commits
+            for provider in (self.sources() if snapshot.sharing else ())
+        }
         eligible = {s.key for s in checked if s.web_host and sources and self.fits(s.asset)}
         if not self.still_admitted():
             return None
@@ -404,13 +411,14 @@ class Sharing:
                             slot.web_host
                             and source.link
                             and source.provider in sources
+                            and not sources[source.provider].retired.is_set()
                             and n not in self.offered
                             and slot.key in eligible
                         ):
                             candidates.append(
                                 ReplyImageCandidate(number=n, image_index=position + 1)
                             )
-                            self.offered[n] = slot
+                            self.offered[n] = (slot, source, sources[source.provider])
                     position += 1
                 parts.append(part)
             messages.append(
@@ -427,12 +435,38 @@ class Sharing:
 class Selection:
     scope: Sharing
     slots: list
+    origins: dict
+    gates: frozenset
     sources: dict = field(default_factory=dict)
     notice: str | None = None
     card: str | None = None
     guarded: set = field(default_factory=set)
     failed: bool = False
-    _caption_sources: dict = field(default_factory=dict, init=False)
+
+    @classmethod
+    def from_reply(cls, scope, numbers):
+        if any(n not in scope.offered for n in numbers):
+            return None
+        picks = [scope.offered[n] for n in numbers]
+        gates = {gate for _, _, gate in picks}
+        if scope.proactive:
+            if scope.pause_revision is None:
+                return None
+            gates.add(scope.pause_revision)
+        return cls(
+            scope,
+            [s for s, _, _ in picks],
+            origins={s.key: origin for s, origin, _ in picks},
+            gates=frozenset(gates),
+        )
+
+    def matches(self, sources):
+        # Only evidence from this exact request can authorize its remaining intents.
+        return (
+            not self.failed
+            and all(sources.get(k) == v for k, v in self.origins.items())
+            and not any(g.retired.is_set() for g in self.gates)
+        )
 
     def grant(self, intent, token):
         from clytie.assets.store import web_image_access
@@ -455,7 +489,7 @@ class Selection:
             store.verify_resolved(resolved)
         return True
 
-    async def valid(self, finalization, *, caption=False):
+    async def valid(self, finalization):
         if (
             self.failed
             or not self.slots
@@ -471,29 +505,13 @@ class Selection:
         except (OSError, ValueError, KeyError):
             return False
         valid = await finalization.read(self.scope.live, [(s.key, s.asset) for s in self.slots])
-        if not self.can_share(valid):
-            return False
-        if caption:
-            # Resolve the authorized providers on the loop. A replacement
-            # runtime must not revive an earlier, queued authorization.
-            a = self.scope.agent
-            self._caption_sources = {
-                source.provider: a.host.runtimes[a.cid, source.provider[0]].caption_commits
-                for source in valid.values()
-            }
-        return True
+        return self.can_share(valid)
 
     def pin_caption(self, sources, stack):
         # Storage owner: only the ledger evidence and thread-safe signals.
-        if any(
-            s.key not in sources or sources[s.key].provider not in self._caption_sources
-            for s in self.slots
-        ):
-            return False
-        gates = set(self._caption_sources.values())
-        for gate in sorted(gates, key=id):
+        for gate in sorted(self.gates, key=id):
             stack.enter_context(gate.lock)
-        return not any(gate.retired.is_set() for gate in gates)
+        return self.matches(sources)
 
     def delivery_state(self, trace):
         # Snapshot cancellation and the exact source positions together after
@@ -502,7 +520,12 @@ class Selection:
         return record, self.scope.live([(s.key, s.asset) for s in self.slots])
 
     def can_share(self, valid):
-        allowed = self.scope.sources()
+        a = self.scope.agent
+        allowed = {
+            p
+            for p in self.scope.sources()
+            if a.host.runtimes[a.cid, p[0]].caption_commits in self.gates
+        }
         return (
             all(
                 s.key in valid and valid[s.key].provider in allowed and self.scope.fits(s.asset)
@@ -514,7 +537,7 @@ class Selection:
 
     def current(self, valid):
         return (
-            not self.failed
+            self.matches(valid)
             and self.scope.current_request()
             and all(valid[s.key].current(self.scope, s) for s in self.slots)
         )
@@ -556,7 +579,7 @@ class Selection:
             row = await finalization.read(self.scope.agent.ledger.get, "intent", self.notice)
             if not row or row["status"] != "sent":
                 return False
-        if not await self.valid(finalization, caption=intent.split is not None):
+        if not await self.valid(finalization):
             self.failed = True
             return False
         return True

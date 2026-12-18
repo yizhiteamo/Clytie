@@ -2552,3 +2552,33 @@ async def test_web_v3_access_before_any_grant(tmp_path, monkeypatch, source, cha
             assert f"图片 #{selected[0]} 没能加载" in context_text(m.requests[-1])
     finally:
         await finish(a)
+
+
+async def register_web_models(agent, script, home, count=1):
+    """Give scripted models persistent manifests so a real plugin refresh keeps image support."""
+    from clytie.agent.routing import Routing
+
+    from .host_helpers import enable
+    from .test_model_routing import manifest
+
+    configs = []
+    for i in range(count):
+        pid = f"picture-model-{i}"
+        manifest(home, pid, requires={"sdk": ">=0.43,<1"})
+        unit = dict(role="model", config=dict(variant="pictures", shared="test"))
+        if i:
+            unit["account"] = f"model:{i + 1}"
+        configs.append(dict(plugin=pid, config={}))
+        agent.host.unit_configs[agent.cid, pid] = [unit]
+        await enable(agent.host, pid)
+    agent.config["model"] = dict(**configs[0], fallbacks=configs[1:])
+    regs = {r.key: r for r in agent.host.registrations(agent.cid, "model")}
+    agent.model_registration = regs["model"]
+    agent.model = agent.model_registration.implementation
+    agent.model.generate = script.generate
+    for reg in regs.values():
+        reg.implementation.features = lambda: agent.features
+    agent.routing = Routing(agent)
+    agent.routing.configure()
+    assert not agent.routing.disabled
+    return [regs[f"model:{i + 1}"].implementation for i in range(1, count)]
