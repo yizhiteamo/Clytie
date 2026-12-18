@@ -19,7 +19,8 @@ class BackendStopped(Exception):
 class ImageDispatch:
     """Last backend actually entered in one logical web-image call."""
 
-    def __init__(self, clock, token, count):
+    def __init__(self, clock, token, count, record_deadline):
+        self.record_deadline = record_deadline
         self.clock = clock
         self.token = token
         self.count = count
@@ -27,6 +28,17 @@ class ImageDispatch:
         self.request = self.result = None
         self.duration_ms = 0
         self.late = False
+
+    def expired(self, child, limit):
+        # Only a deadline from the record can cancel the whole task. The
+        # request budget is also used by ordinary conversations and retries.
+        now = self.clock.now()
+        if self.record_deadline is not None and now >= self.record_deadline:
+            self.token.cancel("deadline")
+        if now >= limit:
+            child.cancel("deadline")
+            return True
+        return False
 
     def start(self, route, request):
         if self.request is None and self.count:

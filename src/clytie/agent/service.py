@@ -619,16 +619,20 @@ class Agent:
         admitted = await viewer.admitted()
         evidence = await viewer.prepare_images(snapshot, route.image_owner) if admitted else None
 
+        limit = request.budget.deadline
+
         def check(*, final=False):
-            expired = self.clock.now() >= request.budget.deadline
+            expired = dispatch.expired(child, limit)
+            dispatch.token.raise_if_cancelled()
+            if expired:
+                raise TimeoutError("model deadline")
             if (
                 child.cancelled
-                or expired
                 or not admitted
                 or not viewer.current_request()
                 or (not final and not viewer.still_admitted())
             ):
-                dispatch.token.cancel(child.reason or ("deadline" if expired else "cancelled"))
+                dispatch.token.cancel(child.reason or "cancelled")
                 raise asyncio.CancelledError
 
         def available():
@@ -679,9 +683,7 @@ class Agent:
                             pid,
                             self._model_images(submitted),
                             appearance=self._appearance_assets(),
-                            active=lambda: (
-                                not child.cancelled and self.clock.now() < request.budget.deadline
-                            ),
+                            active=lambda: not child.cancelled and self.clock.now() < limit,
                         )
                     )
                 route.selecting = bool(submitted.reply_image_candidates)
@@ -1821,9 +1823,10 @@ class Agent:
         limit = deadline or self.clock.now() + timedelta(
             seconds=self.config.get("agent", {}).get("model_call_seconds", 120)
         )
+        record_deadline = None
         if record and record["deadline"]:
-            deadline = datetime.fromisoformat(record["deadline"])
-            limit = min(limit, deadline) if rewrite else deadline
+            record_deadline = datetime.fromisoformat(record["deadline"])
+            limit = min(limit, record_deadline) if rewrite else record_deadline
 
         def record_model_call(retry=None, dispatched=False):
             with self.ledger.transaction():
@@ -1913,7 +1916,9 @@ class Agent:
                         background(finalization.persist(record_model_call, retry, True))
                     )
 
-                route.dispatch = ImageDispatch(self.clock, token, None if prepared else count)
+                route.dispatch = ImageDispatch(
+                    self.clock, token, None if prepared else count, record_deadline
+                )
             elif not prepared and not share_lead:
                 if not await finalization.persist(record_model_call, retry):
                     token.raise_if_cancelled()
@@ -2032,7 +2037,6 @@ class Agent:
         usage_recorded = False
 
         def audit_usage(result, timing):
-            nonlocal usage_recorded
             if usage_recorded or (dispatch and dispatch.result is None):
                 return
             if dispatch:
@@ -2060,7 +2064,6 @@ class Agent:
                 finish=result.finish,
                 timing=timing,
             )
-            usage_recorded = True
 
         async def late():
             try:
@@ -2070,8 +2073,10 @@ class Agent:
                     return
                 # A fallback may have been blocked after the primary returned.
                 result = dispatch.result
-            if dispatch and (dispatch.result is None or usage_recorded):
-                return
+            if dispatch:
+                if dispatch.result is None or usage_recorded:
+                    return
+                result = dispatch.result
             timing = "on_time" if dispatch and not dispatch.late else "late"
 
             def audit_late_model_result():
@@ -2113,10 +2118,9 @@ class Agent:
                 if task not in done or self.clock.now() >= limit:
                     child.cancel("deadline")
                     raise TimeoutError("model deadline")
-            if dispatch and self.clock.now() >= limit:
-                token.cancel("deadline")
+            expired = dispatch and dispatch.expired(child, limit)
             if task not in done:
-                child.cancel("cancelled" if token.cancelled else "deadline")
+                child.cancel(token.reason or "deadline")
                 if retry and not token.cancelled:
                     raise TimeoutError("model deadline")
                 grace = asyncio.create_task(self.clock.sleep(self.kernel.grace))
@@ -2133,22 +2137,23 @@ class Agent:
                 if token.cancelled:
                     raise asyncio.CancelledError
                 raise TimeoutError("model deadline")
+            # A cooperative cancelled result after the single-call timer fired
+            # is a late response, not a model-initiated cancellation.
+            if expired or (retry and self.clock.now() >= limit) or token.cancelled:
+                finalization.track(self.track(late()))
+                watched = True
+                if token.cancelled:
+                    raise asyncio.CancelledError
+                raise TimeoutError("model deadline")
             result = task.result()
             result_observed = True
-            if retry and self.clock.now() >= limit and not token.cancelled:
-                finalization.track(self.track(late()))
-                watched = True
-                raise TimeoutError("model deadline")
-            if token.cancelled:
-                finalization.track(self.track(late()))
-                watched = True
-                raise asyncio.CancelledError
 
             def audit_on_time_model_result():
                 with self.ledger.transaction():
                     audit_usage(result, "on_time")
 
             await finalization.persist(audit_on_time_model_result)
+            usage_recorded = True
             if token.cancelled:
                 finalization.track(self.track(late()))
                 watched = True

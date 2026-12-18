@@ -449,3 +449,150 @@ async def test_model_grant_is_per_execution_and_revoked_in_children(tmp_path, mo
         assert not c.sent
     finally:
         await finish(a)
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("direct", 2),
+        ("retry", 3),
+        ("plain", 2),
+        ("disabled", 2),
+        ("provenance", 1),
+        ("cooperative", 2),
+        ("fallback", 2),
+        ("storage", 2),
+    ],
+)
+async def test_chat_call_budget_without_task_deadline(tmp_path, monkeypatch, mode, expected):
+    import asyncio
+
+    from .test_web_sharing import register_web_models
+
+    retry = mode in {"retry", "plain"}
+    a, c, m = await setup(
+        tmp_path,
+        monkeypatch,
+        enabled=mode != "disabled",
+        agent={"model_call_seconds": 10},
+        model_outage={"retry_backoff_seconds": [1] if retry else []},
+    )
+    spare = None
+    if mode == "fallback":
+        (spare,) = await register_web_models(a, m, tmp_path, 2)
+    read, persist, access = (
+        OwnedFinalization.read,
+        OwnedFinalization.persist,
+        store.model_image_access,
+    )
+    ready, backoff = asyncio.Event(), asyncio.Event()
+    tokens = []
+    parents = []
+    grants = []
+    prefixes = []
+    prepared = []
+
+    async def fail(request, cancel):
+        backoff.set()
+        return ModelTurn(
+            finish="error",
+            usage={"input_tokens": 14, "output_tokens": 4},
+            error={"code": "transient", "message": ""},
+        )
+
+    async def wait(request, cancel):
+        tokens.append(cancel)
+        if mode == "storage":
+            a.clock.advance(1)
+            return ModelTurn(usage={"output_tokens": 5}, **choose(text="fixture"))
+        if mode == "cooperative":
+            a.clock.advance(10)
+        else:
+            ready.set()
+            await cancel.wait()
+        return ModelTurn(finish="cancelled", usage={"input_tokens": 6})
+
+    async def lookup(owner, fn, *args, **kwargs):
+        answer = await read(owner, fn, *args, **kwargs)
+        if getattr(fn, "__func__", None) is Sharing.readable:
+            prepared.append(answer)
+            if mode == "provenance" or mode == "fallback" and len(prepared) == 2:
+                a.clock.advance(10)
+        return answer
+
+    async def store_late(owner, fn, *args, **kw):
+        if (
+            mode == "storage"
+            and getattr(fn, "__name__", None) == "audit_on_time_model_result"
+            and tokens
+        ):
+            a.clock.advance(11)
+        return await persist(owner, fn, *args, **kw)
+
+    def capture(cid, pid, refs, **kw):
+        if refs:
+            grants.append(pid)
+        return access(cid, pid, refs, **kw)
+
+    call = a._model_attempt
+
+    async def track(request, conversation, token, *args, **kw):
+        parents.append(token)
+        return await call(request, conversation, token, *args, **kw)
+
+    monkeypatch.setattr(a, "_model_attempt", track)
+    monkeypatch.setattr(a.prefix_trace, "record", lambda *args: prefixes.append(args[-1]))
+    monkeypatch.setattr(OwnedFinalization, "read", lookup)
+    monkeypatch.setattr(OwnedFinalization, "persist", store_late)
+    monkeypatch.setattr(store, "model_image_access", capture)
+    if mode != "plain":
+        m.turns.append(read_page(3))
+    if retry or spare:
+        m.turns.append(fail)
+    if not spare:
+        m.turns.append(wait)
+    try:
+        trace = await a.receive(event(a))
+        if retry:
+            await backoff.wait()
+            await a.clock.drain(100)
+            a.clock.advance(1)
+        if mode in {"direct", "retry", "plain", "disabled"}:
+            await ready.wait()
+            a.clock.advance(9 if retry else 10)
+        await a.drain()
+        row = a.ledger.get("record", trace)
+        assert not row["cancelled"] and row["deadline"] is None
+        assert all(not token.cancelled for token in parents)
+        assert len(c.sent) == 1 and not a.model_outage.status()
+        assert len(m.requests) == row["model_calls"] == len(prefixes) == expected
+        assert len(a.ledger.rows("invocation")) == int(mode != "plain")
+        assert len(grants) == (0 if mode == "plain" else expected - 1)
+        audit = a.ledger.rows("audit")
+        assert sum(e["kind"] == "model.retry" for e in audit) == int(retry)
+        usage = [e for e in audit if e["kind"] == "model.usage"]
+        if mode == "storage":
+            assert row["exec_status"] == "ok"
+            assert len(usage) == 2
+            assert (usage[-1]["timing"], usage[-1]["duration_ms"], usage[-1]["output_tokens"]) == (
+                "on_time",
+                1000,
+                5,
+            )
+        else:
+            assert (row["exec_status"], row["error"]["code"]) == ("error", "model_error")
+            if mode == "fallback":
+                assert not spare.requests and len(usage) == 2
+                assert (
+                    usage[-1]["timing"],
+                    usage[-1]["input_tokens"],
+                    usage[-1]["duration_ms"],
+                ) == ("on_time", 14, 0)
+            if mode == "provenance":
+                assert not tokens and len(usage) == 1
+            if mode in {"direct", "disabled", "cooperative"}:
+                assert tokens[0].reason == "deadline"
+                assert [u["timing"] for u in usage] == ["on_time", "late"]
+                assert sum(r["kind"] == "model.late_result" for r in audit) == 1
+    finally:
+        await finish(a)
