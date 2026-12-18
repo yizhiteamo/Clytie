@@ -16,7 +16,7 @@ from clytie.sdk.types import BusEvent, Denial, Invocation, TaskSummary, ToolResu
 from .delivery import Delivery, OwnedFinalization
 from .events import EventBus, background
 from .feed import feed_conversation
-from .ledger import EXEC_TERMINAL, dump
+from .ledger import EXEC_TERMINAL, ImageSealCancellation, dump
 from .projection import capability_origin, visible
 from .query import record_timings
 from .queue import ConversationQueue, TaskSlots
@@ -32,6 +32,10 @@ def record_scope(trace):
         yield
     finally:
         _current_trace.reset(token)
+
+
+class ImageSealFailure(RuntimeError):
+    """The image task's terminal write must not be retried as a failed reply."""
 
 
 class Kernel:
@@ -668,17 +672,28 @@ class Kernel:
     ):
         if any(i.kind == "react" and i.intent_id not in self._reaction_exceptions for i in intents):
             raise ValueError("record cannot react without a declared exception")
-        await self.persist(
-            trace,
-            self.ledger.seal,
-            trace,
-            status,
-            intents,
-            error,
-            web_sources=web_sources,
-            web_guarded=web_guarded,
-        )
-        await self.complete(trace)
+        image_task = trace in self.image_tasks
+        token = self.tokens[trace] if image_task and status == "ok" else None
+        try:
+            outcome = await self.persist(
+                trace,
+                self.ledger.seal,
+                trace,
+                status,
+                intents,
+                error,
+                web_sources=web_sources,
+                web_guarded=web_guarded,
+                image_token=token,
+            )
+            if isinstance(outcome, ImageSealCancellation):
+                # Cancellation is durable now. Only touch asyncio on this loop.
+                token.cancel(outcome.value)
+            await self.complete(trace)
+        except Exception as exc:
+            if not image_task:
+                raise
+            raise ImageSealFailure("image task finalization failed") from exc
 
     async def _sent(self, intent, receipt):
         self.emit(

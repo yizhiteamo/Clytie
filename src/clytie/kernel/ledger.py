@@ -5,6 +5,7 @@ import sqlite3
 from collections import deque
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, time, timedelta, timezone
+from enum import Enum
 from threading import Lock
 from uuid import uuid4
 from weakref import WeakSet
@@ -82,6 +83,15 @@ HEALTH_SQL = (
     "json_extract(data,'$.receipt.platform_message_id')) "
     "WHERE json_extract(data,'$.receipt.status')='sent'",
 )
+
+
+class ImageSealCancellation(Enum):
+    CANCELLED = "cancelled"
+    DEADLINE = "deadline"
+
+
+class _RejectImageSeal(Exception):
+    """Abort this transaction only. The command still owns cancellation."""
 
 
 class AttemptRejected(Exception):
@@ -1065,33 +1075,91 @@ class Ledger:
             and photos[index] == dump(asset)
         )
 
-    def seal(self, trace, status, intents=(), error=None, *, web_sources=None, web_guarded=()):
+    def _end_execution(self, record, status, error):
+        if status == "cancelled":
+            record["cancelled"] = True
+        record.update(exec_status=status, finished_at=self.now(), error=error)
+        trace = record["trace_id"]
+        self.put("record", trace, record)
+        self._aggregate(trace)
+
+    def seal(
+        self,
+        trace,
+        status,
+        intents=(),
+        error=None,
+        *,
+        web_sources=None,
+        web_guarded=(),
+        image_token=None,
+    ):
         if status not in EXEC_TERMINAL:
             raise ValueError("execution must end in terminal state")
-        with self.transaction():
-            r = self.get("record", trace)
-            if r["exec_status"] in EXEC_TERMINAL:
-                self.audit("late_execution", trace_id=trace, status=status)
-                return False
-            if status == "cancelled":
-                r["cancelled"] = True
-            if not r["cancelled"]:
-                if web_sources:
-                    # Retention may have run between the agent's read and this transaction.
-                    # Never register a claim without its pictures. Keep other products.
-                    if not self._valid_web_sources(r, intents, web_sources):
-                        if not web_guarded:
-                            raise ValueError("invalid web image source")
-                        intents = [
-                            i
-                            for i in intents
-                            if i.intent_id not in web_guarded and i.intent_id not in web_sources
-                        ]
-                self._register(r, intents, web_sources=web_sources)
-            r.update(exec_status=status, finished_at=self.now(), error=error)
-            self.put("record", trace, r)
-            self._aggregate(trace)
-        return True
+        original = None
+        registered = ()
+
+        def prepare():
+            if original is None:
+                return None
+            deadline = datetime.fromisoformat(original["deadline"])
+
+            def decide():
+                # Sample live state under the owner's commit lock. No SQL here.
+                now = self.clock.now()
+                if original["cancelled"] or image_token.cancelled:
+                    raise _RejectImageSeal(ImageSealCancellation.CANCELLED)
+                if now >= deadline:
+                    raise _RejectImageSeal(ImageSealCancellation.DEADLINE)
+
+            return decide
+
+        try:
+            with self.transaction(prepare_commit=prepare if image_token is not None else None):
+                r = self.get("record", trace)
+                if r["exec_status"] in EXEC_TERMINAL:
+                    self.audit("late_execution", trace_id=trace, status=status)
+                    return False
+                if (
+                    image_token is not None
+                    and status == "ok"
+                    and r["kind"] == "task"
+                    and r.get("slot_acquired_at")
+                    and r["deadline"]
+                ):
+                    original = r.copy()
+                if status != "cancelled" and not r["cancelled"]:
+                    if web_sources:
+                        # Retention may have run between the agent's read and this transaction.
+                        # Never register a claim without its pictures. Keep other products.
+                        if not self._valid_web_sources(r, intents, web_sources):
+                            if not web_guarded:
+                                raise ValueError("invalid web image source")
+                            intents = [
+                                i
+                                for i in intents
+                                if i.intent_id not in web_guarded and i.intent_id not in web_sources
+                            ]
+                    self._register(r, intents, web_sources=web_sources)
+                    if original is not None:
+                        registered = tuple(i.intent_id for i in intents)
+                self._end_execution(r, status, error)
+            return True
+        except _RejectImageSeal as rejection:
+            # SQLite rollback errors propagate. Source associations are embedded
+            # in the new intent rows. Never undo receipts from earlier commits.
+            if self.db.in_transaction:
+                raise LedgerError("seal_rollback_unknown", "seal still in transaction") from None
+            with self.transaction():
+                restored = self.get("record", trace)
+                if restored != original or any(
+                    self.get("intent", key) is not None for key in registered
+                ):
+                    raise LedgerError(
+                        "seal_rollback_unknown", "seal rollback not confirmed"
+                    ) from None
+                self._end_execution(restored, "cancelled", {"code": "cancelled", "message": ""})
+            return rejection.args[0]
 
     def intents(self, trace):
         return [r for r in self.rows("intent") if r["trace_id"] == trace]

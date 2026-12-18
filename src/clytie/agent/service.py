@@ -25,7 +25,7 @@ from clytie.kernel.delivery import OwnedFinalization
 from clytie.kernel.events import background
 from clytie.kernel.feed import feed_conversation
 from clytie.kernel.ledger import EXEC_TERMINAL
-from clytie.kernel.service import record_scope
+from clytie.kernel.service import ImageSealFailure, record_scope
 from clytie.kernel.task_card import render_task_card
 from clytie.memory.context import MEMORY_TOOLS
 from clytie.plugin_host.invocations import Frame
@@ -1166,6 +1166,12 @@ class Agent:
     async def _settle_record(self, trace, finalization, future, *, batch=None):
         try:
             await asyncio.shield(future)
+        except ImageSealFailure as exc:
+            # An unknown write keeps its finalizer. Never guess a second terminal state.
+            self.log.error(
+                "agent.seal_failed", trace_id=trace, error_type=type(exc.__cause__).__name__
+            )
+            raise
         except asyncio.CancelledError:
             await self.kernel.seal(trace, "cancelled", error={"code": "cancelled", "message": ""})
         except Exception as exc:
@@ -1951,6 +1957,21 @@ class Agent:
                 retry_delay=next(delays, None),
             )
             turn = await attempt(route, retry)
+            # Usage and call accounting can outlive an on-time model result.
+            # Stop before doing more work, preserving actual errors and cancellation.
+            if (
+                trace in self.kernel.image_tasks
+                and record_deadline is not None
+                and (
+                    turn.finish in ("stop", "tool_calls")
+                    or (can_retry and route.should_retry and turn.finish != "cancelled")
+                )
+                and self.clock.now() >= record_deadline
+            ):
+                token.raise_if_cancelled()
+                current = await finalization.read(self.ledger.get, "record", trace)
+                token.cancel("cancelled" if current["cancelled"] else "deadline")
+                token.raise_if_cancelled()
             cursor.index = route.index
             if (
                 not can_retry
@@ -2733,6 +2754,8 @@ class Agent:
                 intents,
                 selection=selection if selection and selection.sources else None,
             )
+        except ImageSealFailure:
+            raise
         except asyncio.CancelledError:
             if not token.cancelled:
                 raise
