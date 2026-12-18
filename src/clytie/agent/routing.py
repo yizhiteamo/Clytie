@@ -28,14 +28,27 @@ class ImageDispatch:
         self.request = self.result = None
         self.duration_ms = 0
         self.late = False
+        self.routed = False
 
-    def expired(self, child, limit):
+    @property
+    def timely_reply(self):
+        # An error is provisional until routing has finished. Never extend
+        # the time available to prepare or dispatch another backend.
+        return (
+            self.result is not None
+            and not self.late
+            and (self.result.finish != "error" or self.routed)
+        )
+
+    def expired(self, child, limit, *, accepting=False):
         # Only a deadline from the record can cancel the whole task. The
         # request budget is also used by ordinary conversations and retries.
         now = self.clock.now()
         if self.record_deadline is not None and now >= self.record_deadline:
             self.token.cancel("deadline")
-        if now >= limit:
+        if accepting and self.timely_reply:
+            return False
+        if now >= limit or (accepting and self.late):
             child.cancel("deadline")
             return True
         return False

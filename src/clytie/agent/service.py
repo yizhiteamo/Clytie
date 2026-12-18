@@ -2000,6 +2000,8 @@ class Agent:
                     scene=conversation.scene,
                     conversation_id=conversation.conversation_id,
                 )
+                if dispatch:
+                    dispatch.routed = result is dispatch.result and not route.should_retry
                 return result
             finally:
                 duration_ms = (
@@ -2118,7 +2120,16 @@ class Agent:
                 if task not in done or self.clock.now() >= limit:
                     child.cancel("deadline")
                     raise TimeoutError("model deadline")
-            expired = dispatch and dispatch.expired(child, limit)
+            if dispatch:
+                # The host observes the actual return inside its own task. Its
+                # caller can still be queued when the request timer wakes us.
+                if task not in done and dispatch.timely_reply and not token.cancelled:
+                    done, _ = await asyncio.wait(
+                        {task, cancelled}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                expired = dispatch.expired(child, limit, accepting=True)
+            else:
+                expired = retry and self.clock.now() >= limit
             if task not in done:
                 child.cancel(token.reason or "deadline")
                 if retry and not token.cancelled:
@@ -2139,7 +2150,7 @@ class Agent:
                 raise TimeoutError("model deadline")
             # A cooperative cancelled result after the single-call timer fired
             # is a late response, not a model-initiated cancellation.
-            if expired or (retry and self.clock.now() >= limit) or token.cancelled:
+            if expired or token.cancelled:
                 finalization.track(self.track(late()))
                 watched = True
                 if token.cancelled:

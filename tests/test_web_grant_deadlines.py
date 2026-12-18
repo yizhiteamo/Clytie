@@ -596,3 +596,116 @@ async def test_chat_call_budget_without_task_deadline(tmp_path, monkeypatch, mod
                 assert sum(r["kind"] == "model.late_result" for r in audit) == 1
     finally:
         await finish(a)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "host",
+        "host_cleanup",
+        "direct_error",
+        "direct",
+        "fallback",
+        "retry",
+        "read_only",
+        "cancelled",
+        "direct_cancelled",
+        "superseded",
+        "user_cancel",
+        "task",
+        "boundary",
+        "late",
+    ],
+)
+async def test_web_turn_return_before_waiter_resumes(tmp_path, monkeypatch, case):
+    import asyncio
+
+    from .test_web_sharing import photos, register_web_models
+
+    a, c, m = await setup(
+        tmp_path,
+        monkeypatch,
+        read_page(3, **({"image_task": True} if case == "task" else {})),
+        enabled=case != "read_only",
+        agent={"model_call_seconds": 10},
+        tasks={"default_deadline_seconds": 10},
+        model_outage={"retry_backoff_seconds": [0] if case == "retry" else []},
+    )
+    spare = []
+    if not case.startswith("direct"):
+        spare = await register_web_models(a, m, tmp_path, 2 if case == "fallback" else 1)
+    observed = []
+    if case == "host_cleanup":
+        invoke = a.host.invoke
+
+        async def delayed(*args, **kwargs):
+            result = await invoke(*args, **kwargs)
+            if kwargs.get("model_entry") and observed:
+                await a.clock.drain(10)
+            return result
+
+        monkeypatch.setattr(a.host, "invoke", delayed)
+    cancelled = case.endswith("cancelled")
+    elapsed = {"boundary": 10, "late": 11}.get(case, 9.999)
+
+    async def complete(request, token):
+        parent = a.kernel.tokens[request.trace_id]
+        observed.append((parent, token))
+        a.clock.advance(elapsed)
+        # Return from generate before advancing the clock past the budget.
+        loop = asyncio.get_running_loop()
+        if case in ("superseded", "user_cancel"):
+            loop.call_soon(parent.cancel, "superseded" if case == "superseded" else "cancelled")
+        loop.call_soon(a.clock.advance, 0.002)
+        if case == "direct_error":
+            return ModelTurn(
+                finish="error",
+                usage={"output_tokens": 11},
+                error={"code": "model_error", "message": ""},
+            )
+        if cancelled:
+            return ModelTurn(finish="cancelled", usage={"output_tokens": 11})
+        numbers = [] if case == "read_only" else [1]
+        return ModelTurn(usage={"output_tokens": 11}, **choose(*numbers, text="sample caption"))
+
+    if case in ("fallback", "retry"):
+        m.turns.append(dict(finish="error", error={"code": "transient", "message": ""}))
+    if spare:
+        spare[0].generate = complete
+    else:
+        m.turns.append(complete)
+    try:
+        trace = await a.receive(event(a))
+        await a.drain()
+        ((parent, child),) = observed
+        row = a.ledger.get("record", trace)
+        audit = a.ledger.rows("audit")
+        usage = [item for item in audit if item["kind"] == "model.usage"]
+        assert len(usage) == row["model_calls"] == 2 + int(case == "retry")
+        assert usage[-1]["backend"] == ("model:2" if spare else "model")
+        assert usage[-1]["output_tokens"] == 11
+        assert usage[-1]["duration_ms"] == round(1000 * elapsed)
+        assert usage[-1]["timing"] == ("late" if elapsed >= 10 else "on_time")
+        assert sum(item["kind"] == "model.late_result" for item in audit) == int(elapsed >= 10)
+        if elapsed >= 10:
+            assert child.reason == "deadline" and parent.reason is None
+            assert row["error"]["code"] == "model_error"
+            assert len(c.sent) == 1 and not photos(c)
+        elif case == "direct_error":
+            assert parent.reason is child.reason is None
+            assert row["error"]["code"] == "model_error"
+            assert not photos(c)
+        elif case in ("task", "superseded", "user_cancel") or cancelled:
+            expected = {"task": "deadline", "superseded": "superseded", "user_cancel": "cancelled"}
+            assert parent.reason == expected.get(case, "model_cancelled")
+            assert not photos(c)
+            assert not c.sent
+        else:
+            assert row["exec_status"] == "ok"
+            assert parent.reason is child.reason is None
+            assert [p.text for msg in c.sent for p in msg.parts if p.type == "text"] == [
+                "sample caption"
+            ]
+            assert len(photos(c)) == int(case != "read_only")
+    finally:
+        await finish(a)
