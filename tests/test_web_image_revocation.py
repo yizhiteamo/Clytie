@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import threading
 
 import pytest
 
@@ -13,9 +14,10 @@ from clytie.backup.coordination import run_sync
 from clytie.kernel import service
 from clytie.kernel.delivery import OwnedFinalization
 from clytie.plugin_host.invocations import Frame
-from clytie.sdk.types import ImagePart, ModelTurn, Receipt, ToolResult
+from clytie.sdk.types import ImagePart, ModelTurn, Receipt, TextPart, ToolResult
 
 from . import test_agent
+from .process_timeouts import PROCESS_WAIT_TIMEOUT
 from .test_agent import event
 from .test_agent_materials import ARTICLE, context_text, tool_round
 from .test_agent_placeholders import with_parts
@@ -446,3 +448,86 @@ async def test_cancel_only_the_affected_record(tmp_path, monkeypatch, owned_agen
             )
     finally:
         await source.close()
+
+
+@pytest.mark.parametrize("disable", ["never", "before", "after"])
+async def test_split_caption_source_lifetime(tmp_path, monkeypatch, owned_agent, disable):
+    """Stop a real source instance on the loop while the storage owner is paused."""
+    words = ["Here is ", "the picture!"]
+
+    async def select(req, token):
+        pick = choose(req.reply_image_candidates[0].number, text="".join(words))
+        return ModelTurn(usage={}, **pick)
+
+    a, channel, _ = await setup(tmp_path, monkeypatch, read_page(3), select)
+    delivery = a.kernel.delivery
+    behavior, send, grant = a.host.behavior, channel.send, Selection.grant
+    begin = delivery._begin_attempt
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    reached, release = loop.create_future(), threading.Event()
+    calls, grants = [], []
+
+    async def split(cid, phase, value, **kwargs):
+        if phase == "after_generation" and value.parts and value.parts[0].text == "".join(words):
+            parts = [TextPart(text=word) for word in words]
+            return value.model_copy(update={"form": "split", "parts": parts})
+        return await behavior(cid, phase, value, **kwargs)
+
+    def boundary(key, *args):
+        row = a.ledger.get("intent", key)
+        if not row.get("split") or row["split"]["index"] or release.is_set():
+            return begin(key, *args)
+        assert threading.get_ident() != loop_thread
+        if disable == "after":
+            result = begin(key, *args)
+            row = a.ledger.get("intent", key)
+        state = row["status"], row["attempts"], delivery.group_started(row)
+        loop.call_soon_threadsafe(reached.set_result, state)
+        assert release.wait(PROCESS_WAIT_TIMEOUT)
+        return result if disable == "after" else begin(key, *args)
+
+    def capture(selection, intent, token):
+        grants.append(intent.intent_id)
+        return grant(selection, intent, token)
+
+    async def deliver(intent, token):
+        calls.append(intent.parts[0].type)
+        return await send(intent, token)
+
+    monkeypatch.setattr(a.host, "behavior", split)
+    monkeypatch.setattr(delivery, "_begin_attempt", boundary)
+    monkeypatch.setattr(Selection, "grant", capture)
+    monkeypatch.setattr(channel, "send", deliver)
+    try:
+        trace = await a.receive(event(a))
+        worker = a.kernel.queued[trace]
+        done, _ = await asyncio.wait(
+            {reached, worker}, timeout=PROCESS_WAIT_TIMEOUT, return_when=asyncio.FIRST_COMPLETED
+        )
+        assert reached in done
+        assert reached.result() == (
+            ("sending", 1, True) if disable == "after" else ("pending", 0, False)
+        )
+        assert a.host.is_active(a.cid, "web-tools")
+        if disable != "never":
+            plan = a.host.plan_disable(a.cid, "web-tools")
+            outcome = await a.host.apply(plan.plan_id)
+            assert outcome["stopped"] == ["web-tools"]
+            assert not a.host.is_active(a.cid, "web-tools")
+        assert not calls and not grants
+        release.set()
+        await worker
+        rows = await run_sync(a.ledger, a.ledger.intents, trace)
+        text_rows = [r for r in rows if r.get("split")]
+        expected = [] if disable == "before" else words
+        assert [p.text for msg in channel.sent for p in msg.parts if p.type == "text"] == expected
+        assert [(r["status"], r["attempts"]) for r in text_rows] == (
+            [("sent", 1)] * 2 if expected else [("failed", 0)] * 2
+        )
+        assert calls == ["text"] * len(expected) + ["image"] * int(disable == "never")
+        assert len(photos(channel)) == len(grants) == int(disable == "never")
+    finally:
+        release.set()
+        await a.drain()
+        await a.host.close()

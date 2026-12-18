@@ -654,26 +654,27 @@ class Delivery:
             self.ledger.fail_intent(intent_id, "cancelled_before_send")
             return "failed", None
         split = row.get("split")
-        if split and not started:
-            selection = self.web_selections.get(row["trace_id"])
-            if selection and intent_id in selection.guarded:
-                # A different source can be cancelled while the first attempt
-                # waits for the storage owner. Check its exact positions again.
-                _, sources = selection.delivery_state(row["trace_id"])
-                if not authorized or any(s.key not in sources for s in selection.slots):
-                    self.ledger.fail_intent(intent_id, "not_admitted")
+        with ExitStack() as commit:
+            if split and not started:
+                selection = self.web_selections.get(row["trace_id"])
+                if selection and intent_id in selection.guarded:
+                    # A different source can be cancelled while the first attempt
+                    # waits for the storage owner. Check its exact positions again.
+                    _, sources = selection.delivery_state(row["trace_id"])
+                    if not authorized or not selection.pin_caption(sources, commit):
+                        self.ledger.fail_intent(intent_id, "not_admitted")
+                        return "failed", None
+                if self._cancelled(row):
+                    self.ledger.fail_intent(intent_id, "cancelled_before_send")
                     return "failed", None
-            if self._cancelled(row):
-                self.ledger.fail_intent(intent_id, "cancelled_before_send")
+            blocked = self._blocked(row["channel_id"])
+            if blocked:
+                self.ledger.fail_intent(intent_id, blocked)
                 return "failed", None
-        blocked = self._blocked(row["channel_id"])
-        if blocked:
-            self.ledger.fail_intent(intent_id, blocked)
-            return "failed", None
-        attempt = self.ledger.begin_attempt(intent_id)
-        if split and not started:
-            # Publish on the storage owner after commit, before a later cancel
-            # can observe the attempt or the event loop resumes the sender.
-            group = row["trace_id"], split["group_id"]
-            self.groups[group] = (self.clock.monotonic() + self.group_max, CancelToken())
+            attempt = self.ledger.begin_attempt(intent_id)
+            if split and not started:
+                # Publish on the storage owner after commit, before a later cancel
+                # can observe the attempt or the event loop resumes the sender.
+                group = row["trace_id"], split["group_id"]
+                self.groups[group] = (self.clock.monotonic() + self.group_max, CancelToken())
         return None, attempt

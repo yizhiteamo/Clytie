@@ -7,6 +7,7 @@ import hashlib
 import inspect
 import json
 import sys
+import threading
 from collections import deque
 from dataclasses import dataclass, field
 from functools import partial
@@ -114,6 +115,25 @@ class HostPlan:
         )
 
 
+class _CaptionCommits:
+    """One source instance's lifetime, shared with the storage owner."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.retired = threading.Event()
+
+    async def retire(self):
+        # Revoke queued captions immediately. Only a registration already
+        # inside the commit can delay shutdown, never a platform call.
+        self.retired.set()
+        if self.lock.locked():
+            await asyncio.to_thread(self._drain)
+
+    def _drain(self):
+        with self.lock:
+            pass
+
+
 @dataclass
 class Runtime:
     companion_id: str
@@ -138,6 +158,7 @@ class Runtime:
     owned_websocket: object = None
     processes: ProcessPool = field(default_factory=ProcessPool)
     granted_permissions: frozenset[str] = frozenset()
+    caption_commits: _CaptionCommits = field(default_factory=_CaptionCommits)
 
 
 class PluginHost(MigrationMixin):
@@ -883,6 +904,7 @@ class PluginHost(MigrationMixin):
             runtime.model_lifetime.cancel("start_failed")
 
             async def cleanup_start():
+                await runtime.caption_commits.retire()
                 try:
                     await cleanup_units()
                 finally:
@@ -984,6 +1006,7 @@ class PluginHost(MigrationMixin):
         if companion_id in self.schedulers:
             await self.schedulers[companion_id].remove(plugin_id)
         runtime.stop_errors.clear()
+        await runtime.caption_commits.retire()
         runtime.status = "stopping"
         await self.emit(
             companion_id,

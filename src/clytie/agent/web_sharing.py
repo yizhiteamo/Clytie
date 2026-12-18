@@ -432,6 +432,7 @@ class Selection:
     card: str | None = None
     guarded: set = field(default_factory=set)
     failed: bool = False
+    _caption_sources: dict = field(default_factory=dict, init=False)
 
     def grant(self, intent, token):
         from clytie.assets.store import web_image_access
@@ -454,7 +455,7 @@ class Selection:
             store.verify_resolved(resolved)
         return True
 
-    async def valid(self, finalization):
+    async def valid(self, finalization, *, caption=False):
         if (
             self.failed
             or not self.slots
@@ -470,7 +471,29 @@ class Selection:
         except (OSError, ValueError, KeyError):
             return False
         valid = await finalization.read(self.scope.live, [(s.key, s.asset) for s in self.slots])
-        return self.can_share(valid)
+        if not self.can_share(valid):
+            return False
+        if caption:
+            # Resolve the authorized providers on the loop. A replacement
+            # runtime must not revive an earlier, queued authorization.
+            a = self.scope.agent
+            self._caption_sources = {
+                source.provider: a.host.runtimes[a.cid, source.provider[0]].caption_commits
+                for source in valid.values()
+            }
+        return True
+
+    def pin_caption(self, sources, stack):
+        # Storage owner: only the ledger evidence and thread-safe signals.
+        if any(
+            s.key not in sources or sources[s.key].provider not in self._caption_sources
+            for s in self.slots
+        ):
+            return False
+        gates = set(self._caption_sources.values())
+        for gate in sorted(gates, key=id):
+            stack.enter_context(gate.lock)
+        return not any(gate.retired.is_set() for gate in gates)
 
     def delivery_state(self, trace):
         # Snapshot cancellation and the exact source positions together after
@@ -533,7 +556,7 @@ class Selection:
             row = await finalization.read(self.scope.agent.ledger.get, "intent", self.notice)
             if not row or row["status"] != "sent":
                 return False
-        if not await self.valid(finalization):
+        if not await self.valid(finalization, caption=intent.split is not None):
             self.failed = True
             return False
         return True
