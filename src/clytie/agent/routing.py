@@ -12,6 +12,10 @@ from .model_outage import ModelUnreachable
 COOLDOWNS = {"auth_invalid": 1800, "quota_exhausted": 1800, "unavailable": 300}
 
 
+class BackendStopped(Exception):
+    """An enabled routing candidate disappeared before model execution."""
+
+
 class ImageDispatch:
     """Last backend actually entered in one logical web-image call."""
 
@@ -302,11 +306,17 @@ class Routing:
                 continue
             if turn is not None and agent.clock.now() >= request.budget.deadline:
                 break
-            call.skipped.extend(pending)
-            pending.clear()
+            previous = call.backend, call.plugin, call.index, call.skipped
+            call.skipped = [*call.skipped, *pending]
             first = turn is None
             call.backend, call.plugin, call.index = key, pid, i
-            turn = await attempt()
+            try:
+                turn = await attempt()
+            except BackendStopped:
+                call.backend, call.plugin, call.index, call.skipped = previous
+                pending.append(dict(backend=key, code="disabled"))
+                continue
+            pending.clear()
             if turn.finish == "cancelled" or token.cancelled:
                 return turn
             if (

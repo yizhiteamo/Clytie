@@ -1119,6 +1119,7 @@ class PluginHost(MigrationMixin):
         service_caller=None,
         image_frame=None,
         prepared_assets=None,
+        model_entry=None,
     ):
         from .invocations import dispatch
 
@@ -1152,6 +1153,7 @@ class PluginHost(MigrationMixin):
                 service_caller,
                 image_frame,
                 prepared_assets,
+                model_entry,
             )
         )
         runtime.calls.add(task)
@@ -1161,7 +1163,16 @@ class PluginHost(MigrationMixin):
             runtime.calls.discard(task)
 
     async def _invoke(
-        self, runtime, registration, point, args, method, scene, conversation_id=None
+        self,
+        runtime,
+        registration,
+        point,
+        args,
+        method,
+        scene,
+        conversation_id=None,
+        *,
+        model_result=None,
     ):
         if point in {
             "schedule",
@@ -1248,6 +1259,8 @@ class PluginHost(MigrationMixin):
                     else:
                         result = await result
                 result = validate_result(point, method, result)
+                if model_result is not None:
+                    return model_result(result)
                 if point == "tool" and method == "execute":
                     if registration.declaration.get("light") and result.assets:
                         raise ValueError("light tools cannot return assets")

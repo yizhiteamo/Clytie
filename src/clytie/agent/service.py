@@ -3,7 +3,7 @@
 import asyncio
 import json
 import re
-from contextlib import ExitStack, asynccontextmanager, nullcontext
+from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import partial
@@ -93,7 +93,7 @@ from .prewrite import Prewrites
 from .proactive_pause import ProactivePause
 from .reply_notices import ReplyNotices
 from .reply_references import parse_reply
-from .routing import Call, Cursor, ImageDispatch, Routing
+from .routing import BackendStopped, Call, Cursor, ImageDispatch, Routing
 from .safety_belt import SafetyBelt
 from .task_context import TaskHistory
 from .video import WATCH, VideoService
@@ -529,12 +529,9 @@ class Agent:
         call = route or Call()
 
         async def invoke():
-            result = await self._invoke_model(
+            return await self._invoke_model(
                 method, *args, scene=scene, conversation_id=conversation_id, target=call
             )
-            if call.dispatch:
-                call.dispatch.returned(result, args[1])
-            return result
 
         if method == "generate":
             return await self.routing.run(
@@ -551,61 +548,15 @@ class Agent:
         from .routing import error
 
         plugin_id, key = target.plugin, target.backend
-        with ExitStack() as access:
-            with ExitStack() as handoff:
-                if method == "generate" and target.image_context is not None:
-                    viewer = target.image_viewer
-                    viewer.backend = key
-                    context = target.image_context
-                    guarded = target.dispatch is not None
-                    req = None
-                    if not guarded or await viewer.admitted():
-                        req = await viewer.prepare_request(
-                            context, args[0], target.image_owner, handoff=handoff
-                        )
-                    # Reading source metadata may have consumed the rest of
-                    # this attempt's budget before the timer task could run.
-                    if req is None or (
-                        guarded
-                        and (
-                            args[1].cancelled
-                            or self.clock.now() >= req.budget.deadline
-                            or not viewer.current_request()
-                        )
-                    ):
-                        # A local veto is not a provider response. The parent
-                        # propagates the first reason to the attempt token.
-                        reason = (
-                            "deadline"
-                            if self.clock.now() >= args[0].budget.deadline
-                            else "cancelled"
-                        )
-                        target.dispatch.token.cancel(args[1].reason or reason)
-                        raise asyncio.CancelledError
-                    target.selecting = bool(req.reply_image_candidates)
-                    args = (req, *args[1:])
-                selected = (
-                    [
-                        p.asset
-                        for m in args[0].messages
-                        for p in m.parts
-                        if p.type == "image" and p.asset
-                    ]
-                    if method == "generate"
-                    else []
-                )
-                access.enter_context(
-                    model_image_access(
-                        self.cid,
-                        plugin_id,
-                        selected,
-                        appearance={
-                            r.asset.asset_id: r.resolved for r in self.appearance.references
-                        },
-                    )
-                )
-            if target.dispatch:
-                target.dispatch.start(target, args[0])
+        if target.dispatch:
+            return await self._dispatch_images(*args, scene, conversation_id, target)
+        if target.image_viewer is not None:
+            target.image_viewer.backend = key
+            target.image_viewer.offered.clear()
+        selected = self._model_images(args[0]) if method == "generate" else []
+        with model_image_access(
+            self.cid, plugin_id, selected, appearance=self._appearance_assets()
+        ):
             try:
                 if key == "model" and self.model_registration is None:
                     answer = await getattr(self.model, method)(*args)
@@ -635,6 +586,132 @@ class Agent:
                 ):
                     raise
                 return error(exc.code if isinstance(exc, PluginUnavailable) else "unavailable")
+
+    @staticmethod
+    def _model_images(request):
+        return [p.asset for m in request.messages for p in m.parts if p.type == "image" and p.asset]
+
+    def _appearance_assets(self):
+        return {r.asset.asset_id: r.resolved for r in self.appearance.references}
+
+    async def _dispatch_images(self, request, child, scene, conversation_id, route):
+        from clytie.assets.store import model_image_access
+
+        from .routing import error
+
+        viewer, snapshot, dispatch = route.image_viewer, route.image_context, route.dispatch
+        pid, key = route.plugin, route.backend
+        direct = key == "model" and self.model_registration is None
+        runtime = self.host.runtimes.get((self.cid, pid))
+        model = self.model
+
+        def registered():
+            return next(
+                (
+                    r
+                    for r in self.host.registrations(self.cid, "model")
+                    if r.key == key and r.plugin_id == pid
+                ),
+                None,
+            )
+
+        original = None if direct else registered()
+        admitted = await viewer.admitted()
+        evidence = await viewer.prepare_images(snapshot, route.image_owner) if admitted else None
+
+        def check(*, final=False):
+            expired = self.clock.now() >= request.budget.deadline
+            if (
+                child.cancelled
+                or expired
+                or not admitted
+                or not viewer.current_request()
+                or (not final and not viewer.still_admitted())
+            ):
+                dispatch.token.cancel(child.reason or ("deadline" if expired else "cancelled"))
+                raise asyncio.CancelledError
+
+        def available():
+            if (
+                runtime is None
+                or runtime is not self.host.runtimes.get((self.cid, pid))
+                # Supervisor shutdown also cancels plugin-owned background models.
+                # An active reply can still drain during a waiting stop.
+                or runtime.model_lifetime.reason == "plugin_disabled"
+                or runtime.caption_commits.retired.is_set()
+                or original is None
+                or original.implementation is None
+                or original is not registered()
+            ):
+                raise BackendStopped
+
+        @contextmanager
+        def entry(active=None, reg=None):
+            check()
+            if direct:
+                if model is not self.model or self.model_registration is not None:
+                    raise BackendStopped
+            else:
+                available()
+                if active is not runtime or reg is not original:
+                    raise BackendStopped
+
+            def observe(turn):
+                if turn.reply_images and not set(turn.reply_images) <= {
+                    c.number for c in submitted.reply_image_candidates
+                }:
+                    turn = error("invalid_response").model_copy(update={"usage": turn.usage})
+                dispatch.returned(turn, child)
+                return turn
+
+            # Never carry a grant across the task queue or a storage wait.
+            viewer.backend = key
+            with ExitStack() as access:
+                with ExitStack() as handoff:
+                    submitted = viewer.prepare_request(snapshot, request, evidence, handoff)
+                    if submitted is None:
+                        dispatch.token.cancel("cancelled")
+                        raise asyncio.CancelledError
+                    check(final=True)
+                    access.enter_context(
+                        model_image_access(
+                            self.cid,
+                            pid,
+                            self._model_images(submitted),
+                            appearance=self._appearance_assets(),
+                            active=lambda: (
+                                not child.cancelled and self.clock.now() < request.budget.deadline
+                            ),
+                        )
+                    )
+                route.selecting = bool(submitted.reply_image_candidates)
+                dispatch.start(route, submitted)
+                yield (submitted, child), observe
+
+        check()
+        if direct:
+            from clytie.sdk import PluginUnavailable
+
+            with entry() as (args, observe):
+                try:
+                    result = await model.generate(*args)
+                except PluginUnavailable as exc:
+                    # A routing failure has no returned usage.
+                    return error(exc.code)
+                return observe(result)
+        available()
+        return await self.host.invoke(
+            self.cid,
+            pid,
+            "model",
+            key,
+            request,
+            child,
+            method="generate",
+            scene=scene,
+            conversation_id=conversation_id,
+            model_entry=entry,
+        )
 
     def observe_model_health(self, turn):
         self.model_error_code = turn.error.code if turn.error else None
@@ -1958,6 +2035,8 @@ class Agent:
             nonlocal usage_recorded
             if usage_recorded or (dispatch and dispatch.result is None):
                 return
+            if dispatch:
+                result = dispatch.result
             submitted = dispatch.request.messages if dispatch else messages
             self.ledger.audit(
                 "model.usage",

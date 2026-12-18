@@ -163,7 +163,6 @@ async def test_source_cancel_at_model_handoff(tmp_path, monkeypatch, owned_agent
         reads = []
         read = OwnedFinalization.read
         access = store.model_image_access
-        invoke = a.host.invoke
 
         async def view(req, cancel):
             picks.append(web_number(req))
@@ -220,14 +219,12 @@ async def test_source_cancel_at_model_handoff(tmp_path, monkeypatch, owned_agent
                 return error("transient")
             return ModelTurn(usage={}, **choose(text="fixture"))
 
-        async def fallback(cid, pid, point, key, *args, **kwargs):
-            if point == "model" and pid == "fallback":
-                return await observe(*args)
-            return await invoke(cid, pid, point, key, *args, **kwargs)
-
         monkeypatch.setattr(OwnedFinalization, "read", delayed)
         monkeypatch.setattr(store, "model_image_access", grant)
-        monkeypatch.setattr(a.host, "invoke", fallback)
+        if case == "fallback":
+            from .test_web_sharing import register_picture_fallback
+
+            await register_picture_fallback(a, tmp_path, monkeypatch, observe)
         m.turns.extend([view, observe, observe])
         await source.reply(event(a, reply_to=source.first.message.ref))
         assert reads == [case != "before"] * (2 if case in ("retry", "fallback") else 1)

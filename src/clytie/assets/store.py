@@ -40,10 +40,16 @@ def web_image_access(cid, pid, selected, cancel):
 
 
 _model_grant = ContextVar("selected_inbound_images", default=None)
+_model_active = ContextVar("active_model_call", default=None)
+
+
+def _current_model_grant():
+    active = _model_active.get()
+    return _model_grant.get() if active is None or active() else None
 
 
 @contextmanager
-def model_image_access(cid, pid, selected, *, appearance=None):
+def model_image_access(cid, pid, selected, *, appearance=None, active=None):
     # Clear the shared set on exit: child tasks inherit the ContextVar value.
     ids = {ref.asset_id: ref for ref in selected}
     pinned = {
@@ -52,11 +58,13 @@ def model_image_access(cid, pid, selected, *, appearance=None):
         if appearance and ref.origin == "appearance" and ref.asset_id in appearance
     }
     token = _model_grant.set((cid, pid, ids, pinned))
+    binding = _model_active.set(active)
     try:
         yield
     finally:
         ids.clear()
         pinned.clear()
+        _model_active.reset(binding)
         _model_grant.reset(token)
 
 
@@ -542,7 +550,7 @@ class BoundAssets:
         access = self._delivering()
         if access and (access[3].cancelled or asset_id not in access[2]):
             raise KeyError(asset_id)
-        grant = _model_grant.get()
+        grant = _current_model_grant()
         if grant and grant[:2] == (self._companion_id, self._plugin_id) and asset_id in grant[3]:
             return grant[3][asset_id]
         resolved = self._store.resolve(self._store.snapshot(), self._companion_id, asset_id)
@@ -560,7 +568,7 @@ class BoundAssets:
     async def info(self, asset_id):
         resolved = self._resolve(asset_id)
         await asyncio.to_thread(self._store.verify_resolved, resolved)
-        grant = _model_grant.get()
+        grant = _current_model_grant()
         if grant and grant[:2] == (self._companion_id, self._plugin_id) and asset_id in grant[2]:
             return grant[2][asset_id]
         return resolved.registration.ref()
@@ -570,7 +578,7 @@ class BoundAssets:
 
     async def path(self, asset_id):
         resolved = self._resolve(asset_id)
-        grant = _model_grant.get()
+        grant = _current_model_grant()
         if (
             self._delivering()
             or resolved.registration.restricted

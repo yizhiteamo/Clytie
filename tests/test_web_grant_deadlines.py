@@ -48,7 +48,7 @@ async def test_model_grant_at_execution_limit(tmp_path, monkeypatch, attempt, wh
         a.routing.chain("chat")
         a.routing.image_replies.add(a.routing.chains["model"][1][0])
     reads, grants, observed = [], [], []
-    read, access, invoke = OwnedFinalization.read, store.model_image_access, a.host.invoke
+    read, access = OwnedFinalization.read, store.model_image_access
     parents, children = [], []
     prefixes = []
 
@@ -101,14 +101,12 @@ async def test_model_grant_at_execution_limit(tmp_path, monkeypatch, attempt, wh
             )
         return ModelTurn(usage={}, **choose(text="fixture"))
 
-    async def fallback(cid, pid, point, key, *args, **kwargs):
-        if point == "model" and pid == "fallback":
-            return await observe(*args)
-        return await invoke(cid, pid, point, key, *args, **kwargs)
-
     monkeypatch.setattr(OwnedFinalization, "read", delayed)
     monkeypatch.setattr(store, "model_image_access", grant)
-    monkeypatch.setattr(a.host, "invoke", fallback)
+    if attempt == "fallback":
+        from .test_web_sharing import register_picture_fallback
+
+        await register_picture_fallback(a, tmp_path, monkeypatch, observe)
     m.turns.extend([observe, observe])
     try:
         await run(a)
@@ -269,5 +267,185 @@ async def test_v3_grants_at_execution_limit(tmp_path, monkeypatch, when):
         for alias in aliases:
             with pytest.raises(KeyError):
                 await caller.ctx.assets.read(alias.asset_id)
+    finally:
+        await finish(a)
+
+
+@pytest.mark.parametrize(
+    "action", ["return", "stop", "queued_stop", "third", "raise", "permission", "deadline"]
+)
+async def test_registered_web_fallback_dispatch(tmp_path, monkeypatch, action):
+    from clytie.plugin_host import invocations
+
+    from .test_web_sharing import register_web_models
+
+    a, c, m = await setup(
+        tmp_path,
+        monkeypatch,
+        read_page(3, image_task=True),
+        tasks={"default_deadline_seconds": 10},
+        model_outage={"retry_backoff_seconds": []},
+    )
+    backends = await register_web_models(
+        a, m, tmp_path, 3 if action in ("third", "permission", "deadline") else 2
+    )
+    calls, images, reads, prefixes, lookups = [], [], [], [], []
+    access, read, dispatch = store.model_image_access, OwnedFinalization.read, invocations.dispatch
+
+    def observe_grant(cid, pid, refs, **kw):
+        if refs and pid.startswith("picture-model-"):
+            images.append(pid)
+        return access(cid, pid, refs, **kw)
+
+    async def provider(index, request, cancel):
+        calls.append(index)
+        reader = a.host.asset_store.bind(a.cid, f"picture-model-{index}")
+        asset = next(p.asset for msg in request.messages for p in msg.parts if p.type == "image")
+        reads.append(len(await reader.read(asset.asset_id)))
+        if index == 0:
+            a.clock.advance(1)
+            return ModelTurn(
+                finish="error",
+                error={"code": "transient", "message": ""},
+                usage={"input_tokens": 14, "output_tokens": 4},
+            )
+        if action == "raise":
+            raise RuntimeError("synthetic fault")
+        return ModelTurn(usage={"input_tokens": 7}, **choose(1))
+
+    async def prepare(owner, fn, *args, **kw):
+        result = await read(owner, fn, *args, **kw)
+        if getattr(fn, "__func__", None) is Sharing.readable:
+            lookups.append(fn.__self__.trace)
+            if len(lookups) == 2:
+                a.clock.advance(2)
+                if action == "stop":
+                    plan = a.host.plan_disable(a.cid, "picture-model-1")
+                    outcome = await a.host.apply(plan.plan_id)
+                    assert outcome["stopped"] == ["picture-model-1"]
+        return result
+
+    async def queued(host, runtime, reg, point, *args, **kwargs):
+        if point == "model" and reg.key == "model:2":
+            if action in ("queued_stop", "third"):
+                runtime.model_lifetime.cancel("plugin_disabled")
+            elif action == "permission":
+                a.admission.conversations.pop("owner_private")
+            elif action == "deadline":
+                a.clock.advance(7)
+        return await dispatch(host, runtime, reg, point, *args, **kwargs)
+
+    from functools import partial
+
+    m.turns.append(partial(provider, 0))
+    for i, backend in enumerate(backends, 1):
+        backend.generate = partial(provider, i)
+    monkeypatch.setattr(OwnedFinalization, "read", prepare)
+    monkeypatch.setattr(store, "model_image_access", observe_grant)
+    monkeypatch.setattr(invocations, "dispatch", queued)
+    monkeypatch.setattr(a.prefix_trace, "record", lambda *args: prefixes.append(args[-1]))
+    try:
+        await run(a)
+        expected = [0, 2] if action == "third" else [0, 1] if action in ("return", "raise") else [0]
+        assert calls == expected
+        assert images == [f"picture-model-{i}" for i in expected]
+        assert len(reads) == len(calls) and all(reads)
+        assert prefixes == ["model", {0: "model", 1: "model:2", 2: "model:3"}[expected[-1]]]
+        record = a.ledger.get("record", lookups[0])
+        assert record["model_calls"] == 2
+        audits = a.ledger.rows("audit")
+        assert not [r for r in audits if r["kind"] in ("model.retry", "model.late_result")]
+        usage = [r for r in audits if r["kind"] == "model.usage"]
+        if action == "raise":
+            assert len(usage) == 1
+            return
+        assert len(usage) == 2
+        last = usage[-1]
+        assert (last["backend"], last["plugin"], last["duration_ms"], last["timing"]) == (
+            prefixes[-1],
+            images[-1],
+            1000,
+            "on_time",
+        )
+        if expected == [0]:
+            assert (last["input_tokens"], last["output_tokens"], last["fallback_from"]) == (
+                14,
+                4,
+                [],
+            )
+        else:
+            assert last["input_tokens"] == 7
+            assert last["fallback_from"] == [{"backend": "model", "code": "transient"}] + (
+                [{"backend": "model:2", "code": "disabled"}] if action == "third" else []
+            )
+    finally:
+        await finish(a)
+
+
+@pytest.mark.parametrize("hosted", [False, True])
+async def test_model_grant_is_per_execution_and_revoked_in_children(tmp_path, monkeypatch, hosted):
+    import asyncio
+
+    from .test_web_sharing import register_web_models
+
+    # GIF normalization creates a distinct, restricted material asset. A
+    # byte-identical public plugin product needs no temporary grant.
+    a, c, m = await setup(tmp_path, monkeypatch, read_page(3), formats=("GIF", False))
+    if hosted:
+        await register_web_models(a, m, tmp_path)
+    pid = a.config["model"]["plugin"]
+    assets = a.host.asset_store.bind(a.cid, pid)
+    active = asyncio.Event()
+    completed = asyncio.Event()
+    issued = []
+    observed = []
+
+    async def inspect(label, asset):
+        try:
+            await assets.read(asset.asset_id)
+        except KeyError:
+            observed.append((label, False))
+        else:
+            observed.append((label, True))
+
+    async def model(req, cancel):
+        image = next(p.asset for msg in req.messages for p in msg.parts if p.type == "image")
+        issued.append(image)
+        await inspect("before", image)
+
+        async def child():
+            await cancel.wait()
+            await inspect("child", image)
+
+        task = asyncio.create_task(child())
+        active.set()
+        await cancel.wait()
+        await inspect("cancelled", image)
+        await task
+        completed.set()
+        return ModelTurn(finish="cancelled", usage={})
+
+    m.turns.append(model)
+    try:
+        trace = await a.receive(event(a))
+        await active.wait()
+        catalog = a.host.asset_store
+        assert catalog.resolve(
+            catalog.snapshot(), a.cid, issued[0].asset_id
+        ).registration.restricted
+        with store.model_image_access(a.cid, pid, issued):
+            a.kernel.tokens[trace].cancel("superseded")
+            await completed.wait()
+            await inspect("independent", issued[0])
+        await a.drain()
+        await inspect("outside", issued[0])
+        assert sorted(observed) == [
+            ("before", True),
+            ("cancelled", False),
+            ("child", False),
+            ("independent", True),
+            ("outside", False),
+        ]
+        assert not c.sent
     finally:
         await finish(a)

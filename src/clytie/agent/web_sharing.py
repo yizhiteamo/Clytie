@@ -364,11 +364,10 @@ class Sharing:
         ]
         return not slots or len(await finalization.read(self.readable, slots)) == len(slots)
 
-    async def prepare_request(self, snapshot, request, finalization, *, handoff=None):
-        """Rebuild grants from the exact, still readable parts on each backend attempt."""
-        self.offered.clear()
+    async def prepare_images(self, snapshot, finalization):
+        """Read provenance before queuing the model. This grants no access."""
         if not snapshot.web_messages and not snapshot.delivery_message:
-            return request
+            return {}, {}
         attached = {
             mid: [s for s in slots if s.key in snapshot.images.attached]
             for mid, slots in snapshot.web_messages.items()
@@ -377,9 +376,13 @@ class Sharing:
             mid, slots = snapshot.delivery_message
             attached[mid] = [s if s.delivery_source else None for s in slots]
         checked = [s for slots in attached.values() for s in slots if s]
-        if not checked:
-            return request
-        valid = await finalization.read(self.readable, checked)
+        return attached, await finalization.read(self.readable, checked) if checked else {}
+
+    def prepare_request(self, snapshot, request, evidence, handoff):
+        """Filter inside the dispatch task, immediately before binding the grants."""
+        self.offered.clear()
+        attached, valid = evidence
+        checked = [s for slots in attached.values() for s in slots if s]
         sources = {
             provider: self.agent.host.runtimes[self.agent.cid, provider[0]].caption_commits
             for provider in (self.sources() if snapshot.sharing else ())
@@ -389,8 +392,7 @@ class Sharing:
             return None
         # The caller releases this after binding the exact filtered request,
         # before calling the backend. No plugin or storage call inside.
-        if handoff is not None:
-            handoff.enter_context(self.reads.lock)
+        handoff.enter_context(self.reads.lock)
         position = 0
         candidates = []
         messages = []

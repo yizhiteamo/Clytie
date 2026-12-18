@@ -1870,26 +1870,18 @@ async def test_fallback_rebuilds_read_grants_and_positions(tmp_path, monkeypatch
     a.config["model"]["fallbacks"] = [dict(plugin="fallback", config={})]
     a.routing.chain("chat")
     a.routing.image_replies.add(a.routing.chains["model"][1][0])
-    invoke = a.host.invoke
 
-    async def fallback(cid, pid, point, key, *args, **kwargs):
-        if point == "model" and pid == "fallback":
-            req = args[0]
-            refs = [
-                p.asset for msg in m.requests[-1].messages for p in msg.parts if p.type == "image"
-            ]
-            reader = a.host.asset_store.bind(cid, pid)
-            with pytest.raises(KeyError):
-                await reader.read(refs[0].asset_id)
-            assert await reader.read(refs[2].asset_id)
-            assert [
-                p.asset for msg in req.messages for p in msg.parts if p.type == "image"
-            ] == refs[2:]
-            observed.extend((x.number, x.image_index) for x in req.reply_image_candidates)
-            return ModelTurn(usage={}, **choose(3))
-        return await invoke(cid, pid, point, key, *args, **kwargs)
+    async def fallback(req, cancel):
+        refs = [p.asset for msg in m.requests[-1].messages for p in msg.parts if p.type == "image"]
+        reader = a.host.asset_store.bind(a.cid, "fallback")
+        with pytest.raises(KeyError):
+            await reader.read(refs[0].asset_id)
+        assert await reader.read(refs[2].asset_id)
+        assert [p.asset for msg in req.messages for p in msg.parts if p.type == "image"] == refs[2:]
+        observed.extend((x.number, x.image_index) for x in req.reply_image_candidates)
+        return ModelTurn(usage={}, **choose(3))
 
-    monkeypatch.setattr(a.host, "invoke", fallback)
+    await register_picture_fallback(a, tmp_path, monkeypatch, fallback)
     try:
         await run(a)
         assert observed == [(3, 1), (4, 2)]
@@ -1937,7 +1929,11 @@ async def test_only_same_conversation_web_supplements_are_candidates(tmp_path, m
             snapshot = SimpleNamespace(
                 web_messages={id(page): slots}, delivery_message=None, images=images, sharing=scope
             )
-            safe = await scope.prepare_request(snapshot, request, SimpleNamespace(read=read))
+            from contextlib import ExitStack
+
+            evidence = await scope.prepare_images(snapshot, SimpleNamespace(read=read))
+            with ExitStack() as stack:
+                safe = scope.prepare_request(snapshot, request, evidence, stack)
             if conv.kind == "private":
                 assert [(x.number, x.image_index) for x in safe.reply_image_candidates] == [(7, 4)]
             else:
@@ -2173,9 +2169,21 @@ async def test_final_web_gate_precedes_grant_and_send(tmp_path, monkeypatch, mod
 
     monkeypatch.setattr(a.admission, "allows_delivery_checked", check)
 
+    if mode in {"expiry", "expiry_in_read"}:
+        from clytie.agent.web_sharing import Sharing
+
+        # Age the material before selection binds its exact provenance. Only
+        # the clock should change between that selection and the send gate.
+        prepare = Sharing.prepare_images
+
+        async def expiring(scope, snapshot, owner):
+            if snapshot.web_messages:
+                near_expiry(a)
+            return await prepare(scope, snapshot, owner)
+
+        monkeypatch.setattr(Sharing, "prepare_images", expiring)
+
     async def change(self, intent, finalization):
-        if mode in {"expiry", "expiry_in_read"} and not gates and intent.intent_id in self.sources:
-            near_expiry(a)
         ok = await verify(self, intent, finalization)
         if ok and intent.intent_id in self.sources:
             gates.append(intent.intent_id)
@@ -2378,7 +2386,6 @@ async def test_web_model_access_after_admission(tmp_path, monkeypatch, source, a
         observed = []
         admit = Sharing.admitted
         access = store.model_image_access
-        invoke = a.host.invoke
 
         async def view(req, cancel):
             pattern = (
@@ -2417,11 +2424,6 @@ async def test_web_model_access_after_admission(tmp_path, monkeypatch, source, a
                 return error("transient")
             return ModelTurn(usage={}, **choose(text="fixture"))
 
-        async def fallback(cid, pid, point, key, *args, **kwargs):
-            if point == "model" and pid == "fallback":
-                return await observe(*args)
-            return await invoke(cid, pid, point, key, *args, **kwargs)
-
         from clytie.kernel.delivery import OwnedFinalization
 
         read = OwnedFinalization.read
@@ -2439,7 +2441,8 @@ async def test_web_model_access_after_admission(tmp_path, monkeypatch, source, a
         monkeypatch.setattr(OwnedFinalization, "read", delayed)
         monkeypatch.setattr(Sharing, "admitted", admission)
         monkeypatch.setattr(store, "model_image_access", grant)
-        monkeypatch.setattr(a.host, "invoke", fallback)
+        if attempt == "fallback":
+            await register_picture_fallback(a, tmp_path, monkeypatch, observe)
         m.turns.extend([view, observe, observe])
         await run(a, reply_to=original.message.ref)
         assert checks == [True] * (1 if attempt == "first" else 2)
@@ -2582,3 +2585,16 @@ async def register_web_models(agent, script, home, count=1):
     agent.routing.configure()
     assert not agent.routing.disabled
     return [regs[f"model:{i + 1}"].implementation for i in range(1, count)]
+
+
+async def register_picture_fallback(agent, home, monkeypatch, generate):
+    from .host_helpers import enable
+    from .test_model_routing import manifest
+
+    manifest(home, "fallback", requires={"sdk": ">=0.43,<1"})
+    agent.host.unit_configs[agent.cid, "fallback"] = [
+        dict(role="model", account="model:2", config=dict(variant="test", shared="fixture"))
+    ]
+    runtime = await enable(agent.host, "fallback")
+    enable_structured_model(agent, monkeypatch)
+    next(r for r in runtime.registrations if r.key == "model:2").implementation.generate = generate
