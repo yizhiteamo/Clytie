@@ -3,10 +3,12 @@
 import asyncio
 import sqlite3
 import threading
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from clytie.agent.routing import error
+from clytie.agent.web_sharing import Selection
 from clytie.backup.coordination import run_sync
 from clytie.kernel.delivery import OwnedFinalization
 from clytie.kernel.ledger import Ledger
@@ -18,7 +20,7 @@ from . import test_kernel_service as tasks
 from .test_agent import event
 from .test_storage_agent import storage  # noqa: F401
 from .test_web_image_revocation import owned_agent  # noqa: F401
-from .test_web_sharing import choose, photos, read_page, register_web_models, setup
+from .test_web_sharing import choose, group, photos, read_page, register_web_models, setup
 
 
 async def search(home, monkeypatch, *, result=None):
@@ -394,3 +396,89 @@ async def test_image_seal_scope(tmp_path, case):
         )
     finally:
         db.close()
+
+
+@pytest.mark.usefixtures("owned_agent")
+@pytest.mark.parametrize(
+    "case", ["before", "exact", "over", "text", "group", "superseded", "tools", "retry"]
+)
+async def test_record_read_fault_after_model(tmp_path, monkeypatch, case):
+    result = {
+        "text": ModelTurn(usage={}, **choose(text="Fictional answer")),
+        "tools": ModelTurn(usage={}, **read_page(4)),
+        "retry": error("transient"),
+    }.get(case)
+    a, channel, model, parents = await search(tmp_path, monkeypatch, result=result)
+    notice = "Fictional fallback"
+    a.config["replies"] = {"fallback_private": notice}
+    fallback = AsyncMock(wraps=a._finish_failed_reply)
+    grant = Mock(side_effect=AssertionError("unexpected image grant"))
+    monkeypatch.setattr(a, "_finish_failed_reply", fallback)
+    monkeypatch.setattr(Selection, "grant", grant)
+    attempt, read = a._model_attempt, OwnedFinalization.read
+    faults = []
+
+    def unreadable():
+        faults.append(True)
+        raise sqlite3.OperationalError("fictional read failure")
+
+    async def once(owner, fn, *args, **kwargs):
+        if faults:
+            return await read(owner, fn, *args, **kwargs)
+        if case == "superseded":
+            parents[0].cancel("superseded")
+        return await read(owner, unreadable)
+
+    async def accounted(*args, **kwargs):
+        turn = await attempt(*args, **kwargs)
+        if parents and not faults:
+            # The final model ran for 18 of the 20 available seconds.
+            a.clock.advance({"before": 1, "over": 3}.get(case, 2))
+            monkeypatch.setattr(OwnedFinalization, "read", once)
+        return turn
+
+    monkeypatch.setattr(a, "_model_attempt", accounted)
+    try:
+        trace = await a.receive(group(a) if case == "group" else event(a))
+        await a.drain()
+        row = await check_accounting(a, trace)
+        assert faults == [True] and len(model.requests) == 2 and row["tool_rounds"] == 1
+        assert row["exec_status"] == "error" and row["notified"]
+        assert parents[0].reason == ("superseded" if case == "superseded" else None)
+        grant.assert_not_called()
+        rows = await run_sync(a.ledger, a.ledger.intents, trace)
+        assert [(r["reaction_state"], r["status"]) for r in rows if r["status_reaction"]] == [
+            ("accepted", "sent"),
+            ("running", "sent"),
+            ("failed", "sent"),
+        ]
+        business = [r for r in rows if not r["status_reaction"]]
+        if case == "before":
+            fallback.assert_awaited_once()
+            assert [(r["status"], r["attempts"]) for r in business] == [("sent", 1)]
+            assert len(channel.sent) == 1 and notice in channel.sent[0].parts[0].text
+        else:
+            fallback.assert_not_awaited()
+            assert not business and not channel.sent
+            assert row["error"]["code"] == "storage_read_failed"
+            failures = [
+                r
+                for r in await run_sync(a.ledger, a.ledger.rows, "audit")
+                if r["kind"] == "agent.failed" and r["trace_id"] == trace
+            ]
+            assert [r["code"] for r in failures] == ["storage_read_failed"]
+            assert [
+                fields
+                for level, name, fields in a.log.entries
+                if level == "error" and name == "agent.failed" and fields.get("trace_id") == trace
+            ] == [
+                {"trace_id": trace, "code": "storage_read_failed", "error_type": "OperationalError"}
+            ]
+        model.turns.append(choose(text="Next turn"))
+        await a.receive(group(a) if case == "group" else event(a))
+        await a.drain()
+        assert len(channel.sent) == 1 + int(case == "before")
+        assert channel.sent[-1].parts[0].text == "Next turn"
+        assert a.ledger._owner.status()["finalizers"] == 0
+    finally:
+        await a.host.close()

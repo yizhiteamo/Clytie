@@ -391,6 +391,12 @@ class Capability:
         return result
 
 
+class _ImageTaskReadFailure(Exception):
+    """The deadline is known, but the prior cancellation state is unavailable."""
+
+    code = "storage_read_failed"
+
+
 class Agent:
     def __init__(
         self,
@@ -1969,8 +1975,16 @@ class Agent:
                 and self.clock.now() >= record_deadline
             ):
                 token.raise_if_cancelled()
-                current = await finalization.read(self.ledger.get, "record", trace)
-                token.cancel("cancelled" if current["cancelled"] else "deadline")
+                # This read only distinguishes causes. Failure cannot restore
+                # eligibility for a private fallback after the task expired.
+                try:
+                    current = await finalization.read(self.ledger.get, "record", trace)
+                    cancelled = current["cancelled"]
+                except (StorageBusy, StorageCancelled, StorageFailed):
+                    raise
+                except Exception as exc:
+                    raise _ImageTaskReadFailure() from exc
+                token.cancel("cancelled" if cancelled else "deadline")
                 token.raise_if_cancelled()
             cursor.index = route.index
             if (
@@ -2760,8 +2774,15 @@ class Agent:
             if not token.cancelled:
                 raise
             await self.kernel.seal(trace, "cancelled", error={"code": "cancelled", "message": ""})
-        except (StorageBusy, StorageCancelled, StorageFailed) as exc:
+        except (StorageBusy, StorageCancelled, StorageFailed, _ImageTaskReadFailure) as exc:
             code = exc.code
+            if isinstance(exc, _ImageTaskReadFailure):
+                self.log.error(
+                    "agent.failed",
+                    trace_id=trace,
+                    code=code,
+                    error_type=type(exc.__cause__).__name__,
+                )
 
             def audit_storage_failure():
                 with self.ledger.transaction():
