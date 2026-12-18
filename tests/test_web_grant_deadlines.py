@@ -709,3 +709,87 @@ async def test_web_turn_return_before_waiter_resumes(tmp_path, monkeypatch, case
             assert len(photos(c)) == int(case != "read_only")
     finally:
         await finish(a)
+
+
+@pytest.mark.parametrize(
+    "mode", ["failed", "direct", "unavailable", "returned", "both", "chain", "skip"]
+)
+async def test_web_execution_intervals(tmp_path, monkeypatch, mode):
+    from functools import partial
+
+    from clytie.plugin_host import invocations
+    from clytie.sdk import PluginUnavailable
+
+    from .test_web_sharing import photos, register_web_models
+
+    a, c, m = await setup(
+        tmp_path,
+        monkeypatch,
+        read_page(3),
+        agent={"model_call_seconds": 30},
+        model_outage={"retry_backoff_seconds": []},
+    )
+    count = 3 if mode in ("chain", "skip") else 2
+    spares = await register_web_models(a, m, tmp_path, count)
+    if mode == "direct":
+        a.model_registration = None
+        a.model = m
+
+    calls, preparation, queue = [], [], []
+    read, dispatch = OwnedFinalization.read, invocations.dispatch
+
+    async def prepare(owner, fn, *args, **kw):
+        answer = await read(owner, fn, *args, **kw)
+        if getattr(fn, "__func__", None) is Sharing.readable:
+            preparation.append(fn.__self__.trace)
+            a.clock.advance(2)
+        return answer
+
+    async def queued(host, runtime, reg, point, *args, **kwargs):
+        if point == "model" and reg.key in ("model:2", "model:3"):
+            queue.append(reg.key)
+            a.clock.advance(1)
+            if mode == "skip" and reg.key == "model:2":
+                runtime.model_lifetime.cancel("plugin_disabled")
+        return await dispatch(host, runtime, reg, point, *args, **kwargs)
+
+    async def generate(index, request, cancel):
+        calls.append(index)
+        a.clock.advance((3, 0.75, 0.25)[index])
+        if index == 0 and mode == "returned":
+            return ModelTurn(finish="error", usage={}, error={"code": "model_error", "message": ""})
+        if index == 0 and mode in ("unavailable", "direct"):
+            raise PluginUnavailable("unavailable")
+        if index == 0 or mode == "both" or (mode == "chain" and index == 1):
+            raise RuntimeError("synthetic interruption")
+        return ModelTurn(usage={"input_tokens": 7, "output_tokens": 2}, **choose(1))
+
+    m.turns.append(partial(generate, 0))
+    for i, backend in enumerate(spares, 1):
+        backend.generate = partial(generate, i)
+    monkeypatch.setattr(OwnedFinalization, "read", prepare)
+    monkeypatch.setattr(invocations, "dispatch", queued)
+    try:
+        trace = await a.receive(event(a))
+        await a.drain()
+        assert calls == ([0, 2] if mode == "skip" else list(range(count)))
+        assert queue == ["model:2", "model:3"][: count - 1]
+        assert preparation == [trace] * count
+        assert a.ledger.get("record", trace)["model_calls"] == 2
+        assert len(a.ledger.rows("invocation")) == 1
+        audit = a.ledger.rows("audit")
+        assert not any(e["kind"] in ("model.retry", "model.late_result") for e in audit)
+        usage = [e for e in audit if e["kind"] == "model.usage"]
+        if mode == "both":
+            assert len(usage) == 1 and not photos(c)
+            return
+        assert len(usage) == 2 and len(photos(c)) == 1
+        row = usage[-1]
+        assert (row["plugin"], row["backend"]) == (f"picture-model-{count - 1}", f"model:{count}")
+        assert (row["input_tokens"], row["output_tokens"], row["timing"]) == (7, 2, "on_time")
+        assert [entry["backend"] for entry in row["fallback_from"]] == ["model", "model:2"][
+            : count - 1
+        ]
+        assert row["duration_ms"] == {"chain": 4000, "skip": 3250}.get(mode, 3750)
+    finally:
+        await finish(a)

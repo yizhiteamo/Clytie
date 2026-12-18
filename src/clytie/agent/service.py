@@ -688,7 +688,12 @@ class Agent:
                     )
                 route.selecting = bool(submitted.reply_image_candidates)
                 dispatch.start(route, submitted)
-                yield (submitted, child), observe
+                try:
+                    yield (submitted, child), observe
+                finally:
+                    # A backend failure costs execution time even when there
+                    # is no model result to attribute usage to.
+                    dispatch.finish_execution()
 
         check()
         if direct:

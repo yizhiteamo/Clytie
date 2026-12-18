@@ -62,9 +62,11 @@ class ImageDispatch:
         self.result = None
         self.started = self.clock.monotonic()
 
+    def finish_execution(self):
+        self.duration_ms += round((self.clock.monotonic() - self.started) * 1000)
+
     def returned(self, result, cancel):
         self.result = result
-        self.duration_ms += round((self.clock.monotonic() - self.started) * 1000)
         self.late = cancel.cancelled or self.clock.now() >= self.request.budget.deadline
 
 
