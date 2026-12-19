@@ -442,26 +442,48 @@ async def test_record_read_fault_after_model(tmp_path, monkeypatch, case):
     grant = Mock(side_effect=AssertionError("unexpected image grant"))
     monkeypatch.setattr(a, "_finish_failed_reply", fallback)
     monkeypatch.setattr(Selection, "grant", grant)
-    attempt, read = a._model_attempt, OwnedFinalization.read
-    faults = []
+    attempt, valid = a._model_attempt, Selection.valid
+    faults, claimed, observers = [], [], []
+    # Keep one identifiable StoreHandle callback for the record lookup.
+    monkeypatch.setattr(a.ledger, "get", a.ledger.get)
 
     def unreadable():
         faults.append(True)
         raise sqlite3.OperationalError("fictional read failure")
 
-    async def once(owner, fn, *args, **kwargs):
-        if faults:
-            return await read(owner, fn, *args, **kwargs)
-        if case == "superseded":
-            parents[0].cancel("superseded")
-        return await read(owner, unreadable)
+    def arm(owner, trace, target, params):
+        caller = asyncio.current_task()
+        read = owner.read
+
+        async def once(fn, *args, **kwargs):
+            if claimed or asyncio.current_task() is not caller or fn != target or args != params:
+                return await read(fn, *args, **kwargs)
+            # Claim before submitting either read. The owner has not executed the fault yet.
+            claimed.append(trace)
+            if case == "superseded":
+                parents[0].cancel("superseded")
+            observers.append(asyncio.create_task(owner.read(a.ledger.get, "record", trace)))
+            return await read(unreadable)
+
+        monkeypatch.setattr(owner, "read", once)
+
+    async def selecting(self, finalization):
+        pairs = [(slot.key, slot.asset) for slot in self.slots]
+        arm(finalization, self.scope.trace, self.scope.live, (pairs,))
+        return await valid(self, finalization)
 
     async def accounted(*args, **kwargs):
         turn = await attempt(*args, **kwargs)
         if parents and not faults:
             # The final model ran for 18 of the 20 available seconds.
             a.clock.advance({"before": 1, "over": 3}.get(case, 2))
-            monkeypatch.setattr(OwnedFinalization, "read", once)
+            if case == "before":
+                # At 19s selection validation runs in the record task.
+                monkeypatch.setattr(Selection, "valid", selecting)
+            else:
+                # At or after the deadline the model task reads the cancellation state.
+                trace = args[0].trace_id
+                arm(a.kernel.finalizations[trace], trace, a.ledger.get, ("record", trace))
         return turn
 
     monkeypatch.setattr(a, "_model_attempt", accounted)
@@ -470,6 +492,8 @@ async def test_record_read_fault_after_model(tmp_path, monkeypatch, case):
         await a.drain()
         row = await check_accounting(a, trace)
         assert faults == [True] and len(model.requests) == 2 and row["tool_rounds"] == 1
+        (observer,) = observers
+        assert claimed == [(await observer)["trace_id"]] == [trace]
         assert row["exec_status"] == "error" and row["notified"]
         assert parents[0].reason == ("superseded" if case == "superseded" else None)
         grant.assert_not_called()

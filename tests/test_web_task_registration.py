@@ -3,7 +3,7 @@
 import asyncio
 import sqlite3
 import threading
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from unittest.mock import AsyncMock
 
 import pytest
@@ -104,13 +104,20 @@ async def test_failed_search_registration(tmp_path, monkeypatch, point, second):
         c.features = lambda: features
     history = committed_batches(monkeypatch)
     initial, seen, crossed, drafted, registered = [], [], [], [], []
-    fault = []
-    armed = False
-    original = Ledger.get
+    fault, claimed, observers = [], [], []
+    # StoreHandle normally builds a fresh wrapper on each lookup.
+    if point == "plain":
+        monkeypatch.setattr(a.ledger, "get", a.ledger.get)
 
-    def read(db, table, key):
-        if table == "record" and armed and not fault:
-            db.db.set_authorizer(
+    @asynccontextmanager
+    async def reject_read(owner, operation, target, params, trace):
+        caller = asyncio.current_task()
+        submit = getattr(owner, operation)
+
+        def denied(*args, **kw):
+            # Install the real SQLite denial only inside this one owner command.
+            db = a.ledger.db
+            db.set_authorizer(
                 lambda op, name, *_: (
                     sqlite3.SQLITE_DENY
                     if op == sqlite3.SQLITE_READ and name == "record"
@@ -118,15 +125,24 @@ async def test_failed_search_registration(tmp_path, monkeypatch, point, second):
                 )
             )
             try:
-                return original(db, table, key)
+                return target(*args, **kw)
             except sqlite3.DatabaseError:
                 fault.append(True)
                 raise
             finally:
-                db.db.set_authorizer(lambda *_: sqlite3.SQLITE_OK)
-        return original(db, table, key)
+                db.set_authorizer(lambda *_: sqlite3.SQLITE_OK)
 
-    monkeypatch.setattr(Ledger, "get", read)
+        async def once(fn, *args, **kw):
+            if not claimed and asyncio.current_task() is caller and fn == target and args == params:
+                claimed.append(trace)
+                return await submit(denied, *args, **kw)
+            return await submit(fn, *args, **kw)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, operation, once)
+            # A different task can read this same record before validation reaches storage.
+            observers.append(await asyncio.create_task(owner.read(a.ledger.get, "record", trace)))
+            yield
 
     def advance():
         assert not crossed and a.clock.monotonic() == 18
@@ -163,23 +179,29 @@ async def test_failed_search_registration(tmp_path, monkeypatch, point, second):
         m.turns.append(timeout)
     valid, outgoing, persist = Selection.valid, a.outgoing, OwnedFinalization.persist
 
-    async def selecting(self, *args):
-        nonlocal armed
+    async def selecting(self, finalization):
         seen.append(True)
         if len(seen) == (2 if point == "recheck" else 1):
             advance()
-            armed = True
-        return await valid(self, *args)
+            pairs = [(slot.key, slot.asset) for slot in self.slots]
+            async with reject_read(
+                finalization, "read", self.scope.live, (pairs,), self.scope.trace
+            ):
+                return await valid(self, finalization)
+        return await valid(self, finalization)
 
     async def draft(*args, **kw):
-        nonlocal armed
         if kw.get("fallback"):
             drafted.append(True)
             if point == "construct":
                 advance()
         elif point == "plain":
             advance()
-            armed = True
+            trace = args[0]
+            async with reject_read(
+                a.kernel.finalizations[trace], "persist", a.ledger.get, ("record", trace), trace
+            ):
+                return await outgoing(*args, **kw)
         return await outgoing(*args, **kw)
 
     async def account(self, fn, *args, **kw):
@@ -240,6 +262,7 @@ async def test_failed_search_registration(tmp_path, monkeypatch, point, second):
         old, prior, previous_ack = initial[0]
         assert crossed == [point]
         assert len(fault) == int(point in ("pick", "plain", "recheck", "group"))
+        assert claimed == [r["trace_id"] for r in observers] == [trace] * len(fault)
         assert len(seen) == {"pick": 1, "recheck": 2, "group": 1}.get(point, 0)
         assert row["exec_status"] == "error" and row["notified"]
         code = (
