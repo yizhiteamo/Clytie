@@ -2441,14 +2441,29 @@ class Agent:
         token = self.kernel.tokens.setdefault(trace, CancelToken())
         self.kernel.record_tasks[trace] = asyncio.current_task()
         spoken_names = ()
-        ack_reason = None
+        ack_stage = None
+        caller_closed = False
 
-        async def acknowledge(text, assistant_index, snapshot, *, acceptance=None):
-            nonlocal ack_reason
-            if ack_reason != "not_accepted":
-                return
+        async def unsent(reason):
+            nonlocal ack_stage
+            ack_stage = "auditing"
+            await self.kernel.persist(trace, self._audit_unsent_ack, trace, reason)
+
+        async def abandoned_ack():
+            try:
+                await unsent("not_accepted")
+            except (Exception, asyncio.CancelledError) as audit_error:
+                # Preserve the original preparation failure and the failed lease.
+                self.log.error(
+                    "task.ack_audit_failed",
+                    trace_id=trace,
+                    error_type=type(audit_error).__name__,
+                )
+
+        async def prepare_ack(text, assistant_index, snapshot, acceptance):
+            nonlocal ack_stage
             if not text.strip():
-                ack_reason = "no_text"
+                await unsent("no_text")
             else:
                 register = self.kernel.business_registration(
                     trace, task_ack=True, acceptance=acceptance
@@ -2467,11 +2482,13 @@ class Agent:
                     task_ack=True,
                 )
                 if intents:
-                    # Registration owns the audit, including a confirmed veto. A lost
-                    # response must not cause the outer finally to guess the result.
-                    ack_reason = "registering"
+                    ack_stage = "delivery"
 
                     async def register_ack():
+                        nonlocal ack_stage
+                        # From submission on, only the transaction can say what
+                        # happened, including a confirmed veto or lost response.
+                        ack_stage = "submitted"
                         if not await register(intents):
                             return False
                         snapshot.messages[assistant_index] = snapshot.messages[
@@ -2487,10 +2504,30 @@ class Agent:
                         task_ack=True,
                         intents=intents,
                         register=register_ack,
+                        on_unregistered=abandoned_ack if acceptance is not None else None,
                     )
                     return
-                ack_reason = "outbound_blocked" if intents is None else "no_text"
-            await self.kernel.persist(trace, self._audit_unsent_ack, trace, ack_reason)
+                await unsent("outbound_blocked" if intents is None else "no_text")
+
+        async def acknowledge(text, assistant_index, snapshot, *, acceptance=None):
+            nonlocal ack_stage
+            if ack_stage != "candidate":
+                return
+            if acceptance is None:
+                # An ordinary heavy tool can be the first eligible feedback
+                # even when a different tool has already upgraded the record.
+                return await prepare_ack(text, assistant_index, snapshot, None)
+            if caller_closed:
+                return
+            # Claim before the first suspension. The record worker can exit
+            # during any of the outbound checks without cancelling this executor.
+            ack_stage = "preparing"
+            try:
+                await prepare_ack(text, assistant_index, snapshot, acceptance)
+            except BaseException:
+                if ack_stage == "preparing":
+                    await abandoned_ack()
+                raise
 
         try:
             if not proactive and actor is not None and actor.role == "owner":
@@ -2587,7 +2624,7 @@ class Agent:
                         )
                         for call in turn.tool_calls
                     ):
-                        ack_reason = ack_reason or "not_accepted"
+                        ack_stage = ack_stage or "candidate"
                         on_accepted = partial(
                             acknowledge, turn.text or "", len(snapshot.messages), snapshot
                         )
@@ -2838,8 +2875,9 @@ class Agent:
             )
         finally:
             try:
-                if ack_reason == "not_accepted":
-                    await self.kernel.persist(trace, self._audit_unsent_ack, trace, ack_reason)
+                caller_closed = True
+                if ack_stage == "candidate":
+                    await self.kernel.persist(trace, self._audit_unsent_ack, trace, "not_accepted")
             finally:
                 self.kernel.record_tasks.pop(trace, None)
                 self.memory.sessions.pop(trace, None)

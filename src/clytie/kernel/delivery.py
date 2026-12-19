@@ -546,14 +546,26 @@ class Delivery:
                 return (await finalization.persist(self.ledger.get, "intent", intent_id))["status"]
             await self.clock.sleep(delay)
 
-    async def deliver(self, trace, *, finalization=None, task_ack=False, intents=(), register=None):
+    async def deliver(
+        self,
+        trace,
+        *,
+        finalization=None,
+        task_ack=False,
+        intents=(),
+        register=None,
+        on_unregistered=None,
+    ):
         operation = finalization or OwnedFinalization(self)
         follow = operation.follow if finalization is not None else operation.run
         return await follow(
-            self._owned_deliver(trace, operation, task_ack, intents, register), cancel=lambda: None
+            self._owned_deliver(trace, operation, task_ack, intents, register, on_unregistered),
+            cancel=lambda: None,
         )
 
-    async def _owned_deliver(self, trace, finalization, task_ack, intents, register):
+    async def _owned_deliver(
+        self, trace, finalization, task_ack, intents, register, on_unregistered=None
+    ):
         task = asyncio.current_task()
         self.workers.add(task)
         try:
@@ -564,6 +576,9 @@ class Delivery:
                 route = (record["channel_id"], record["conversation_id"])
             lane = self._conversations.setdefault(route, ConversationDelivery())
             async with lane.register:
+                # Only this protected worker knows if it exited before starting
+                # registration. Its caller may simply have stopped waiting.
+                on_unregistered = None
                 if register is not None and await register() is False:
                     return {}
                 # Enqueue in registration order. Later groups can persist their intents
@@ -575,6 +590,10 @@ class Delivery:
             if self.on_complete and not task_ack:
                 await self.on_complete(trace)
             return outcomes
+        except BaseException:
+            if on_unregistered is not None:
+                await on_unregistered()
+            raise
         finally:
             self.workers.discard(task)
 
