@@ -92,12 +92,12 @@ class TaskSlots:
         self.running = set()
         self.stopping = False
 
-    def request(self, trace, actor):
+    def request(self, trace, actor, *, stamp=None):
         grant = asyncio.get_running_loop().create_future()
         if self.stopping:
             grant.set_result(None)
         else:
-            self.pending[trace] = (actor, self.clock.monotonic(), grant)
+            self.pending[trace] = (actor, self.clock.monotonic(), grant, stamp)
             self._pump()
         return grant
 
@@ -107,14 +107,15 @@ class TaskSlots:
             trace = next(
                 (
                     key
-                    for key, (actor, submitted, _) in self.pending.items()
+                    for key, (actor, submitted, _, _) in self.pending.items()
                     if _has_priority(self.clock, actor, submitted)
                 ),
                 next(iter(self.pending)),
             )
-            _, submitted, grant = self.pending.pop(trace)
+            _, submitted, grant, stamp = self.pending.pop(trace)
+            at = stamp() if stamp is not None else self.clock.now()
             self.running.add(trace)
-            grant.set_result((self.clock.now(), self.clock.monotonic() - submitted))
+            grant.set_result((at, self.clock.monotonic() - submitted))
 
     def cancel_wait(self, trace):
         item = self.pending.pop(trace, None)

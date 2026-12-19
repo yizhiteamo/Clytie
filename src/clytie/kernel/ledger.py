@@ -94,6 +94,70 @@ class _RejectImageSeal(Exception):
     """Abort this transaction only. The command still owns cancellation."""
 
 
+class ImageTaskWindow:
+    """Publish the grant synchronously, even when its ledger write is queued."""
+
+    def __init__(self, clock, token, seconds):
+        self.clock, self.token = clock, token
+        self.seconds = seconds
+        self._lock = Lock()
+        self._deadline = None
+
+    def grant(self):
+        with self._lock:
+            if self._deadline is not None:
+                raise RuntimeError("duplicate image task grant")
+            at = self.clock.now()
+            self._deadline = at + timedelta(seconds=self.seconds)
+            return at
+
+    def expired(self, persisted=None):
+        with self._lock:
+            if persisted is not None and persisted != self._deadline:
+                raise LedgerError("image_deadline_mismatch", "inconsistent task deadline")
+            return self._deadline is not None and self.clock.now() >= self._deadline
+
+
+class _ImageBatch:
+    """One reversible business registration, independent of earlier deliveries."""
+
+    def __init__(self, window):
+        self.window = window
+        self.original = None
+        self.ids = ()
+
+    def watch(self, record, intents):
+        self.original = record.copy()
+        self.ids = tuple(i.intent_id for i in intents)
+
+    def prepare(self):
+        if self.original is None:
+            return None
+        deadline = self.original.get("deadline")
+        persisted = datetime.fromisoformat(deadline) if deadline else None
+
+        def decide():
+            # Under the storage owner's commit lock. Never do SQL or wait for the loop here.
+            if self.original["cancelled"] or self.window.token.cancelled:
+                raise _RejectImageSeal(ImageSealCancellation.CANCELLED)
+            if self.window.expired(persisted):
+                raise _RejectImageSeal(ImageSealCancellation.DEADLINE)
+
+        return decide
+
+    @contextmanager
+    def after_rollback(self, ledger):
+        if ledger.db.in_transaction:
+            raise LedgerError("seal_rollback_unknown", "seal still in transaction") from None
+        with ledger.transaction():
+            restored = ledger.get("record", self.original["trace_id"])
+            if restored != self.original or any(
+                ledger.get("intent", k) is not None for k in self.ids
+            ):
+                raise LedgerError("seal_rollback_unknown", "seal rollback not confirmed") from None
+            yield restored
+
+
 class AttemptRejected(Exception):
     """A business veto raised from the last reversible commit check."""
 
@@ -1092,42 +1156,19 @@ class Ledger:
         *,
         web_sources=None,
         web_guarded=(),
-        image_token=None,
+        image_window=None,
     ):
         if status not in EXEC_TERMINAL:
             raise ValueError("execution must end in terminal state")
-        original = None
-        registered = ()
-
-        def prepare():
-            if original is None:
-                return None
-            deadline = datetime.fromisoformat(original["deadline"])
-
-            def decide():
-                # Sample live state under the owner's commit lock. No SQL here.
-                now = self.clock.now()
-                if original["cancelled"] or image_token.cancelled:
-                    raise _RejectImageSeal(ImageSealCancellation.CANCELLED)
-                if now >= deadline:
-                    raise _RejectImageSeal(ImageSealCancellation.DEADLINE)
-
-            return decide
-
+        batch = _ImageBatch(image_window) if image_window and (status == "ok" or intents) else None
         try:
-            with self.transaction(prepare_commit=prepare if image_token is not None else None):
+            with self.transaction(prepare_commit=batch.prepare if batch else None):
                 r = self.get("record", trace)
                 if r["exec_status"] in EXEC_TERMINAL:
                     self.audit("late_execution", trace_id=trace, status=status)
                     return False
-                if (
-                    image_token is not None
-                    and status == "ok"
-                    and r["kind"] == "task"
-                    and r.get("slot_acquired_at")
-                    and r["deadline"]
-                ):
-                    original = r.copy()
+                if batch:
+                    batch.watch(r, intents)
                 if status != "cancelled" and not r["cancelled"]:
                     if web_sources:
                         # Retention may have run between the agent's read and this transaction.
@@ -1141,25 +1182,21 @@ class Ledger:
                                 if i.intent_id not in web_guarded and i.intent_id not in web_sources
                             ]
                     self._register(r, intents, web_sources=web_sources)
-                    if original is not None:
-                        registered = tuple(i.intent_id for i in intents)
                 self._end_execution(r, status, error)
             return True
         except _RejectImageSeal as rejection:
-            # SQLite rollback errors propagate. Source associations are embedded
-            # in the new intent rows. Never undo receipts from earlier commits.
-            if self.db.in_transaction:
-                raise LedgerError("seal_rollback_unknown", "seal still in transaction") from None
-            with self.transaction():
-                restored = self.get("record", trace)
-                if restored != original or any(
-                    self.get("intent", key) is not None for key in registered
+            reason = rejection.args[0]
+            with batch.after_rollback(self) as restored:
+                # Time alone vetoes the fallback, not the already known failure.
+                if (
+                    status == "error"
+                    and reason == ImageSealCancellation.DEADLINE
+                    and not image_window.token.cancelled
                 ):
-                    raise LedgerError(
-                        "seal_rollback_unknown", "seal rollback not confirmed"
-                    ) from None
+                    self._end_execution(restored, status, error)
+                    return True
                 self._end_execution(restored, "cancelled", {"code": "cancelled", "message": ""})
-            return rejection.args[0]
+            return reason
 
     def intents(self, trace):
         return [r for r in self.rows("intent") if r["trace_id"] == trace]

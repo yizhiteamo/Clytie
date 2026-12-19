@@ -11,7 +11,7 @@ from clytie.agent.routing import error
 from clytie.agent.web_sharing import Selection
 from clytie.backup.coordination import run_sync
 from clytie.kernel.delivery import OwnedFinalization
-from clytie.kernel.ledger import Ledger
+from clytie.kernel.ledger import ImageTaskWindow, Ledger
 from clytie.sdk import CancelToken
 from clytie.sdk.types import DeliverySplit, ModelTurn, ToolCall
 from clytie.storage.owner import Command
@@ -225,11 +225,16 @@ async def test_image_task_after_usage(tmp_path, monkeypatch, outcome, reason):
 
 
 @pytest.mark.usefixtures("owned_agent")
-@pytest.mark.parametrize("failure", ["commit", "rollback", "cancel_commit", "lost_response"])
-async def test_image_seal_storage_failure(tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize(
+    "failure", ["commit", "rollback", "verify", "cancel_commit", "lost_response"]
+)
+@pytest.mark.parametrize("expected", ["ok", "error"])
+async def test_image_seal_storage_failure(tmp_path, monkeypatch, failure, expected):
     from clytie.kernel.service import ImageSealFailure
 
-    a, c, _, parents = await search(tmp_path, monkeypatch)
+    result = error("invalid_response") if expected == "error" else None
+    a, c, _, parents = await search(tmp_path, monkeypatch, result=result)
+    a.config["replies"] = {"fallback_private": "Fictional notice"}
     original = Ledger.seal
     calls, transactions, statements, settled = [], [], [], []
     settle = a._settle_record
@@ -241,6 +246,9 @@ async def test_image_seal_storage_failure(tmp_path, monkeypatch, failure):
             settled.append(exc.__cause__)
 
     def authorize(op, arg, *_):
+        if op == sqlite3.SQLITE_READ and failure == "verify" and "ROLLBACK" in statements:
+            transactions.append("verify")
+            return sqlite3.SQLITE_DENY
         if op == sqlite3.SQLITE_TRANSACTION:
             transactions.append(arg)
             if (failure == "rollback" and arg == "ROLLBACK") or (
@@ -249,11 +257,26 @@ async def test_image_seal_storage_failure(tmp_path, monkeypatch, failure):
                 return sqlite3.SQLITE_DENY
         return sqlite3.SQLITE_OK
 
+    get = Ledger.get
+
+    def verifying(db, table, key):
+        if (
+            failure == "verify"
+            and "ROLLBACK" in statements
+            and not settled
+            and "verify" not in transactions
+        ):
+            # Re-prepare the SELECT instead of reusing the pre-rollback statement.
+            db.db.set_authorizer(authorize)
+        return get(db, table, key)
+
+    monkeypatch.setattr(Ledger, "get", verifying)
+
     def inject(db, trace, status, *args, **kwargs):
         calls.append(status)
         if len(calls) > 1:
             return original(db, trace, status, *args, **kwargs)
-        if failure in ("rollback", "cancel_commit"):
+        if failure in ("rollback", "cancel_commit", "verify"):
             db.clock.advance(2)
         # The authorizer observes statement preparation. The second BEGIN
         # may use a cached statement, so count executions via the trace callback.
@@ -280,17 +303,19 @@ async def test_image_seal_storage_failure(tmp_path, monkeypatch, failure):
         business = [
             r for r in await run_sync(a.ledger, a.ledger.intents, trace) if not r["status_reaction"]
         ]
-        assert calls == ["ok"] and not c.sent and not row["notified"]
+        assert calls == [expected] and not c.sent and not row["notified"]
         assert parents[0].reason is None and not row["cancelled"]
         assert len(settled) == 1
         if failure == "lost_response":
             assert isinstance(settled[0], TimeoutError)
-            assert row["exec_status"] == "ok" and business
+            assert row["exec_status"] == expected and business
             assert all(r["attempts"] == 0 for r in business)
         else:
             assert isinstance(settled[0], sqlite3.DatabaseError)
             assert row["exec_status"] == "running" and not business
-            assert ("ROLLBACK" if failure == "rollback" else "COMMIT") in transactions
+            assert {"rollback": "ROLLBACK", "verify": "verify"}.get(
+                failure, "COMMIT"
+            ) in transactions
             if failure == "cancel_commit":
                 assert [op for op in statements if op in {"BEGIN", "ROLLBACK"}][:3] == [
                     "BEGIN",
@@ -329,8 +354,9 @@ async def test_cancelled_image_seal_keeps_earlier_delivery(tmp_path):
     kernel, channel, clock = tasks.setup(tmp_path)
     db = kernel.ledger
     trace = await claim_task(kernel)
-    kernel.image_tasks.add(trace)
     token = kernel.tokens[trace] = CancelToken()
+    kernel.image_tasks[trace] = ImageTaskWindow(clock, token, 20)
+    kernel.image_tasks[trace].grant()
     task = db.get("record", trace)
     unknown, pending, discarded = [tasks.reply(task) for _ in range(3)]
     first, last = [
@@ -379,7 +405,8 @@ async def test_image_seal_scope(tmp_path, case):
     trace = await claim_task(kernel)
     token = kernel.tokens[trace] = CancelToken()
     if case != "ordinary":
-        kernel.image_tasks.add(trace)
+        kernel.image_tasks[trace] = ImageTaskWindow(clock, token, 20)
+        kernel.image_tasks[trace].grant()
     if case == "terminal":
         assert db.seal(trace, "denied")
     clock.advance(20)

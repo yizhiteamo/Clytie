@@ -2845,8 +2845,14 @@ class Agent:
             and catch_up.outage_minutes is not None
             and all(e.event_id in catch_up.historical for e in events)
         )
+        window = self.kernel.image_tasks.get(trace)
+
+        def in_time():
+            return window is None or not window.expired()
+
         send_notice = (
             not proactive
+            and in_time()
             and not recovery
             and conversation.kind == "private"
             and not token.cancelled
@@ -2862,17 +2868,22 @@ class Agent:
         # also exclude the last delivered candidate. Ordinary replies keep their own delivery lanes.
         lock = (
             self.reply_notices.send_locks[kind]
-            if send_notice and self.reply_notices.generated
+            if send_notice and in_time() and self.reply_notices.generated
             else nullcontext()
         )
         async with lock:
-            if send_notice and not token.cancelled and not self._inbound_blocked():
+            if send_notice and in_time() and not token.cancelled and not self._inbound_blocked():
                 if kind != "network_wait" or conversation.conversation_id not in state.notified:
                     if kind == "network_wait":
                         state.notified.add(conversation.conversation_id)
                     text = await self.reply_notices.select(kind)
-                if text and not await self.outbound.check(
-                    text, conversation.scene, spoken_names=spoken_names
+                if (
+                    text
+                    and in_time()
+                    and not await self.outbound.check(
+                        text, conversation.scene, spoken_names=spoken_names
+                    )
+                    and in_time()
                 ):
                     try:
                         intents = await self.outgoing(

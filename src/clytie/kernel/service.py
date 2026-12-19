@@ -5,6 +5,7 @@ import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta
+from functools import partial
 from uuid import uuid4
 
 from clytie.backup.coordination import run_sync
@@ -16,7 +17,7 @@ from clytie.sdk.types import BusEvent, Denial, Invocation, TaskSummary, ToolResu
 from .delivery import Delivery, OwnedFinalization
 from .events import EventBus, background
 from .feed import feed_conversation
-from .ledger import EXEC_TERMINAL, ImageSealCancellation, dump
+from .ledger import EXEC_TERMINAL, ImageSealCancellation, ImageTaskWindow, dump
 from .projection import capability_origin, visible
 from .query import record_timings
 from .queue import ConversationQueue, TaskSlots
@@ -60,7 +61,7 @@ class Kernel:
         self.quota = quota or (lambda actor, tool: False)
         self.observe, self.task_completed = observe, task_completed
         self.log = log or HostLog()
-        self.image_tasks = set()
+        self.image_tasks = {}
         self.subscribers, self.events, self.tokens, self.tasks = [], [], {}, {}
         self.bus = event_bus or EventBus(clock, self.log, lambda cid, e: self.subscribers)
         self.queue = ConversationQueue(
@@ -366,6 +367,7 @@ class Kernel:
         seconds = timeout_s or default
         if seconds > self.max_task_seconds:
             self.log.warning("task.timeout_capped", tool=call.tool)
+        timeout = min(default if image_task else seconds, self.max_task_seconds)
         claim_id = uuid4().hex
         inv, first = await finalization.persist(
             self.ledger.claim_invocation,
@@ -373,7 +375,7 @@ class Kernel:
             plugin_id,
             call,
             key,
-            timeout=min(default if image_task else seconds, self.max_task_seconds),
+            timeout=timeout,
             invocation_id=claim_id,
             schema=schema or {},
             proactive_limit=proactive_limit,
@@ -388,10 +390,13 @@ class Kernel:
             return await finalization.persist(self._existing, inv)
         token = self.tokens.setdefault(trace, CancelToken())
         if first:
+            window = None
             if image_task:
-                self.image_tasks.add(trace)
+                window = self.image_tasks[trace] = ImageTaskWindow(self.clock, token, timeout)
             self.queue.release(r["conversation_id"], self.queued.get(trace))
-            grant = self.task_slots.request(trace, invocation.actor)
+            grant = self.task_slots.request(
+                trace, invocation.actor, stamp=window.grant if window else None
+            )
             state["enrolled"] = True
             queued = not grant.done()
 
@@ -672,26 +677,29 @@ class Kernel:
     ):
         if any(i.kind == "react" and i.intent_id not in self._reaction_exceptions for i in intents):
             raise ValueError("record cannot react without a declared exception")
-        image_task = trace in self.image_tasks
-        token = self.tokens[trace] if image_task and status == "ok" else None
+        window = self.image_tasks.get(trace)
+        seal = self.ledger.seal
+        if window:
+            # Only live control state is shared. Business arguments still pass through
+            # the storage handle's snapshot, including each intent and its sources.
+            seal = partial(seal, image_window=window)
         try:
             outcome = await self.persist(
                 trace,
-                self.ledger.seal,
+                seal,
                 trace,
                 status,
                 intents,
                 error,
                 web_sources=web_sources,
                 web_guarded=web_guarded,
-                image_token=token,
             )
             if isinstance(outcome, ImageSealCancellation):
                 # Cancellation is durable now. Only touch asyncio on this loop.
-                token.cancel(outcome.value)
+                window.token.cancel(outcome.value)
             await self.complete(trace)
         except Exception as exc:
-            if not image_task:
+            if not window:
                 raise
             raise ImageSealFailure("image task finalization failed") from exc
 
@@ -724,7 +732,7 @@ class Kernel:
         r = await self.persist(trace, self._complete_record, trace)
         if r is None:
             return
-        self.image_tasks.discard(trace)
+        self.image_tasks.pop(trace, None)
         self.task_slots.release(trace)
         self.log.info(
             "record.completed",
