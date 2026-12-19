@@ -2,7 +2,8 @@
 
 import asyncio
 import re
-from contextlib import contextmanager
+import sqlite3
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -14,6 +15,7 @@ from clytie.plugin_host.material_images import HostedToolResult, image_task_dead
 from clytie.plugin_host.support import HostLog
 from clytie.sdk import CancelToken
 from clytie.sdk.types import BusEvent, Denial, Invocation, TaskSummary, ToolResult
+from clytie.storage.owner import StorageBusy, StorageCancelled, StorageFailed
 
 from .delivery import Delivery, OwnedFinalization
 from .events import EventBus, background
@@ -46,6 +48,7 @@ class _SearchAcceptance:
 
     window: ImageTaskWindow
     deadline_rejected: bool = False
+    registration_failed: bool = False
 
 
 class Kernel:
@@ -282,7 +285,23 @@ class Kernel:
 
         return await follow(invoke(), cancel=cancel)
 
-    async def _acquire_task_slot(self, trace, grant, token, state, finalization):
+    def _search_write_failed(self, trace, operation, exc):
+        # The caller can lose the exception when cancellation grace expires.
+        # Report at the write boundary, without exposing arbitrary exception names.
+        known = (StorageBusy, StorageCancelled, StorageFailed, sqlite3.DatabaseError, TimeoutError)
+        with suppress(Exception, asyncio.CancelledError):
+            self.log.error(
+                "task.slot_write_failed"
+                if operation == "acquire_task_slot"
+                else "task.feedback_failed",
+                trace_id=trace,
+                operation=operation,
+                error_type=next(
+                    (kind.__name__ for kind in known if isinstance(exc, kind)), "other"
+                ),
+            )
+
+    async def _acquire_task_slot(self, trace, grant, token, state, finalization, search):
         if not grant.done() and not state["cancelled"]:
             cancelled = asyncio.create_task(token.wait())
             try:
@@ -296,7 +315,14 @@ class Kernel:
         if grant.result() is None:
             token.cancel("cancelled")
             return False
-        acquired = await finalization.persist(self.ledger.acquire_task_slot, trace, *grant.result())
+        try:
+            acquired = await finalization.persist(
+                self.ledger.acquire_task_slot, trace, *grant.result()
+            )
+        except Exception as exc:
+            if search:
+                self._search_write_failed(trace, "acquire_task_slot", exc)
+            raise
         if not acquired:
             self.task_slots.release(trace)
         return acquired
@@ -313,13 +339,13 @@ class Kernel:
             self.task_slots.cancel_wait(trace)
             # Even a completed slot task can have failed. Preserve the original
             # feedback exception (in particular an uncertain registration).
-            try:
+            with suppress(Exception, asyncio.CancelledError):
                 await asyncio.shield(acquisition)
-            except (Exception, asyncio.CancelledError) as exc:
-                self.log.error(
-                    "task.slot_write_failed", trace_id=trace, error_type=type(exc).__name__
-                )
-            if state["cancelled"] and isinstance(feedback_error, Exception):
+            if (
+                state["cancelled"]
+                and not acceptance.registration_failed
+                and isinstance(feedback_error, Exception)
+            ):
                 self.log.error(
                     "task.feedback_failed",
                     trace_id=trace,
@@ -327,15 +353,7 @@ class Kernel:
                 )
             raise
 
-        try:
-            acquired = await asyncio.shield(acquisition)
-        except Exception as exc:
-            if state["cancelled"]:
-                # The record worker already left while this executor unwound.
-                self.log.error(
-                    "task.slot_write_failed", trace_id=trace, error_type=type(exc).__name__
-                )
-            raise
+        acquired = await asyncio.shield(acquisition)
         if not acquired:
             state["cancelled"] = True
         elif acceptance.deadline_rejected:
@@ -473,7 +491,9 @@ class Kernel:
             )
             acquisition = finalization.track(
                 asyncio.create_task(
-                    self._acquire_task_slot(trace, grant, token, state, finalization)
+                    self._acquire_task_slot(
+                        trace, grant, token, state, finalization, window is not None
+                    )
                 )
             )
             if window is not None:
@@ -740,6 +760,9 @@ class Kernel:
             except Exception as exc:
                 if not window:
                     raise
+                if task_ack and acceptance is not None:
+                    acceptance.registration_failed = True
+                    self._search_write_failed(trace, "register_intents", exc)
                 raise ImageSealFailure("image task registration failed") from exc
             if isinstance(outcome, ImageSealCancellation):
                 if acceptance is not None and outcome is ImageSealCancellation.DEADLINE:
