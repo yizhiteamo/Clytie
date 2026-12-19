@@ -12,6 +12,10 @@ from .process_timeouts import PROCESS_WAIT_TIMEOUT
 
 ROOT = Path(__file__).resolve().parents[1]
 SCOPE = runpy.run_path(str(ROOT / "scripts/ci_scope.py"))
+SPEC_READERS = {
+    "docs/architecture/agent-spec.md": "tests/test_agent_relationship.py",
+    "docs/architecture/speech-style-spec.md": "tests/test_speech_style.py",
+}
 
 
 @pytest.mark.parametrize(
@@ -19,7 +23,15 @@ SCOPE = runpy.run_path(str(ROOT / "scripts/ci_scope.py"))
     [
         (["README.md", "AGENTS.md", "docs/design/topic.md"], "docs"),
         (["docs/image.svg", "docs/nested/schema.json"], "docs"),
-        (["docs/architecture/agent-spec.md"], "full"),
+        (["docs/architecture/agent-spec.md"], "specs"),
+        (["docs/architecture/speech-style-spec.md"], "specs"),
+        (["AGENTS.md", *SPEC_READERS, "docs/roadmap.md"], "specs"),
+        (["src/clytie/main.py", *SPEC_READERS], "full"),
+        ([*SPEC_READERS, "tests/test_ci_scope.py"], "full"),
+        ([*SPEC_READERS, ".github/workflows/ci.yml"], "full"),
+        ([*SPEC_READERS, "docs/../app.py"], "full"),
+        (["docs/architecture/AGENT-spec.md"], "full"),
+        (["docs/bad\\nname.md"], "full"),
         (["README.md", "src/clytie/main.py"], "full"),
         (["plugins/example/README.md"], "full"),
         ([], "full"),
@@ -42,7 +54,8 @@ def test_classify_changed_files(files, expected):
     assert SCOPE["classify_files"](files) == expected
 
 
-def test_repository_documents_mentioned_in_tests_require_full_ci():
+def test_all_document_readers_are_covered_by_spec_checks():
+    assert SCOPE["TEST_DOCUMENTS"] == SPEC_READERS.keys()
     documents = sorted(
         path.relative_to(ROOT).as_posix() for path in (ROOT / "docs").rglob("*") if path.is_file()
     )
@@ -50,17 +63,27 @@ def test_repository_documents_mentioned_in_tests_require_full_ci():
     missing = []
     for test_root in test_roots:
         for source in sorted(test_root.rglob("*.py")):
+            # This module uses document paths as classification inputs only.
+            if source == Path(__file__).resolve():
+                continue
+            reader = source.relative_to(ROOT).as_posix()
             for line_number, line in enumerate(source.read_text(encoding="utf-8").splitlines(), 1):
                 for document in documents:
-                    if document in line and document not in SCOPE["TEST_DOCUMENTS"]:
+                    if document in line and SPEC_READERS.get(document) != reader:
                         missing.append(
                             f"{document}: {source.relative_to(ROOT).as_posix()}:{line_number}"
                         )
-    assert not missing, "Add test document dependencies to TEST_DOCUMENTS:\n" + "\n".join(missing)
+    assert not missing, (
+        "Register document readers and include them in the spec checks:\n" + "\n".join(missing)
+    )
 
 
 def test_cli_file_list_and_invalid_input():
-    for value, expected in [(' ["docs/topic.md"] ', "docs"), ("invalid", "full")]:
+    for value, expected in [
+        (' ["docs/topic.md"] ', "docs"),
+        (json.dumps(list(SPEC_READERS)), "specs"),
+        ("invalid", "full"),
+    ]:
         result = subprocess.run(
             [sys.executable, str(ROOT / "scripts/ci_scope.py")],
             input=value,
@@ -109,6 +132,22 @@ def test_github_compare_uses_event_range_and_checks_both_rename_paths(tmp_path, 
     assert github_scope(event_name, tmp_path / "absent", tmp_path) == "full"
     event.write_text("{}")
     assert github_scope(event_name, event, tmp_path) == "full"
+    for document in SPEC_READERS:
+        path = tmp_path / document
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("fictional specification")
+    git("add", "docs")
+    git("commit", "-qm", "add specifications")
+    specs = git("rev-parse", "HEAD")
+    assert scope(end=specs) == "specs"
+    git("mv", "docs/architecture/agent-spec.md", "docs/renamed.md")
+    git("commit", "-qm", "move a required specification")
+    assert scope(start=specs, end=git("rev-parse", "HEAD")) == "full"
+    git("checkout", "-q", "--detach", specs)
+    git("rm", "-q", "docs/architecture/speech-style-spec.md")
+    git("commit", "-qm", "delete a required specification")
+    assert scope(start=specs, end=git("rev-parse", "HEAD")) == "full"
+    git("checkout", "-q", "--detach", head)
     git("mv", "code.py", "code.md")
     git("commit", "-qm", "rename code into documentation")
     renamed = git("rev-parse", "HEAD")
@@ -144,12 +183,19 @@ def test_workflow_keeps_required_matrix_and_gates_only_post_scan_steps():
     steps = job["steps"]
     scan = next(i for i, s in enumerate(steps) if s.get("name") == "Public content scan")
     assert all("if" not in s for s in steps[: scan + 1])
-    assert all(s.get("if") == "steps.scope.outputs.scope != 'docs'" for s in steps[scan + 1 :])
+    specs = steps[scan + 1]
+    assert specs["if"] == "steps.scope.outputs.scope == 'specs'"
+    assert specs["run"].split() == ["uv", "run", "--no-sync", "pytest", *SPEC_READERS.values()]
+    full_guard = "steps.scope.outputs.scope != 'docs' && steps.scope.outputs.scope != 'specs'"
+    assert all(s.get("if") == full_guard for s in steps[scan + 2 :])
     offline = next(s for s in steps if s.get("id") == "offline_tests")
     assert "pytest -n auto --dist loadgroup" in offline["run"]
+    assert "--durations=25" in offline["run"].split()
+    assert offline["timeout-minutes"] == 45
     scope = next(s for s in steps if s.get("id") == "scope")
     assert "scope=full" in scope["run"]
     assert "--github" in scope["run"]
+    assert '[[ "$result" == "docs" || "$result" == "specs" ]]' in scope["run"]
 
 
 @pytest.mark.parametrize("assertion", ["pass", "assert False"], ids=["passed", "failed"])
