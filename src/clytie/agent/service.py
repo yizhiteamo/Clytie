@@ -2443,14 +2443,16 @@ class Agent:
         spoken_names = ()
         ack_reason = None
 
-        async def acknowledge(text, assistant_index, snapshot):
+        async def acknowledge(text, assistant_index, snapshot, *, acceptance=None):
             nonlocal ack_reason
             if ack_reason != "not_accepted":
                 return
             if not text.strip():
                 ack_reason = "no_text"
             else:
-                register = self.kernel.business_registration(trace, task_ack=True)
+                register = self.kernel.business_registration(
+                    trace, task_ack=True, acceptance=acceptance
+                )
                 intents = await self.outgoing(
                     trace,
                     conversation,

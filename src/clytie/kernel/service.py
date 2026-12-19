@@ -4,6 +4,7 @@ import asyncio
 import re
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import partial
 from uuid import uuid4
@@ -37,6 +38,14 @@ def record_scope(trace):
 
 class ImageSealFailure(RuntimeError):
     """An uncertain registration or terminal write must not trigger a fallback."""
+
+
+@dataclass
+class _SearchAcceptance:
+    """Loop-local result of the first search feedback, even after record cleanup."""
+
+    window: ImageTaskWindow
+    deadline_rejected: bool = False
 
 
 class Kernel:
@@ -292,6 +301,46 @@ class Kernel:
             self.task_slots.release(trace)
         return acquired
 
+    async def _accept_search(self, trace, window, feedback, acquisition, finalization, state):
+        # Feedback can finish while still queued. Only join after leaving the
+        # registration lane, never from inside a storage command.
+        acceptance = _SearchAcceptance(window)
+        try:
+            await self.reactions.request(trace, "accepted", finalization=finalization)
+            if feedback is not None:
+                await feedback(acceptance=acceptance)
+        except BaseException as feedback_error:
+            self.task_slots.cancel_wait(trace)
+            # Even a completed slot task can have failed. Preserve the original
+            # feedback exception (in particular an uncertain registration).
+            try:
+                await asyncio.shield(acquisition)
+            except (Exception, asyncio.CancelledError) as exc:
+                self.log.error(
+                    "task.slot_write_failed", trace_id=trace, error_type=type(exc).__name__
+                )
+            if state["cancelled"] and isinstance(feedback_error, Exception):
+                self.log.error(
+                    "task.feedback_failed",
+                    trace_id=trace,
+                    error_type=type(feedback_error.__cause__ or feedback_error).__name__,
+                )
+            raise
+
+        try:
+            acquired = await asyncio.shield(acquisition)
+        except Exception as exc:
+            if state["cancelled"]:
+                # The record worker already left while this executor unwound.
+                self.log.error(
+                    "task.slot_write_failed", trace_id=trace, error_type=type(exc).__name__
+                )
+            raise
+        if not acquired:
+            state["cancelled"] = True
+        elif acceptance.deadline_rejected:
+            window.token.cancel("deadline")
+
     async def _execute(
         self,
         trace,
@@ -427,16 +476,21 @@ class Kernel:
                     self._acquire_task_slot(trace, grant, token, state, finalization)
                 )
             )
-            try:
-                await self.reactions.request(trace, "accepted", finalization=finalization)
-                if on_accepted is not None:
-                    await on_accepted()
-                if not await acquisition:
-                    state["cancelled"] = True
-            finally:
-                if not acquisition.done():
-                    self.task_slots.cancel_wait(trace)
-                    await asyncio.shield(acquisition)
+            if window is not None:
+                await self._accept_search(
+                    trace, window, on_accepted, acquisition, finalization, state
+                )
+            else:
+                try:
+                    await self.reactions.request(trace, "accepted", finalization=finalization)
+                    if on_accepted is not None:
+                        await on_accepted()
+                    if not await acquisition:
+                        state["cancelled"] = True
+                finally:
+                    if not acquisition.done():
+                        self.task_slots.cancel_wait(trace)
+                        await asyncio.shield(acquisition)
         elif on_accepted is not None:
             await on_accepted()
         if not state["cancelled"] and not token.cancelled:
@@ -672,10 +726,10 @@ class Kernel:
             existing.update(invocation_id=inv["invocation_id"], material_first_frames=[])
         return existing
 
-    def business_registration(self, trace, *, task_ack=False):
+    def business_registration(self, trace, *, task_ack=False, acceptance=None):
         # Hold this trace's live window through preparation and lane waits.
         # Cancellation may complete the record before the callback runs.
-        window = self.image_tasks.get(trace)
+        window = acceptance.window if acceptance is not None else self.image_tasks.get(trace)
         write = self.ledger.register_intents
         if window:
             write = partial(write, image_window=window)
@@ -688,7 +742,12 @@ class Kernel:
                     raise
                 raise ImageSealFailure("image task registration failed") from exc
             if isinstance(outcome, ImageSealCancellation):
-                window.token.cancel(outcome.value)
+                if acceptance is not None and outcome is ImageSealCancellation.DEADLINE:
+                    # This veto only decides this batch. A failed slot write
+                    # still has to reach the record's error path.
+                    acceptance.deadline_rejected = True
+                else:
+                    window.token.cancel(outcome.value)
                 return False
             return True
 
