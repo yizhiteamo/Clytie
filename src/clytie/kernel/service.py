@@ -11,6 +11,8 @@ from functools import partial
 from uuid import uuid4
 
 from clytie.backup.coordination import run_sync
+from clytie.diagnostics import log_safely
+from clytie.plugin_host import PluginFailure
 from clytie.plugin_host.material_images import HostedToolResult, image_task_deadline, tool_deadline
 from clytie.plugin_host.support import HostLog
 from clytie.sdk import CancelToken
@@ -36,6 +38,23 @@ def record_scope(trace):
         yield
     finally:
         _current_trace.reset(token)
+
+
+def _failure_type(error):
+    # Match actual types, never names, attributes or the truth value of a cause.
+    for kind, label in (
+        (StorageBusy, "StorageBusy"),
+        (StorageCancelled, "StorageCancelled"),
+        (StorageFailed, "StorageFailed"),
+        (sqlite3.DatabaseError, "DatabaseError"),
+        (TimeoutError, "TimeoutError"),
+        (ValueError, "ValueError"),
+        (PluginFailure, "PluginFailure"),
+        (asyncio.CancelledError, "CancelledError"),
+    ):
+        if issubclass(type(error), kind):
+            return label
+    return "other"
 
 
 class ImageSealFailure(RuntimeError):
@@ -285,21 +304,8 @@ class Kernel:
 
         return await follow(invoke(), cancel=cancel)
 
-    def _search_write_failed(self, trace, operation, exc):
-        # The caller can lose the exception when cancellation grace expires.
-        # Report at the write boundary, without exposing arbitrary exception names.
-        known = (StorageBusy, StorageCancelled, StorageFailed, sqlite3.DatabaseError, TimeoutError)
-        with suppress(Exception, asyncio.CancelledError):
-            self.log.error(
-                "task.slot_write_failed"
-                if operation == "acquire_task_slot"
-                else "task.feedback_failed",
-                trace_id=trace,
-                operation=operation,
-                error_type=next(
-                    (kind.__name__ for kind in known if isinstance(exc, kind)), "other"
-                ),
-            )
+    def report_failure(self, name, trace, error, **fields):
+        log_safely(self.log.error, name, trace_id=trace, error_type=_failure_type(error), **fields)
 
     async def _acquire_task_slot(self, trace, grant, token, state, finalization, search):
         if not grant.done() and not state["cancelled"]:
@@ -321,7 +327,9 @@ class Kernel:
             )
         except Exception as exc:
             if search:
-                self._search_write_failed(trace, "acquire_task_slot", exc)
+                self.report_failure(
+                    "task.slot_write_failed", trace, exc, operation="acquire_task_slot"
+                )
             raise
         if not acquired:
             self.task_slots.release(trace)
@@ -346,11 +354,7 @@ class Kernel:
                 and not acceptance.registration_failed
                 and isinstance(feedback_error, Exception)
             ):
-                self.log.error(
-                    "task.feedback_failed",
-                    trace_id=trace,
-                    error_type=type(feedback_error.__cause__ or feedback_error).__name__,
-                )
+                self.report_failure("task.feedback_failed", trace, feedback_error)
             raise
 
         acquired = await asyncio.shield(acquisition)
@@ -687,12 +691,15 @@ class Kernel:
                     error={"code": token.reason or "cancelled", "message": ""},
                 )
             except Exception as exc:
+                # Platform checks can raise outside the plugin host's wrapper.
+                web_check = image_task or getattr(capability, "share_check", None) is not None
+                code = _failure_type(exc) if web_check else type(exc).__name__
                 result = ToolResult(
                     call_id=call.call_id,
                     status="error",
                     content="",
                     data={},
-                    error={"code": type(exc).__name__, "message": ""},
+                    error={"code": code, "message": ""},
                 )
             settled = True
             finished = await finalization.persist(
@@ -760,9 +767,14 @@ class Kernel:
             except Exception as exc:
                 if not window:
                     raise
-                if task_ack and acceptance is not None:
+                if acceptance is not None:
                     acceptance.registration_failed = True
-                    self._search_write_failed(trace, "register_intents", exc)
+                self.report_failure(
+                    "task.feedback_failed" if task_ack else "agent.seal_failed",
+                    trace,
+                    exc,
+                    operation="register_intents",
+                )
                 raise ImageSealFailure("image task registration failed") from exc
             if isinstance(outcome, ImageSealCancellation):
                 if acceptance is not None and outcome is ImageSealCancellation.DEADLINE:
@@ -787,6 +799,7 @@ class Kernel:
             # Only live control state is shared. Business arguments still pass through
             # the storage handle's snapshot, including each intent and its sources.
             seal = partial(seal, image_window=window)
+        operation = "seal"
         try:
             outcome = await self.persist(
                 trace,
@@ -801,10 +814,12 @@ class Kernel:
             if isinstance(outcome, ImageSealCancellation):
                 # Cancellation is durable now. Only touch asyncio on this loop.
                 window.token.cancel(outcome.value)
+            operation = "complete"
             await self.complete(trace)
         except Exception as exc:
             if not window:
                 raise
+            self.report_failure("agent.seal_failed", trace, exc, operation=operation)
             raise ImageSealFailure("image task finalization failed") from exc
 
     async def _sent(self, intent, receipt):
@@ -838,7 +853,8 @@ class Kernel:
             return
         self.image_tasks.pop(trace, None)
         self.task_slots.release(trace)
-        self.log.info(
+        log_safely(
+            self.log.info,
             "record.completed",
             trace_id=trace,
             task_id=r["task_id"],

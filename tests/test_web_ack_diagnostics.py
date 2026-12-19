@@ -13,6 +13,7 @@ from clytie.kernel.service import ImageSealFailure
 from clytie.sdk.types import ToolCall
 from clytie.storage.owner import StorageBusy, StorageCancelled, StorageFailed
 
+from .log_faults import LOG_MODES, inject_log
 from .test_agent import event
 from .test_kernel_service import Capability, new_record, reply, setup
 from .test_storage_agent import storage  # noqa: F401
@@ -239,12 +240,13 @@ async def test_overlapping_search_errors_stay_attributed(tmp_path, monkeypatch, 
     assert "fictional secret" not in str(kernel.log.entries)
 
 
+@pytest.mark.parametrize("mode", LOG_MODES)
 @pytest.mark.parametrize("double", [False, True])
-async def test_unavailable_logger_preserves_write_errors(tmp_path, monkeypatch, double):
+async def test_unavailable_logger_preserves_write_errors(tmp_path, monkeypatch, double, mode):
     kernel, _, _ = setup(tmp_path)
     row, inv, _ = await new_record(kernel)
     slot_error, ack_error = StorageFailed(), StorageBusy()
-    attempts = []
+    attempts = inject_log(monkeypatch, kernel.log, mode, SLOT, ACK)
 
     def slot(*args):
         raise slot_error
@@ -252,15 +254,10 @@ async def test_unavailable_logger_preserves_write_errors(tmp_path, monkeypatch, 
     def register(*args, **kwargs):
         raise ack_error
 
-    def broken_log(name, **fields):
-        attempts.append(name)
-        raise RuntimeError("fictional log failure")
-
     async def feedback(*, acceptance):
         write = kernel.business_registration(inv.trace_id, task_ack=True, acceptance=acceptance)
         await write([reply(row)])
 
-    monkeypatch.setattr(kernel.log, "error", broken_log)
     monkeypatch.setattr(kernel.ledger, "acquire_task_slot", slot)
     monkeypatch.setattr(kernel.ledger, "register_intents", register)
     with pytest.raises(ImageSealFailure if double else StorageFailed) as caught:
@@ -269,21 +266,32 @@ async def test_unavailable_logger_preserves_write_errors(tmp_path, monkeypatch, 
         assert caught.value.__cause__ is ack_error
     else:
         assert caught.value is slot_error
-    assert sorted(attempts) == (sorted([SLOT, ACK]) if double else [SLOT])
+    wanted = [expected(inv.trace_id, SLOT, "StorageFailed")]
+    if double:
+        wanted.append(expected(inv.trace_id, ACK, "StorageBusy"))
+    assert sorted(attempts) == sorted(wanted)
 
 
+@pytest.mark.parametrize("mode", LOG_MODES)
 @pytest.mark.parametrize("stage", ["reaction", "preparation", "after_registration"])
-async def test_late_feedback_error_is_not_a_write_error(tmp_path, monkeypatch, stage):
+async def test_late_feedback_error_is_not_a_write_error(tmp_path, monkeypatch, stage, mode):
     kernel, _, _ = setup(tmp_path)
     row, inv, _ = await new_record(kernel)
     resume = asyncio.Event()
     child = asyncio.get_running_loop().create_future()
-    failure = ValueError("fictional feedback error")
+
+    class UntrustedCause(Exception):
+        def __bool__(self):
+            raise AssertionError("must not test the truth of a cause")
+
+    cause = UntrustedCause("fictional reason")
+    failure = type("UntrustedName", (ValueError,), {})("fictional feedback error")
+    attempts = inject_log(monkeypatch, kernel.log, mode, ACK, SLOT)
 
     async def pause(*args, **kwargs):
         child.set_result(asyncio.current_task())
         await resume.wait()
-        raise failure
+        raise failure from cause
 
     async def feedback(*, acceptance):
         if stage == "after_registration":
@@ -299,10 +307,9 @@ async def test_late_feedback_error_is_not_a_write_error(tmp_path, monkeypatch, s
     with pytest.raises(asyncio.CancelledError):
         await caller
     resume.set()
-    with pytest.raises(ValueError) as caught:
-        await executor
-    assert caught.value is failure
-    assert diagnostics(kernel) == [(ACK, {"trace_id": inv.trace_id, "error_type": "ValueError"})]
+    (caught,) = await asyncio.gather(executor, return_exceptions=True)
+    assert caught is failure and failure.__cause__ is cause
+    assert attempts == [(ACK, {"trace_id": inv.trace_id, "error_type": "ValueError"})]
 
 
 @pytest.mark.parametrize("case", ["ordinary", "refused", "cancelled", "deadline"])

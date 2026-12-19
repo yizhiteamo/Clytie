@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import re
+from contextlib import suppress
 from copy import deepcopy
 from urllib.parse import urlsplit
 
@@ -122,7 +123,9 @@ class OpenAIModel:
                 value = provider_error.get(key)
                 if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9._\[\]-]{1,64}", value):
                     fields["openai_error_" + key] = value
-        self.ctx.log.warning("model_backend_error", **fields)
+        # A synchronous diagnostic must not turn a refusal into a transport fault.
+        with suppress(Exception, asyncio.CancelledError):
+            self.ctx.log.warning("model_backend_error", **fields)
         return ModelTurn(finish="error", usage=usage or {}, error={"code": code, "message": code})
 
     async def _body(self, req, cancel):

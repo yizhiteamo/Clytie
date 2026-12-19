@@ -1,10 +1,12 @@
 """Single-turn model. The caller retains the tool loop and its deadline."""
 
 import asyncio
+from contextlib import suppress
 
 from clytie.sdk import QUOTA_UNKNOWN, PluginUnavailable
 from clytie.sdk.types import ModelFeatures, ModelTurn
 
+from .events import refusal
 from .profiles import expand
 from .protocol import decode, prepare
 from .runner import CheckFailed, exchange, launch
@@ -15,6 +17,10 @@ def failure(code, quota=None):
     if code in ("deadline", "cancelled"):
         return ModelTurn(finish=code, usage={})
     return ModelTurn(finish="error", usage={}, error=dict(code=code, message=""), quota=quota)
+
+
+def stops_selection(code):
+    return code.lower() in ("invalid_response", "incomplete_response") or refusal({"code": code})
 
 
 class Model:
@@ -49,6 +55,10 @@ class Model:
 
     async def quota(self):
         return self.reader.latest if self.reader and self.reader.latest else QUOTA_UNKNOWN
+
+    def _log(self, write, event, **fields):
+        with suppress(Exception, asyncio.CancelledError):
+            write(event, profile=self.name, **fields)
 
     async def generate(self, req, cancel):
         cancel.raise_if_cancelled()
@@ -107,7 +117,9 @@ class Model:
         else:
             await self.gate.acquire()
         started = self.ctx.clock.monotonic()
+        preserve = stops_selection if req.reply_image_candidates else None
         code = None
+        status = None
         result = None
         images = []
         stats = dict(mode="resident", item_types=[], startup_warnings=0) if self.resident else {}
@@ -149,7 +161,7 @@ class Model:
                 if self.reader and self.reader.latest:
                     return turn.model_copy(update={"quota": self.reader.latest})
                 return turn
-            with exchange(self.ctx) as folder:
+            with exchange(self.ctx, preserve=preserve) as folder:
                 data, images, names = await prepare(
                     req, folder, self.profile, self.ctx.assets, cancel, self.ctx.log
                 )
@@ -187,13 +199,16 @@ class Model:
             code = "unavailable"
         except CheckFailed as exc:
             code = str(exc)
+            if exc.cleanup_failed:
+                status = "exchange_cleanup"
+                self._log(self.ctx.log.warning, "cli_model.cleanup_failed", code=status)
         except (ValueError, TypeError):
             code = "invalid_request"
         finally:
             self.gate.release()
-            self.ctx.log.info(
+            self._log(
+                self.ctx.log.info,
                 "cli_model.call",
-                profile=self.name,
                 code=code,
                 ms=round((self.ctx.clock.monotonic() - started) * 1000),
                 exit_code=result.returncode if result else None,
@@ -202,7 +217,12 @@ class Model:
                 **stats,
             )
         if code not in ("busy", "cancelled"):
-            await self.ctx.storage.set("last_error:" + self.name, code)
+            try:
+                await self.ctx.storage.set("last_error:" + self.name, status or code)
+            except Exception:
+                if preserve is None or not preserve(code):
+                    raise
+                self._log(self.ctx.log.warning, "cli_model.status_write_failed")
         return failure(
             code, self.reader.latest if code == "quota_exhausted" and self.reader else None
         )

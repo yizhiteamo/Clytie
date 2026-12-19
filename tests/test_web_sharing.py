@@ -132,6 +132,73 @@ async def test_web_image_reply_receipt(tmp_path, monkeypatch):
         await finish(a)
 
 
+@pytest.mark.parametrize(
+    "stage,code",
+    [
+        ("task", "other"),
+        ("read", "other"),
+        ("after_read", "other"),
+        ("spoof", "other"),
+        ("plugin", "PluginFailure"),
+        ("cancel", "cancelled"),
+        ("ok", None),
+    ],
+)
+async def test_web_invocation_platform_recheck(tmp_path, monkeypatch, stage, code):
+    from clytie.kernel.query import task_view
+    from clytie.plugin_host import PluginFailure
+
+    turn = read_page(image_task=stage != "read")
+    final = choose(1) if stage == "ok" else choose(text="fictional result")
+    a, c, m = await setup(tmp_path, monkeypatch, turn, final)
+    features = c.features
+    checked = []
+    failure = {
+        "spoof": type("PluginFailure", (Exception,), {}),
+        "plugin": PluginFailure,
+        "cancel": asyncio.CancelledError,
+    }.get(stage, type("FictionalPrivateName", (Exception,), {}))
+
+    def recheck():
+        # Only interrupt the invocation, not the initial offer or the final send.
+        if (
+            not checked
+            and asyncio.current_task() in a.kernel.tasks.values()
+            and (stage != "after_read" or m.downloads)
+        ):
+            checked.append(len(m.downloads))
+            if stage != "ok":
+                raise failure("fictional private message")
+        return features()
+
+    monkeypatch.setattr(c, "features", recheck)
+    try:
+        await run(a)
+        assert checked == [3 if stage == "after_read" else 0]
+        assert len(m.downloads) == (3 if stage in {"after_read", "ok"} else 0)
+        (row,) = a.ledger.rows("invocation")
+        assert bool(row.get("web_images_shareable")) == (stage == "ok")
+        assert len(photos(c)) == int(stage == "ok")
+        assert any(i.get("web_image_sources") for i in a.ledger.rows("intent")) == (stage == "ok")
+        assert len(m.requests) == (1 if stage == "cancel" else 2)
+        assert bool(m.requests[-1].reply_image_candidates) == (stage == "ok")
+        status = {"ok": "ok", "cancel": "cancelled"}.get(stage, "error")
+        assert row["status"] == row["result"]["status"] == status
+        expected = {"code": code, "message": ""} if code else None
+        assert row["error"] == row["result"]["error"] == expected
+        record = a.ledger.get("record", row["trace_id"])
+        if record["task_id"]:
+            assert "content" not in task_view(a.ledger, record)
+            full = task_view(a.ledger, record, full=True)
+            assert full["content"]["invocations"][0]["result"] == row["result"]
+        evidence = str((row, a.ledger.rows("audit"), a.log.entries, m.requests, c.sent))
+        assert (
+            "FictionalPrivateName" not in evidence and "fictional private message" not in evidence
+        )
+    finally:
+        await finish(a)
+
+
 @pytest.mark.parametrize("bad", [True, 1.0, "1", 0, -1])
 def test_strict_image_numbers(bad):
     for key in ("number", "image_index"):

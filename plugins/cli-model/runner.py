@@ -17,7 +17,7 @@ RESIDENT_TMPFS = tuple(
 
 
 class CheckFailed(Exception):
-    pass
+    cleanup_failed = False
 
 
 def _clean(path):
@@ -53,14 +53,25 @@ def clean_stale(ctx):
 
 
 @contextmanager
-def exchange(ctx):
+def exchange(ctx, *, preserve=None):
     path = _root(ctx) / secrets.token_hex(16)
     path.mkdir(mode=0o700)
+    primary = None
     try:
         yield path
+    except CheckFailed as exc:
+        if preserve is not None and preserve(str(exc)):
+            primary = exc
+        raise
     finally:
-        if not _clean(path):
-            raise CheckFailed("exchange_cleanup")
+        try:
+            if not _clean(path):
+                raise CheckFailed("exchange_cleanup")
+        except Exception:
+            if primary is None:
+                raise
+            # Keep the original rejection and report the cleanup failure separately.
+            primary.cleanup_failed = True
 
 
 def docker_args(name, folder, runner):

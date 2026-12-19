@@ -9,6 +9,7 @@ from clytie.backup.coordination import run_sync
 from clytie.kernel.ledger import Ledger
 from clytie.storage.owner import Command
 
+from .log_faults import LOG_MODES, inject_log
 from .test_agent import event
 from .test_feed_agent import FeedChannel
 from .test_memory_agent import tool
@@ -196,8 +197,12 @@ async def direct(home, monkeypatch, case, second, stage="insert"):
 
 @pytest.mark.usefixtures("owned_agent")
 @pytest.mark.parametrize("case", ["ack", "post", "delete"])
-@pytest.mark.parametrize("fault", ["commit", "rollback", "verify", "second", "lost"])
-async def test_direct_storage_failure(tmp_path, monkeypatch, case, fault):
+@pytest.mark.parametrize(
+    "fault,mode",
+    [(fault, "normal") for fault in ("commit", "rollback", "verify", "second")]
+    + [("lost", mode) for mode in LOG_MODES],
+)
+async def test_direct_storage_failure(tmp_path, monkeypatch, case, fault, mode):
     import sqlite3
 
     from clytie.kernel.service import ImageSealFailure
@@ -205,6 +210,8 @@ async def test_direct_storage_failure(tmp_path, monkeypatch, case, fault):
     a, c, m = await prepare(tmp_path, monkeypatch, case)
     settle, register, get = a._settle_record, Ledger.register_intents, Ledger.get
     invoked = len(m.requests)
+    lost = type("FictionalName", (TimeoutError,), {})("fictional response lost")
+    logs = inject_log(monkeypatch, a.log, mode, "task.feedback_failed", "agent.seal_failed")
     failures, statements, denied, entered = [], [], [], []
     history = committed_batches(monkeypatch)
     active = False
@@ -247,7 +254,7 @@ async def test_direct_storage_failure(tmp_path, monkeypatch, case, fault):
                 db.clock.advance(20)
             result = register(db, trace, intents, **kwargs)
             if fault == "lost":
-                raise TimeoutError("fixture: response lost")
+                raise lost
             return result
         finally:
             active = False
@@ -280,7 +287,7 @@ async def test_direct_storage_failure(tmp_path, monkeypatch, case, fault):
         assert not a.kernel.task_slots.running and a.ledger._owner.status()["finalizers"] == 1
         assert rows == history.get(trace, {})
         if fault == "lost":
-            assert isinstance(failures[0], TimeoutError) and not denied
+            assert failures[0] is lost and not denied
             assert len(rows) == 1
             assert [entry["reason"] for entry in acks] == (["sent"] if case == "ack" else [])
         else:
@@ -288,6 +295,16 @@ async def test_direct_storage_failure(tmp_path, monkeypatch, case, fault):
             if fault in ("verify", "second"):
                 assert "ROLLBACK" in statements and statements.count("BEGIN") == 2
             assert not rows and not acks
+        assert logs == [
+            (
+                "task.feedback_failed" if case == "ack" else "agent.seal_failed",
+                {
+                    "trace_id": trace,
+                    "operation": "register_intents",
+                    "error_type": "TimeoutError" if fault == "lost" else "DatabaseError",
+                },
+            )
+        ]
     finally:
         if pending := a.kernel.finalizations.get(trace):
             await pending.persist(a.ledger.restart)

@@ -6,6 +6,7 @@ import logging
 import threading
 from pathlib import Path
 
+from clytie.diagnostics import log_safely
 from clytie.sdk.immutable import thaw
 
 from .snapshots import atomic_write, contained
@@ -42,7 +43,7 @@ class HostLog:
     def _write(self, level, msg, fields):
         fields = json_copy(fields)
         self.entries.append((level, msg, fields))
-        getattr(self._logger, level)("%s %s", msg, fields)
+        log_safely(getattr(self._logger, level), "%s %s", msg, fields)
 
     def debug(self, msg, **fields):
         self._write("debug", msg, fields)

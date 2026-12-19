@@ -17,6 +17,7 @@ from clytie.sdk.types import DeliverySplit, ModelTurn, ToolCall
 from clytie.storage.owner import Command
 
 from . import test_kernel_service as tasks
+from .log_faults import LOG_MODES, inject_log
 from .test_agent import event
 from .test_storage_agent import storage  # noqa: F401
 from .test_web_image_revocation import owned_agent  # noqa: F401
@@ -46,7 +47,7 @@ async def search(home, monkeypatch, *, result=None):
     return agent, channel, model, parents
 
 
-async def check_accounting(a, trace):
+async def check_accounting(a, trace, *, unresolved=False):
     record = await run_sync(a.ledger, a.ledger.get, "record", trace)
     audits = await run_sync(a.ledger, a.ledger.rows, "audit")
     entries = [d for d in audits if d["trace_id"] == trace and d["kind"] == "model.usage"]
@@ -59,7 +60,7 @@ async def check_accounting(a, trace):
     )
     assert (last["input_tokens"], last["output_tokens"]) == (31, 4)
     assert not a.kernel.task_slots.running and trace not in a.kernel.image_tasks
-    assert a.ledger._owner.status()["finalizers"] == 0
+    assert a.ledger._owner.status()["finalizers"] == int(unresolved)
     return record
 
 
@@ -226,10 +227,12 @@ async def test_image_task_after_usage(tmp_path, monkeypatch, outcome, reason):
 
 @pytest.mark.usefixtures("owned_agent")
 @pytest.mark.parametrize(
-    "failure", ["commit", "rollback", "verify", "cancel_commit", "lost_response"]
+    "failure,mode",
+    [(fault, "normal") for fault in ("commit", "rollback", "verify", "cancel_commit")]
+    + [("lost_response", mode) for mode in LOG_MODES],
 )
 @pytest.mark.parametrize("expected", ["ok", "error"])
-async def test_image_seal_storage_failure(tmp_path, monkeypatch, failure, expected):
+async def test_image_seal_storage_failure(tmp_path, monkeypatch, failure, expected, mode):
     from clytie.kernel.service import ImageSealFailure
 
     result = error("invalid_response") if expected == "error" else None
@@ -237,6 +240,7 @@ async def test_image_seal_storage_failure(tmp_path, monkeypatch, failure, expect
     a.config["replies"] = {"fallback_private": "Fictional notice"}
     original = Ledger.seal
     calls, transactions, statements, settled = [], [], [], []
+    logs = inject_log(monkeypatch, a.log, mode, "agent.seal_failed")
     settle = a._settle_record
 
     async def observe(*args, **kwargs):
@@ -304,6 +308,16 @@ async def test_image_seal_storage_failure(tmp_path, monkeypatch, failure, expect
             r for r in await run_sync(a.ledger, a.ledger.intents, trace) if not r["status_reaction"]
         ]
         assert calls == [expected] and not c.sent and not row["notified"]
+        assert logs == [
+            (
+                "agent.seal_failed",
+                {
+                    "trace_id": trace,
+                    "operation": "seal",
+                    "error_type": "TimeoutError" if failure == "lost_response" else "DatabaseError",
+                },
+            )
+        ]
         assert parents[0].reason is None and not row["cancelled"]
         assert len(settled) == 1
         if failure == "lost_response":
@@ -427,9 +441,11 @@ async def test_image_seal_scope(tmp_path, case):
 
 @pytest.mark.usefixtures("owned_agent")
 @pytest.mark.parametrize(
-    "case", ["before", "exact", "over", "text", "group", "superseded", "tools", "retry"]
+    "case,mode",
+    [(case, "normal") for case in ("before", "over", "text", "group", "tools", "retry")]
+    + [(case, mode) for case in ("exact", "superseded", "audit") for mode in LOG_MODES],
 )
-async def test_record_read_fault_after_model(tmp_path, monkeypatch, case):
+async def test_record_read_fault_after_model(tmp_path, monkeypatch, case, mode):
     result = {
         "text": ModelTurn(usage={}, **choose(text="Fictional answer")),
         "tools": ModelTurn(usage={}, **read_page(4)),
@@ -447,9 +463,32 @@ async def test_record_read_fault_after_model(tmp_path, monkeypatch, case):
     # Keep one identifiable StoreHandle callback for the record lookup.
     monkeypatch.setattr(a.ledger, "get", a.ledger.get)
 
+    logs = inject_log(monkeypatch, a.log, mode, "agent.failed")
+    error_type = (
+        type("FictionalName", (Exception,), {}) if case == "exact" else sqlite3.OperationalError
+    )
+    original = error_type("fictional read failure")
+    audit_fault = TimeoutError("fictional audit failure")
+    settlers = []
+
+    if case == "audit":
+        settle, audit = a._settle_record, Ledger.audit
+
+        async def observe(*args, **kwargs):
+            settlers.append(asyncio.current_task())
+            return await settle(*args, **kwargs)
+
+        def reject(db, kind, **fields):
+            if kind == "agent.failed":
+                raise audit_fault
+            return audit(db, kind, **fields)
+
+        monkeypatch.setattr(a, "_settle_record", observe)
+        monkeypatch.setattr(Ledger, "audit", reject)
+
     def unreadable():
         faults.append(True)
-        raise sqlite3.OperationalError("fictional read failure")
+        raise original
 
     def arm(owner, trace, target, params):
         caller = asyncio.current_task()
@@ -487,10 +526,18 @@ async def test_record_read_fault_after_model(tmp_path, monkeypatch, case):
         return turn
 
     monkeypatch.setattr(a, "_model_attempt", accounted)
+    trace = None
     try:
         trace = await a.receive(group(a) if case == "group" else event(a))
         await a.drain()
-        row = await check_accounting(a, trace)
+        if case == "audit":
+            (settler,) = settlers
+            with pytest.raises(TimeoutError) as caught:
+                await settler
+            assert caught.value is audit_fault
+            assert audit_fault.__context__.__cause__ is original
+            await a.kernel.reactions.drain()
+        row = await check_accounting(a, trace, unresolved=case == "audit")
         assert faults == [True] and len(model.requests) == 2 and row["tool_rounds"] == 1
         (observer,) = observers
         assert claimed == [(await observer)["trace_id"]] == [trace]
@@ -511,20 +558,30 @@ async def test_record_read_fault_after_model(tmp_path, monkeypatch, case):
         else:
             fallback.assert_not_awaited()
             assert not business and not channel.sent
-            assert row["error"]["code"] == "storage_read_failed"
+            assert row["error"]["code"] == (
+                "agent_error" if case == "audit" else "storage_read_failed"
+            )
             failures = [
                 r
                 for r in await run_sync(a.ledger, a.ledger.rows, "audit")
                 if r["kind"] == "agent.failed" and r["trace_id"] == trace
             ]
-            assert [r["code"] for r in failures] == ["storage_read_failed"]
-            assert [
-                fields
-                for level, name, fields in a.log.entries
-                if level == "error" and name == "agent.failed" and fields.get("trace_id") == trace
-            ] == [
-                {"trace_id": trace, "code": "storage_read_failed", "error_type": "OperationalError"}
+            assert [r["code"] for r in failures] == (
+                [] if case == "audit" else ["storage_read_failed"]
+            )
+            assert logs == [
+                (
+                    "agent.failed",
+                    {
+                        "trace_id": trace,
+                        "code": "storage_read_failed",
+                        "error_type": "other" if case == "exact" else "DatabaseError",
+                    },
+                )
             ]
+        if case == "audit":
+            assert a.kernel.finalizations[trace].failed
+            return
         model.turns.append(choose(text="Next turn"))
         await a.receive(group(a) if case == "group" else event(a))
         await a.drain()
@@ -532,4 +589,8 @@ async def test_record_read_fault_after_model(tmp_path, monkeypatch, case):
         assert channel.sent[-1].parts[0].text == "Next turn"
         assert a.ledger._owner.status()["finalizers"] == 0
     finally:
+        if pending := a.kernel.finalizations.get(trace):
+            await pending.persist(a.ledger.restart)
+            pending.failed = False
+            pending.release()
         await a.host.close()

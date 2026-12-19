@@ -21,6 +21,7 @@ from clytie.abilities import (
 from clytie.backup.coordination import run_sync
 from clytie.config import thaw
 from clytie.config.tool_parameters import parameter_nodes
+from clytie.diagnostics import log_safely
 from clytie.kernel.delivery import OwnedFinalization
 from clytie.kernel.events import background
 from clytie.kernel.feed import feed_conversation
@@ -1172,11 +1173,8 @@ class Agent:
     async def _settle_record(self, trace, finalization, future, *, batch=None):
         try:
             await asyncio.shield(future)
-        except ImageSealFailure as exc:
-            # An unknown write keeps its finalizer. Never guess a second terminal state.
-            self.log.error(
-                "agent.seal_failed", trace_id=trace, error_type=type(exc.__cause__).__name__
-            )
+        except ImageSealFailure:
+            # Already reported by the operation. Never guess a second terminal state.
             raise
         except asyncio.CancelledError:
             await self.kernel.seal(trace, "cancelled", error={"code": "cancelled", "message": ""})
@@ -1983,6 +1981,9 @@ class Agent:
                 except (StorageBusy, StorageCancelled, StorageFailed):
                     raise
                 except Exception as exc:
+                    self.kernel.report_failure(
+                        "agent.failed", trace, exc, code=_ImageTaskReadFailure.code
+                    )
                     raise _ImageTaskReadFailure() from exc
                 token.cancel("cancelled" if cancelled else "deadline")
                 token.raise_if_cancelled()
@@ -2444,21 +2445,19 @@ class Agent:
         ack_stage = None
         caller_closed = False
 
-        async def unsent(reason):
+        async def unsent(reason, **options):
             nonlocal ack_stage
             ack_stage = "auditing"
-            await self.kernel.persist(trace, self._audit_unsent_ack, trace, reason)
+            await self.kernel.persist(trace, self._audit_unsent_ack, trace, reason, **options)
 
         async def abandoned_ack():
+            report = partial(self.kernel.report_failure, "task.ack_audit_failed", trace)
             try:
-                await unsent("not_accepted")
-            except (Exception, asyncio.CancelledError) as audit_error:
-                # Preserve the original preparation failure and the failed lease.
-                self.log.error(
-                    "task.ack_audit_failed",
-                    trace_id=trace,
-                    error_type=type(audit_error).__name__,
-                )
+                await unsent("not_accepted", _on_failure=report)
+            except Exception:
+                # The write already reported its failure and retained the lease.
+                # Keep the original preparation error. Cancellation still propagates.
+                pass
 
         async def prepare_ack(text, assistant_index, snapshot, acceptance):
             nonlocal ack_stage
@@ -2824,19 +2823,7 @@ class Agent:
             await self.kernel.seal(trace, "cancelled", error={"code": "cancelled", "message": ""})
         except (StorageBusy, StorageCancelled, StorageFailed, _ImageTaskReadFailure) as exc:
             code = exc.code
-            if isinstance(exc, _ImageTaskReadFailure):
-                self.log.error(
-                    "agent.failed",
-                    trace_id=trace,
-                    code=code,
-                    error_type=type(exc.__cause__).__name__,
-                )
-
-            def audit_storage_failure():
-                with self.ledger.transaction():
-                    self.ledger.audit("agent.failed", trace_id=trace, code=code)
-
-            await self.kernel.persist(trace, audit_storage_failure)
+            await self.kernel.persist(trace, self._audit_failure, trace, code)
             await self.kernel.seal(trace, "error", error={"code": code, "message": ""})
         except Exception as exc:
             code = (
@@ -2849,19 +2836,10 @@ class Agent:
                 if isinstance(exc, (TimeoutError, RuntimeError))
                 else "agent_error"
             )
-            self.log.warning("agent.failed", trace_id=trace, code=code)
-
-            def audit_failure():
-                with self.ledger.transaction():
-                    self.ledger.audit("agent.failed", trace_id=trace, code=code)
-                    if isinstance(conversation, FeedScene):
-                        self.ledger.audit(
-                            "feed.blocked" if code == "outbound_blocked" else "feed.failed",
-                            trace_id=trace,
-                            reason=code,
-                        )
-
-            await self.kernel.persist(trace, audit_failure)
+            log_safely(self.log.warning, "agent.failed", trace_id=trace, code=code)
+            await self.kernel.persist(
+                trace, self._audit_failure, trace, code, feed=isinstance(conversation, FeedScene)
+            )
             await self._finish_failed_reply(
                 trace,
                 conversation,
@@ -2882,6 +2860,16 @@ class Agent:
                 self.kernel.record_tasks.pop(trace, None)
                 self.memory.sessions.pop(trace, None)
                 self.kernel.reactions.forget(trace)
+
+    def _audit_failure(self, trace, code, *, feed=False):
+        with self.ledger.transaction():
+            self.ledger.audit("agent.failed", trace_id=trace, code=code)
+            if feed:
+                self.ledger.audit(
+                    "feed.blocked" if code == "outbound_blocked" else "feed.failed",
+                    trace_id=trace,
+                    reason=code,
+                )
 
     async def _finish_failed_reply(
         self, trace, conversation, actor, events, token, code, spoken_names, proactive, catch_up
@@ -2949,7 +2937,7 @@ class Agent:
                     except (StorageBusy, StorageCancelled, StorageFailed) as failure:
                         code, intents = failure.code, []
                     except Exception:
-                        self.log.warning("fallback.failed", trace_id=trace)
+                        log_safely(self.log.warning, "fallback.failed", trace_id=trace)
                         intents = []
             outcomes = await self.finish(
                 trace,

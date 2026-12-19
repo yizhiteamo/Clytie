@@ -7,6 +7,7 @@ from weakref import WeakValueDictionary
 
 from clytie.assets.store import model_image_access
 from clytie.backup.coordination import run_sync
+from clytie.diagnostics import log_safely
 from clytie.sdk import CancelToken
 from clytie.sdk.types import DeliveryIntent, Receipt
 from clytie.storage.finalization import finalizer_scope, release_finalizer, reserve_finalizer
@@ -68,18 +69,21 @@ class OwnedFinalization:
         """观察性读取仍占原凭证；读取异常本身没有待确认的写入。"""
         return self._command(False, function, args, kwargs)
 
-    def persist(self, function, *args, **kwargs):
-        return self._command(True, function, args, kwargs)
+    def persist(self, function, *args, _on_failure=None, **kwargs):
+        return self._command(True, function, args, kwargs, _on_failure)
 
-    async def _command(self, writing, function, args, kwargs):
+    async def _command(self, writing, function, args, kwargs, on_failure=None):
         async def command():
             async with self.lock:
                 try:
                     with finalizer_scope(self.token):
                         return await run_sync(self.delivery.ledger, function, *args, **kwargs)
-                except BaseException:
+                except BaseException as exc:
                     if writing:
                         self.failed = True
+                    # Only the command knows the outcome after its waiter leaves.
+                    if on_failure is not None:
+                        on_failure(exc)
                     raise
 
         return await asyncio.shield(self.track(asyncio.create_task(command())))
@@ -514,7 +518,9 @@ class Delivery:
                     web=web,
                 )
             if receipt.intent_id != intent_id and self.log:
-                self.log.warning("delivery.receipt_mismatch", intent_id=intent_id, attempt=n)
+                log_safely(
+                    self.log.warning, "delivery.receipt_mismatch", intent_id=intent_id, attempt=n
+                )
             if receipt.error and receipt.error.code in {"auth_invalid", "quota_exhausted"}:
                 self.channel_errors[intent.channel_id] = receipt.error.code
             delay = self.backoff[min(n - 1, len(self.backoff) - 1)] if self.backoff else 0
