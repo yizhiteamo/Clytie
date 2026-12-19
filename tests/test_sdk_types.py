@@ -277,6 +277,7 @@ def samples():
             supports_card=True,
             media_limits={"image": {"max_bytes": 20, "formats": ["image/png"]}},
         ),
+        t.ReplyImageCandidate(number=8, image_index=1),
         t.ModelFeatures(
             supports_tools=True, supports_images=False, context_chars=300, agent_type=False
         ),

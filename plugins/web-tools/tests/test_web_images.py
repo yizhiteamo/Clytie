@@ -136,7 +136,7 @@ async def test_asset_write_failure_cancels_other_downloads(tmp_path):
 
 def test_manifest_declares_limits_and_read_first():
     manifest = json.loads((Path(__file__).resolve().parents[1] / "plugin.json").read_text("utf-8"))
-    assert manifest["version"] == "0.4.0" and manifest["requires"]["sdk"] == ">=0.37,<1.0"
+    assert manifest["version"] == "0.5.0" and manifest["requires"]["sdk"] == ">=0.43,<1.0"
     assert "assets.write" in manifest["permissions"] and "network.public" in manifest["permissions"]
     assert all(tool["light"] for tool in manifest["contributes"]["tools"])
     read = next(t for t in manifest["contributes"]["tools"] if t["name"] == "read_url")
@@ -435,3 +435,39 @@ async def test_video_preview_hint(site, key, value, video):
     assert result.status == "ok"
     assert result.content.count("这个网页里有视频") == int(video)
     assert "core_watch_video" not in result.content
+
+
+@pytest.mark.parametrize("maximum", [0, 1])
+@pytest.mark.parametrize("fmt", ["JPEG", "PNG", "GIF", "WEBP"])
+async def test_extensionless_direct_image_uses_page_response(site, maximum, fmt):
+    paths, calls, _, read = site
+    paths["/post"] = web.Response(status=302, headers={"Location": "/opaque#fragment"})
+    body = picture(fmt)
+    paths["/opaque"] = web.Response(body=body, content_type="text/html")
+    result = await read(maximum=maximum)
+    assert result.status == "ok"
+    assert result.material.url == "http://fictional.example/opaque"
+    assert len(result.material.images) == maximum
+    if maximum:
+        assert result.material.images[0].size == len(body)
+    assert [p for p, _ in calls] == ["/post", "/opaque"]
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+async def test_direct_image_page_ceiling(site, extra):
+    paths, calls, _, read = site
+    body = picture().ljust(3 * 1024 * 1024 + extra, b" ")
+    paths["/post"] = web.Response(body=body, content_type="application/octet-stream")
+    result = await read()
+    if extra:
+        assert result.status == "error" and result.error.code == "too_large"
+    else:
+        assert result.material.images[0].size == len(body)
+    assert len(calls) == 1
+
+
+async def test_direct_image_rejects_svg_with_image_mime(site):
+    paths, _, _, read = site
+    paths["/post"] = web.Response(body=b"<svg/>", content_type="image/png")
+    result = await read()
+    assert result.status == "error" and result.material is None

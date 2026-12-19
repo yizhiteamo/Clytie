@@ -126,13 +126,26 @@ class Admission:
 
     async def checked_reason(self, conversation, sender):
         reason = self.reason(conversation, sender)
-        if (
-            self.mode != "owner_present"
-            or reason != "not_registered"
-            or conversation.kind != "group"
-        ):
-            return reason
-        return await self._owner_membership(conversation)
+        if self._needs_membership(conversation, reason):
+            return await self._owner_membership(conversation)
+        return reason
+
+    def _needs_membership(self, conversation, reason):
+        return (
+            self.mode == "owner_present"
+            and reason == "not_registered"
+            and conversation.kind == "group"
+        )
+
+    def still_allows(self, conversation, sender):
+        """Recheck a successful decision after waiting, without refreshing membership."""
+        reason = self.reason(conversation, sender)
+        if self._needs_membership(conversation, reason):
+            if self._membership_channel(conversation) is None:
+                return False
+            cached = self.membership.get((conversation.channel_id, conversation.conversation_id))
+            return cached is not None and cached[1] is True and self.clock.monotonic() < cached[0]
+        return reason is None
 
     async def share_reason(self, conversation, *, fresh=False):
         if self.mode == "test_only":
@@ -142,15 +155,24 @@ class Admission:
             return reason
         return await self._owner_membership(conversation, fresh=fresh)
 
+    def _membership_channel(self, conversation):
+        channel = self.channels.get(conversation.channel_id)
+        try:
+            if (
+                self.owner is not None
+                and channel is not None
+                and channel.features().supports_membership
+            ):
+                return channel
+        except Exception:
+            return None
+        return None
+
     async def _owner_membership(self, conversation, *, fresh=False):
         key = (conversation.channel_id, conversation.conversation_id)
         self.observed_groups.add(key)
-        channel = self.channels.get(conversation.channel_id)
-        try:
-            supported = channel is not None and channel.features().supports_membership
-        except Exception:
-            supported = False
-        if not supported or self.owner is None:
+        channel = self._membership_channel(conversation)
+        if channel is None:
             return "membership_unknown"
         cached = self.membership.get(key)
         if not fresh and cached is not None and self.clock.monotonic() < cached[0]:

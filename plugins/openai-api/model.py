@@ -13,6 +13,51 @@ from clytie.sdk.types import ModelFeatures, ModelTurn, TokenUsage, ToolCall
 MAX_BYTES = 20 * 1024 * 1024
 
 
+IMAGE_REPLY = "core_final_image_reply"
+FINAL_CHOICE = {
+    "type": "function",
+    "function": {
+        "name": IMAGE_REPLY,
+        "description": "最终回复，按发送顺序选择本次可分享的网页图号。text 可为空，不能同时输出其他文字或调用工具。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string"},
+                "images": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 4,
+                    "items": {"type": "integer"},
+                },
+            },
+            "required": ["text", "images"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
+def final_choice(turn, numbers):
+    choices = [c for c in turn.tool_calls if c.tool == IMAGE_REPLY]
+    if not choices:
+        return turn
+    args = choices[0].arguments
+    if (
+        not numbers
+        or len(turn.tool_calls) != 1
+        or (turn.text or "").strip()
+        or set(args) != {"text", "images"}
+        or not isinstance(args["text"], str)
+        or not isinstance(args["images"], (list, tuple))
+        or not args["images"]
+        or not set(args["images"]) <= numbers
+    ):
+        raise ValueError
+    return ModelTurn(
+        text=args["text"], reply_images=args["images"], finish="stop", usage=turn.usage
+    )
+
+
 def cache_tokens(usage, details_key, field):
     details = usage.get(details_key)
     value = details.get(field) if isinstance(details, dict) else None
@@ -53,6 +98,8 @@ class OpenAIModel:
         )
         self._reasoning = {}
         self._features = ModelFeatures(
+            supports_image_reply=config.get("supports_tools", True)
+            and config.get("supports_images", True),
             supports_tools=config.get("supports_tools", True),
             supports_images=config.get("supports_images", True),
             context_chars=config["context_chars"],
@@ -172,18 +219,32 @@ class OpenAIModel:
                 }
                 for t in tools
             ]
+        allowed = req.callable_tools
+        if req.reply_image_candidates:
+            if not self._features.supports_image_reply:
+                raise ValueError("unsupported image selection")
+            body.setdefault("tools", []).append(FINAL_CHOICE)
+            if allowed is not None:
+                allowed = [*allowed, IMAGE_REPLY]
+            hint = {
+                "role": "developer" if self.api == "responses" else "system",
+                "content": "本次最终回复可选择的网页图号："
+                + json.dumps([c.number for c in req.reply_image_candidates]),
+            }
         if self.api == "responses":
             body = self._responses_body(body, req.trace_id, req.messages)
         elif self.effort is not None:
             body["reasoning_effort"] = self.effort
-        if self.prompt_cache and body.get("tools") and req.callable_tools is not None:
-            if not req.callable_tools:
+        if req.reply_image_candidates:
+            body["input" if self.api == "responses" else "messages"].append(hint)
+        if self.prompt_cache and body.get("tools") and allowed is not None:
+            if not allowed:
                 body["tool_choice"] = "none"
             elif self.api == "responses":
                 body["tool_choice"] = {
                     "type": "allowed_tools",
                     "mode": "auto",
-                    "tools": [{"type": "function", "name": name} for name in req.callable_tools],
+                    "tools": [{"type": "function", "name": name} for name in allowed],
                 }
             else:
                 body["tool_choice"] = {
@@ -191,8 +252,7 @@ class OpenAIModel:
                     "allowed_tools": {
                         "mode": "auto",
                         "tools": [
-                            {"type": "function", "function": {"name": name}}
-                            for name in req.callable_tools
+                            {"type": "function", "function": {"name": name}} for name in allowed
                         ],
                     },
                 }
@@ -286,7 +346,13 @@ class OpenAIModel:
                 timeout_s=remaining,
                 max_bytes=MAX_BYTES,
             )
-            return self._decode(response, trace_id=req.trace_id)
+            turn = self._decode(
+                response, trace_id=req.trace_id, selecting=bool(req.reply_image_candidates)
+            )
+            try:
+                return final_choice(turn, {c.number for c in req.reply_image_candidates})
+            except (ValueError, TypeError):
+                return self._error("invalid_response", usage=turn.usage)
 
         task = asyncio.create_task(operation())
         cancelled = asyncio.create_task(cancel.wait())
@@ -311,7 +377,7 @@ class OpenAIModel:
                     pending.cancel()
             await asyncio.gather(task, cancelled, timer, return_exceptions=True)
 
-    def _decode(self, response, *, trace_id=None):
+    def _decode(self, response, *, trace_id=None, selecting=False):
         if len(response.body) > MAX_BYTES:
             return self._error("invalid_response")
         try:
@@ -320,10 +386,25 @@ class OpenAIModel:
             data = {}
         if not isinstance(data, dict):
             data = {}
-        if not 200 <= response.status < 300:
+        if selecting or not 200 <= response.status < 300:
             error = data.get("error")
             error = error if isinstance(error, dict) else {}
             identifiers = (error.get("code"), error.get("type"))
+            if selecting and any(
+                isinstance(value, str)
+                and value.lower()
+                in {
+                    "content_filter",
+                    "content_policy_violation",
+                    "safety",
+                    "safety_violation",
+                    "moderation_blocked",
+                    "refusal",
+                }
+                for value in identifiers
+            ):
+                return self._error("incomplete_response")
+        if not 200 <= response.status < 300:
             if response.status in {401, 403}:
                 code = "auth_invalid"
             elif any(
@@ -358,6 +439,10 @@ class OpenAIModel:
         try:
             choice = data["choices"][0]
             message = choice["message"]
+            if selecting and len(data["choices"]) != 1:
+                return self._error("invalid_response", usage=usage)
+            if selecting and message.get("refusal"):
+                return self._error("incomplete_response", usage=usage)
             text = message.get("content") or ""
             if not isinstance(text, str):
                 raise ValueError
@@ -419,6 +504,11 @@ class OpenAIModel:
                             raise ValueError
                         text.append(part["text"])
                 elif kind == "function_call":
+                    if (
+                        item.get("name") == IMAGE_REPLY
+                        and item.get("status", "completed") != "completed"
+                    ):
+                        return self._error("invalid_response", usage=usage)
                     if not self._features.supports_tools:
                         raise ValueError
                     arguments = json.loads(item["arguments"])
@@ -440,6 +530,9 @@ class OpenAIModel:
                 finish="tool_calls" if calls else "stop",
                 usage=TokenUsage(**usage),
             )
+            # A final choice (including an invalid mixed choice) is never replayed.
+            if any(call.tool == IMAGE_REPLY for call in calls):
+                return turn
             self._expire_reasoning()
             for call_id, reasoning in staged:
                 key = (trace_id, call_id)

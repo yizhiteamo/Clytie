@@ -35,6 +35,7 @@ from .reply_window import Line, render_window
 from .task_context import current_tasks
 from .video import source as video_source
 from .voice_context import VOICE_REMINDER, VoiceProjection
+from .web_sharing import Sharing, previous_shares
 
 PART = TypeAdapter(MessagePart)
 PART_LABELS = {
@@ -334,7 +335,18 @@ class Context:
         )
 
     def render_with_images(
-        self, parts, media, key, at, rank, prefix, outgoing=False, *, render, sender=None
+        self,
+        parts,
+        media,
+        key,
+        at,
+        rank,
+        prefix,
+        outgoing=False,
+        *,
+        render,
+        sender=None,
+        deliveries=None,
     ):
         positions = []
         forwarded = []
@@ -354,6 +366,7 @@ class Context:
             return text, offsets
         for pos, index, sub in positions:
             row = media.get((key, index, sub))
+            delivery = deliveries.get((key, index)) if outgoing and deliveries else None
             if outgoing:
                 asset = parts[index].asset if sub == -1 else None
                 if not asset:
@@ -366,10 +379,11 @@ class Context:
                 (key, index) if outgoing else (key, index, sub),
                 at,
                 rank,
-                "ok" if outgoing else row["status"],
-                asset,
+                ("expired" if delivery == () else "ok") if outgoing else row["status"],
+                None if delivery == () else asset,
                 bool(row and row.get("first_frame")),
                 outgoing,
+                delivery_source=delivery,
             )
             offsets.images.append((len(prefix) + pos, slot))
         return text, offsets
@@ -437,6 +451,7 @@ class Context:
                         image_rank,
                         prefix + marker,
                         outgoing=True,
+                        deliveries=ledger.tables.get("deliveries"),
                         render=render_parts,
                     )
                     offsets.add_quote(extra)
@@ -513,6 +528,20 @@ class Context:
                 "attempt",
             )
         }
+        # Snapshot the exact source of each linked position. An empty tuple
+        # keeps its number reserved after cleanup. Legacy intents have no entry.
+        scope = Sharing(self.agent, conversation, None)
+        deliveries = {}
+        for row in tables["intent"]:
+            if (
+                "web_image_sources" in row
+                and row["conversation_id"] == conversation.conversation_id
+            ):
+                for i, part in enumerate(row.get("parts") or ()):
+                    if part.get("asset"):
+                        ref = AssetRef.model_validate(part["asset"])
+                        deliveries[row["intent_id"], i] = scope.delivery_source(row, i, ref) or ()
+        tables["deliveries"] = deliveries
         tables["mention_names"] = self.read_mention_names(conversation, tables, messages, quotes)
         return tables
 
@@ -649,6 +678,9 @@ class Context:
             abilities = catalog.render(
                 "group" if writing_feed else conversation.kind,
                 owner_private=owner_private,
+                sharing_access=None
+                if writing_feed
+                else Sharing(agent, conversation, partner).overview(),
                 supports_images=agent.features.supports_images,
                 has_appearance=bool(agent.appearance.description or agent.appearance.references),
             )
@@ -769,6 +801,9 @@ class Context:
                 agent.config.get("context", {}),
                 memory_trace,
                 videos=images.videos if images else None,
+                sources=Sharing(agent, conversation, partner, proactive).sources()
+                if main_reply and not writing_feed
+                else (),
                 image_offsets=material_offsets
                 if main_reply and images and agent.features.supports_images
                 else None,
@@ -863,6 +898,19 @@ class Context:
             if task_history is not None:
                 task_history.start(window, labels.refs)
             reference = render_materials()
+            if (
+                images
+                and agent.features.supports_images
+                and agent.config.get("web_image_sharing", {}).get("sources")
+            ):
+                reference = previous_shares(
+                    Sharing(agent, conversation, partner, proactive),
+                    ledger,
+                    events,
+                    window.shown_keys,
+                    reference,
+                    material_offsets,
+                )
             if images and images.video_links is not None and reference and materials:
                 images.video_links.update(materials.links)
             if images and (images.videos or images.video_links):
@@ -1023,6 +1071,7 @@ class Context:
             2,
             item.display_prefix,
             item.role == "assistant",
+            deliveries=ledger.tables.get("deliveries"),
             sender=item.sender,
             render=render,
         )

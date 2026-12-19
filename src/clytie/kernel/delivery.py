@@ -1,7 +1,7 @@
 """持久化发送尝试之后才调用已注入的平台；unknown 永不重发。"""
 
 import asyncio
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from datetime import datetime
 from weakref import WeakValueDictionary
 
@@ -13,7 +13,7 @@ from clytie.storage.finalization import finalizer_scope, release_finalizer, rese
 
 from .events import background
 from .feed import FeedIntent
-from .ledger import INTENT_TERMINAL
+from .ledger import INTENT_TERMINAL, AttemptRejected
 
 
 class OwnedFinalization:
@@ -156,6 +156,7 @@ class Delivery:
         self.admission = None
         self.feed_config = None
         self.share_guard = None
+        self.web_selections = {}
         self.feed_platform_plugin = None
         self.safety_belt = None
 
@@ -201,6 +202,10 @@ class Delivery:
         split = row.get("split")
         return split and (row["trace_id"], split["group_id"]) in self.groups
 
+    @staticmethod
+    def _text_split(intent, web):
+        return intent.split is not None and not web and all(p.type == "text" for p in intent.parts)
+
     def asset_valid(self, intent, channel):
         features = channel.features()
         image_count = image_bytes = 0
@@ -231,7 +236,17 @@ class Delivery:
                     return False
         return True
 
-    async def _call(self, intent, channel, token, cutoff, n, finalization, receipt_recorded):
+    async def _call(
+        self,
+        intent,
+        channel,
+        token,
+        cutoff,
+        n,
+        finalization,
+        receipt_recorded,
+        web=False,
+    ):
         admission_pending = self.admission is not None
 
         async def invoke():
@@ -265,6 +280,7 @@ class Delivery:
                 if receipt.status == "sent" and not receipt.platform_message_id:
                     return self._receipt(intent, "unknown", "missing_post_id")
                 return receipt
+            inbound = None
             if self.admission is not None:
                 record = await finalization.persist(self.ledger.get, "record", intent.trace_id)
                 if record.get("feed_share_of"):
@@ -278,11 +294,50 @@ class Delivery:
                         or token.cancelled
                     ):
                         return self._receipt(intent, "failed", "not_admitted")
-            admission_pending = False
+            selection = self.web_selections.get(intent.trace_id)
+            guarded = selection and intent.intent_id in selection.guarded
+            # begin_attempt has committed, including for the very first segment.
+            # Ordinary text now has its own budget. Attachments never inherit it.
+            if guarded and self._text_split(intent, web):
+                if self.clock.monotonic() >= cutoff:
+                    return self._receipt(intent, "failed", "group_timeout")
+                if not selection.scope.still_admitted():
+                    return self._receipt(intent, "failed", "not_admitted")
+                guarded = False
+            if guarded:
+                # Until the final gate opens, no platform call can have started.
+                admission_pending = True
+                if not await selection.allow_send(intent, finalization):
+                    return self._receipt(intent, "failed", "not_admitted")
+                if self.admission and not await self.admission.allows_delivery_checked(
+                    intent, inbound
+                ):
+                    return self._receipt(intent, "failed", "not_admitted")
+                record, sources = await finalization.read(selection.delivery_state, intent.trace_id)
+                if not selection.can_share(sources):
+                    selection.failed = True
+                    return self._receipt(intent, "failed", "not_admitted")
+                if (
+                    token.cancelled
+                    or self.clock.monotonic() >= cutoff
+                    or self._record_cancelled(record)
+                ):
+                    return self._receipt(intent, "failed", "cancelled_before_send")
+            elif web:
+                return self._receipt(intent, "failed", "not_admitted")
             if blocked := self._blocked(intent.channel_id):
                 return self._receipt(intent, "failed", blocked)
             function = channel.react if intent.kind == "react" else channel.send
-            return await function(intent, token)
+            with ExitStack() as access:
+                if guarded:
+                    with selection.scope.reads.lock:
+                        if not selection.current(sources):
+                            selection.failed = True
+                            return self._receipt(intent, "failed", "not_admitted")
+                        if intent.intent_id in selection.sources:
+                            access.enter_context(selection.grant(intent, token))
+                admission_pending = False
+                return await function(intent, token)
 
         task = asyncio.create_task(invoke())
         timer = asyncio.create_task(self.clock.sleep(max(0, cutoff - self.clock.monotonic())))
@@ -325,9 +380,11 @@ class Delivery:
             await asyncio.gather(timer, cancelled, return_exceptions=True)
 
     def _cancelled(self, row):
-        r = self.ledger.get("record", row["trace_id"])
+        return self._record_cancelled(self.ledger.get("record", row["trace_id"]))
+
+    def _record_cancelled(self, r, *, now=None):
         return r["cancelled"] or bool(
-            r["deadline"] and self.clock.now() >= datetime.fromisoformat(r["deadline"])
+            r["deadline"] and (now or self.clock.now()) >= datetime.fromisoformat(r["deadline"])
         )
 
     async def send_one(self, intent_id, *, finalization=None, allow_retry=True):
@@ -377,7 +434,7 @@ class Delivery:
                     else "auth_invalid",
                 )
                 return "failed"
-            started = group in self.groups if group else False
+            started = self.group_started(row)
             if (
                 not row["status_reaction"]
                 and not started
@@ -409,8 +466,6 @@ class Delivery:
                     self.ledger.fail_intent, intent_id, "cancelled_before_send"
                 )
                 return "failed"
-            if group and not started:
-                self.groups[group] = (self.clock.monotonic() + self.group_max, CancelToken())
             first = self.clock.monotonic()
             previous = [
                 a
@@ -421,20 +476,42 @@ class Delivery:
                 first -= (
                     self.clock.now() - datetime.fromisoformat(previous[0]["started_at"])
                 ).total_seconds()
-            cutoff, token = self.groups[group] if group else (first + self.window, CancelToken())
             if previous and self.clock.monotonic() >= first + self.window:
                 await finalization.persist(self.ledger.fail_intent, intent_id, row["error"]["code"])
                 return "failed"
-            status, n = await finalization.persist(self._begin_attempt, intent_id, started)
+            web = bool(row.get("web_image_sources"))
+            # Authorize the selection before committing to the text group.
+            # This does not grant access to any image.
+            selection = self.web_selections.get(intent.trace_id)
+            authorized = True
+            if (
+                not started
+                and selection
+                and intent_id in selection.guarded
+                and self._text_split(intent, web)
+            ):
+                authorized = await selection.allow_send(intent, finalization)
+            status, n = await finalization.persist(self._begin_attempt, intent_id, authorized)
+            if status == "selection_revoked":
+                selection.failed = True
+                return "failed"
             if status is not None:
                 return status
+            cutoff, token = self.groups[group] if group else (first + self.window, CancelToken())
             receipt_recorded = asyncio.Event()
             blocked = self._blocked(intent.channel_id)
             if blocked:
                 receipt = self._receipt(intent, "failed", blocked)
             else:
                 receipt = await self._call(
-                    intent, channel, token, cutoff, n, finalization, receipt_recorded
+                    intent,
+                    channel,
+                    token,
+                    cutoff,
+                    n,
+                    finalization,
+                    receipt_recorded,
+                    web=web,
                 )
             if receipt.intent_id != intent_id and self.log:
                 self.log.warning("delivery.receipt_mismatch", intent_id=intent_id, attempt=n)
@@ -469,14 +546,26 @@ class Delivery:
                 return (await finalization.persist(self.ledger.get, "intent", intent_id))["status"]
             await self.clock.sleep(delay)
 
-    async def deliver(self, trace, *, finalization=None, task_ack=False, intents=(), register=None):
+    async def deliver(
+        self,
+        trace,
+        *,
+        finalization=None,
+        task_ack=False,
+        intents=(),
+        register=None,
+        on_unregistered=None,
+    ):
         operation = finalization or OwnedFinalization(self)
         follow = operation.follow if finalization is not None else operation.run
         return await follow(
-            self._owned_deliver(trace, operation, task_ack, intents, register), cancel=lambda: None
+            self._owned_deliver(trace, operation, task_ack, intents, register, on_unregistered),
+            cancel=lambda: None,
         )
 
-    async def _owned_deliver(self, trace, finalization, task_ack, intents, register):
+    async def _owned_deliver(
+        self, trace, finalization, task_ack, intents, register, on_unregistered=None
+    ):
         task = asyncio.current_task()
         self.workers.add(task)
         try:
@@ -487,8 +576,11 @@ class Delivery:
                 route = (record["channel_id"], record["conversation_id"])
             lane = self._conversations.setdefault(route, ConversationDelivery())
             async with lane.register:
-                if register is not None:
-                    await register()
+                # Only this protected worker knows if it exited before starting
+                # registration. Its caller may simply have stopped waiting.
+                on_unregistered = None
+                if register is not None and await register() is False:
+                    return {}
                 # Enqueue in registration order. Later groups can persist their intents
                 # while an earlier split waits for its next not_before.
                 sending = finalization.track(
@@ -498,6 +590,10 @@ class Delivery:
             if self.on_complete and not task_ack:
                 await self.on_complete(trace)
             return outcomes
+        except BaseException:
+            if on_unregistered is not None:
+                await on_unregistered()
+            raise
         finally:
             self.workers.discard(task)
 
@@ -571,15 +667,56 @@ class Delivery:
             else None
         )
 
-    def _begin_attempt(self, intent_id, started):
+    def _begin_attempt(self, intent_id, authorized):
         row = self.ledger.get("intent", intent_id)
+        started = self.group_started(row)
         if row["status"] in INTENT_TERMINAL:
             return row["status"], None
         if not row["status_reaction"] and not started and self._cancelled(row):
             self.ledger.fail_intent(intent_id, "cancelled_before_send")
             return "failed", None
+        split = row.get("split")
         blocked = self._blocked(row["channel_id"])
         if blocked:
             self.ledger.fail_intent(intent_id, blocked)
             return "failed", None
-        return None, self.ledger.begin_attempt(intent_id)
+        with ExitStack() as commit:
+            first = (
+                split
+                and not started
+                and self._text_split(intent_value(row), row.get("web_image_sources"))
+            )
+
+            def prepare():
+                record = self.ledger.get("record", row["trace_id"])
+                selection = self.web_selections.get(row["trace_id"])
+                caption = selection if selection and intent_id in selection.guarded else None
+                pinned = caption.pin_caption(commit) if caption and authorized else None
+
+                def check():
+                    # No I/O or waits inside the storage owner's commit decision.
+                    now = self.clock.now()
+                    if self._record_cancelled(record, now=now):
+                        raise AttemptRejected("cancelled_before_send")
+                    if reason := self._blocked(row["channel_id"]):
+                        raise AttemptRejected(reason)
+                    if caption and (not pinned or not pinned(now)):
+                        raise AttemptRejected("not_admitted")
+
+                return check
+
+            try:
+                attempt = self.ledger.begin_attempt(
+                    intent_id, prepare_commit=prepare if first else None
+                )
+            except AttemptRejected as exc:
+                commit.close()
+                reason = exc.args[0]
+                self.ledger.fail_intent(intent_id, reason)
+                return ("selection_revoked" if reason == "not_admitted" else "failed"), None
+            if split and not started:
+                # Publish on the storage owner after commit, before a later cancel
+                # can observe the attempt or the event loop resumes the sender.
+                group = row["trace_id"], split["group_id"]
+                self.groups[group] = (self.clock.monotonic() + self.group_max, CancelToken())
+        return None, attempt

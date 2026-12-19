@@ -33,6 +33,11 @@ class Slot:
     outgoing: bool
     web_host: str | None = None
     product: bool = False
+    delivery_source: tuple | None = None
+
+    def outgoing_label(self, number):
+        hint = "已失效" if self.status == "expired" else "可用 core_view_image 查看"
+        return f"[你发的图片 #{number}，{hint}]"
 
 
 def web_slots(invocation_id, host, assets, first_frames):
@@ -88,6 +93,7 @@ class ImageContext:
         self.picked = []
         self.next_picks = []
         self.web_reads = {}
+        self.web_attempt = False
         self.feed_refs = {}
         self.products = {}
         self.history_images = {}
@@ -117,7 +123,7 @@ class ImageContext:
             if slot.key in self.attached and not slot.outgoing:
                 label = f"[图片 #{n}]"
             elif slot.outgoing:
-                label = f"[你发的图片 #{n}，可用 core_view_image 查看]"
+                label = slot.outgoing_label(n)
             elif not slot.asset:
                 label = f"[图片 #{n}：没能加载]"
             else:
@@ -239,7 +245,7 @@ class ImageContext:
                     placed.add(s.key)
                     shown += int(s.rank == 0)
                 elif s.outgoing:
-                    parts.append(TextPart(text=f"[你发的图片 #{n}，可用 core_view_image 查看]"))
+                    parts.append(TextPart(text=s.outgoing_label(n)))
                 elif not s.asset:
                     parts.append(TextPart(text=f"[图片 #{n}：没能加载]"))
                 elif s.key in self.attached:
@@ -274,6 +280,7 @@ class ImageContext:
             and not self.slots[k].web_host
             and (not main_reply or self.slots[k].outgoing or k in self.history_images)
         ]
+        self.supplement_slots = selected
         if selected:
             parts = [TextPart(text="系统附上的图片，不是任何人说的话")]
             for slot in selected:

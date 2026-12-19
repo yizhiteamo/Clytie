@@ -137,3 +137,38 @@ def test_projection_hides_even_skeleton_and_sensitive_union_redaction(tmp_path):
     }
     assert data["other"] == "fictional"
     ledger.close()
+
+
+@pytest.mark.parametrize("failure", ["veto", "rollback", "commit"])
+def test_first_attempt_database_outcome(tmp_path, failure):
+    import sqlite3
+
+    from clytie.kernel.ledger import AttemptRejected
+
+    ledger, _, _, _, trace = fixture(tmp_path)
+    msg = intent(ledger, trace)
+    ledger.register_intents(trace, [msg])
+    decisions = []
+
+    def check():
+        decisions.append(True)
+        if failure != "commit":
+            raise AttemptRejected("cancelled_before_send")
+
+    def deny(op, arg, *_):
+        if op == sqlite3.SQLITE_TRANSACTION and arg.lower() == failure:
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    try:
+        ledger.db.set_authorizer(deny)
+        with pytest.raises(AttemptRejected if failure == "veto" else sqlite3.DatabaseError):
+            ledger.begin_attempt(msg.intent_id, prepare_commit=lambda: check)
+        assert decisions == [True]
+        if failure == "veto":
+            row = ledger.get("intent", msg.intent_id)
+            assert (row["status"], row["attempts"]) == ("pending", 0)
+            assert not ledger.rows("attempt") and not ledger.db.in_transaction
+    finally:
+        ledger.db.set_authorizer(None)
+        ledger.close()

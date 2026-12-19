@@ -20,6 +20,26 @@ def object_schema(**props):
     return dict(type="object", properties=props, required=list(props), additionalProperties=False)
 
 
+class Choices(list):
+    """Allowed ordinary tools and a separate, request-local final answer variant."""
+
+    def __init__(self, names, candidates, skipped):
+        super().__init__(names)
+        # A refusal is terminal even if this backend cropped every candidate.
+        self.selecting = bool(candidates)
+        self.images = {
+            c.number: c.image_index - skipped for c in candidates if c.image_index > skipped
+        }
+
+    def hint(self):
+        if not self.images:
+            return ""
+        return (
+            "也可用 image_reply 最终回复，images 按发送顺序写图号。可选图号对应本次附件序号："
+            + dump(self.images)
+        )
+
+
 def schema(names):
     choices = [object_schema(type={"type": "string", "enum": ["reply"]}, text={"type": "string"})]
     if names:
@@ -28,6 +48,20 @@ def schema(names):
             object_schema(
                 type={"type": "string", "enum": ["tool_calls"]},
                 calls=dict(type="array", minItems=1, maxItems=4, items=call),
+            )
+        )
+    if getattr(names, "images", None):
+        choices.append(
+            object_schema(
+                type={"type": "string", "enum": ["image_reply"]},
+                text={"type": "string"},
+                images=dict(
+                    description=names.hint(),
+                    type="array",
+                    minItems=1,
+                    maxItems=4,
+                    items=dict(type="integer", enum=list(names.images)),
+                ),
             )
         )
     return object_schema(result={"anyOf": choices})
@@ -40,15 +74,17 @@ async def prepare(req, folder, profile, assets, cancel, log, *, rows=None):
     names = [
         t.name for t in req.tools if req.callable_tools is None or t.name in req.callable_tools
     ]
-    if req.tools:
+    count = sum(p.type == "image" for m in req.messages for p in m.parts)
+    skipped = max(0, count - profile["max_images"])
+    names = Choices(names, req.reply_image_candidates, skipped)
+    if req.tools or names.selecting:
         if not profile.get("schema_flag"):
             raise CheckFailed("invalid_request")
         if folder is not None:
             (folder / "schema.json").write_text(dump(schema(names)), encoding="utf8")
+    if req.tools:
         lines.append("[工具说明]")
         lines.extend(dump(t.model_dump(mode="json")) for t in req.tools)
-    count = sum(p.type == "image" for m in req.messages for p in m.parts)
-    skipped = max(0, count - profile["max_images"])
     if skipped:
         log.info("cli_model.images_omitted", count=skipped)
     first = True
@@ -112,6 +148,8 @@ async def prepare(req, folder, profile, assets, cancel, log, *, rows=None):
             rows.append(("\n".join(lines[before:]), images[first_image:]))
     if req.tools:
         lines.append("按输出格式给出下一步：回复，或者调用这些工具 " + dump(names))
+    if names.images:
+        lines.append(names.hint())
     if folder is None:
         return "\n".join(instructions), "\n".join(lines), images, names
     (folder / "instructions.md").write_bytes("\n".join(instructions).encode())
@@ -136,7 +174,12 @@ def decode(result, profile, names=None, *, stats=None):
             match_errors(result, profile, [])
             text, usage = result.stdout.decode(), None
         else:
-            text, usage = parse_events(result, profile, stats if stats is not None else {})
+            text, usage = parse_events(
+                result,
+                profile,
+                stats if stats is not None else {},
+                selecting=getattr(names, "selecting", False),
+            )
         if result.truncated or not text.strip():
             raise ValueError
         if names is not None:
@@ -157,6 +200,10 @@ def decode(result, profile, names=None, *, stats=None):
                         )
                     )
                 return ModelTurn(finish="tool_calls", tool_calls=calls, usage=usage or {})
+            if obj["type"] == "image_reply":
+                return ModelTurn(
+                    text=obj["text"], reply_images=obj["images"], finish="stop", usage=usage or {}
+                )
             text = obj["text"]
             if not text.strip():
                 raise ValueError

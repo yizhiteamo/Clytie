@@ -42,7 +42,17 @@ class Materials:
         self.has_summary = False
 
     def render(
-        self, ledger, conversation, context, now, limits, trace, *, image_offsets=None, videos=None
+        self,
+        ledger,
+        conversation,
+        context,
+        now,
+        limits,
+        trace,
+        *,
+        image_offsets=None,
+        videos=None,
+        sources=(),
     ):
         since = now - timedelta(hours=24)
         proactive_by_trace = {
@@ -104,9 +114,9 @@ class Materials:
                     origin += f"，看了前 {minutes(data['watched_s'])} 分钟"
                 stamp = f"{when} 观看"
             elif item.get("sources"):
-                sources = item["sources"]
-                hosts = list(dict.fromkeys(source_host(s["url"]) for s in sources))
-                origin = f"{len(sources)} 个来源：" + "、".join(hosts[:2])
+                search_sources = item["sources"]
+                hosts = list(dict.fromkeys(source_host(s["url"]) for s in search_sources))
+                origin = f"{len(search_sources)} 个来源：" + "、".join(hosts[:2])
                 if len(hosts) > 2:
                     origin += "等"
                 stamp = f"{when} {occasion}搜索"
@@ -114,6 +124,10 @@ class Materials:
                 origin = source_host(item["url"])
                 stamp = f"{when} {occasion}阅读"
             label = f"[资料{n}] {title}（{origin}，{stamp}）"
+            if row.get("web_images_shareable") and (row["plugin_id"], row["tool"]) in sources:
+                from .web_sharing import public_source
+
+                label += " 发现图片的来源：" + (public_source(item["url"]) or "无法提供")
             self.links.update(link_video.urls(label))
             text = item["text"]
             if at >= cutoff and len(text) <= budget:

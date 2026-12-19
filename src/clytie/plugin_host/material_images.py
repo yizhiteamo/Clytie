@@ -13,6 +13,7 @@ from .support import timed
 
 # The kernel may cap a tool or reuse an earlier task deadline.
 tool_deadline = ContextVar("tool_deadline", default=None)
+image_task_deadline = ContextVar("image_task_deadline", default=None)
 RESULT_RESERVE_S = 1
 
 
@@ -38,7 +39,9 @@ def inspect_image(store, cid, ref, limit):
     resolved = store.resolve(store.snapshot(), cid, ref.asset_id)
     if ref.size > limit or ref.size != resolved.registration.size:
         raise ValueError("too_large")
-    return normalize_image(store.read_resolved(resolved), limit, flatten_apng=True)
+    data = store.read_resolved(resolved)
+    image = normalize_image(data, limit, flatten_apng=True, static_gif_png=True)
+    return image, image.data != data
 
 
 async def verify_material(host, runtime, frame, result, deadline):
@@ -60,8 +63,10 @@ async def verify_material(host, runtime, frame, result, deadline):
             if remaining <= 0:
                 break
             inspect = partial(inspect_image, store, frame.cid, ref, fetcher.max_bytes)
-            image = await fetcher.inspect_outgoing(inspect, frame.call.cancel, timeout_s=remaining)
-            if image.first_frame:
+            image, converted = await fetcher.inspect_outgoing(
+                inspect, frame.call.cancel, timeout_s=remaining
+            )
+            if converted:
                 remaining = deadline - host.clock.monotonic()
                 if remaining <= 0:
                     break

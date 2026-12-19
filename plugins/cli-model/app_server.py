@@ -8,6 +8,7 @@ import secrets
 from clytie.sdk import CancelToken, PluginUnavailable
 from clytie.sdk.types import ProcessResult
 
+from .events import refusal
 from .presets import codex
 from .runner import CheckFailed, _inspect, docker_args, kill_container
 
@@ -71,7 +72,8 @@ def message(value):
 class Turn:
     """Normalize v2 notifications to the existing preset's JSONL selector contract."""
 
-    def __init__(self, stats, bait):
+    def __init__(self, stats, bait, *, selecting=False):
+        self.selecting = selecting
         self.stats = stats
         self.bait = bait
         self.events = []
@@ -87,6 +89,19 @@ class Turn:
     def receive(self, method, params):
         if self.id and params.get("turnId") not in (None, self.id):
             raise ValueError
+        if self.selecting and method in (
+            "turn/completed",
+            "error",
+            "item/started",
+            "item/updated",
+            "item/completed",
+        ):
+            # Preserve a structured refusal before normalization drops the
+            # error code. Never classify it by matching user or model text.
+            if refusal(params) or refusal(params.get("turn")) or refusal(params.get("item")):
+                self.emit("refusal")
+                if method.startswith("item/"):
+                    return
         if method == "thread/tokenUsage/updated":
             raw = params["tokenUsage"]["last"]
             self.usage = {
@@ -244,6 +259,9 @@ class Connection:
             if reply is None:
                 raise CheckFailed("unavailable")
             if "error" in reply:
+                turn = self.turns.get(params.get("threadId"))
+                if turn and turn.selecting and refusal(reply["error"]):
+                    raise CheckFailed("invalid_response")
                 raise Rejection(message(reply["error"]))
             return reply["result"]
         finally:

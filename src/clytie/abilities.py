@@ -129,11 +129,16 @@ class AbilityCatalog:
     unusable_names: frozenset[str]
     hears_audio: bool
 
-    def render(self, kind, *, owner_private, supports_images, has_appearance):
+    def render(self, kind, *, owner_private, supports_images, has_appearance, sharing_access=None):
         owner_private = owner_private and kind == "private"
         lines = [HEADING]
         if supports_images:
             lines.append("- 看图：能看懂别人发来的图片和截图。")
+        if sharing_access and (owner_private or not sharing_access.private):
+            sharing = _Ability(
+                "", "", "分享网页图片", "可以把看过的公开网页图片发到当前会话", "", sharing_access
+            )
+            lines.append(sharing.line(kind, owner_private, sharing_access.private))
         if self.hears_audio:
             lines.append("- 听语音：能听懂别人发来的语音。")
         lines.append("- 记事：会记住聊过的事，之后能想起来。")

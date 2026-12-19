@@ -4,9 +4,9 @@
   "name": "命令行模型",
   "summary": "通过隔离的命令行程序调用模型，支持自检、用量和额度读取。",
   "category": "model",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "requires": {
-    "sdk": ">=0.41,<1.0"
+    "sdk": ">=0.43,<1.0"
   },
   "entry": "plugin:Plugin",
   "permissions": [

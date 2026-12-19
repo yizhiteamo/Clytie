@@ -2,21 +2,25 @@
 
 import asyncio
 import re
-from contextlib import contextmanager
+import sqlite3
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import partial
 from uuid import uuid4
 
 from clytie.backup.coordination import run_sync
-from clytie.plugin_host.material_images import HostedToolResult, tool_deadline
+from clytie.plugin_host.material_images import HostedToolResult, image_task_deadline, tool_deadline
 from clytie.plugin_host.support import HostLog
 from clytie.sdk import CancelToken
 from clytie.sdk.types import BusEvent, Denial, Invocation, TaskSummary, ToolResult
+from clytie.storage.owner import StorageBusy, StorageCancelled, StorageFailed
 
 from .delivery import Delivery, OwnedFinalization
 from .events import EventBus, background
 from .feed import feed_conversation
-from .ledger import EXEC_TERMINAL, dump
+from .ledger import EXEC_TERMINAL, ImageSealCancellation, ImageTaskWindow, dump
 from .projection import capability_origin, visible
 from .query import record_timings
 from .queue import ConversationQueue, TaskSlots
@@ -32,6 +36,19 @@ def record_scope(trace):
         yield
     finally:
         _current_trace.reset(token)
+
+
+class ImageSealFailure(RuntimeError):
+    """An uncertain registration or terminal write must not trigger a fallback."""
+
+
+@dataclass
+class _SearchAcceptance:
+    """Loop-local result of the first search feedback, even after record cleanup."""
+
+    window: ImageTaskWindow
+    deadline_rejected: bool = False
+    registration_failed: bool = False
 
 
 class Kernel:
@@ -56,6 +73,7 @@ class Kernel:
         self.quota = quota or (lambda actor, tool: False)
         self.observe, self.task_completed = observe, task_completed
         self.log = log or HostLog()
+        self.image_tasks = {}
         self.subscribers, self.events, self.tokens, self.tasks = [], [], {}, {}
         self.bus = event_bus or EventBus(clock, self.log, lambda cid, e: self.subscribers)
         self.queue = ConversationQueue(
@@ -267,7 +285,23 @@ class Kernel:
 
         return await follow(invoke(), cancel=cancel)
 
-    async def _acquire_task_slot(self, trace, grant, token, state, finalization):
+    def _search_write_failed(self, trace, operation, exc):
+        # The caller can lose the exception when cancellation grace expires.
+        # Report at the write boundary, without exposing arbitrary exception names.
+        known = (StorageBusy, StorageCancelled, StorageFailed, sqlite3.DatabaseError, TimeoutError)
+        with suppress(Exception, asyncio.CancelledError):
+            self.log.error(
+                "task.slot_write_failed"
+                if operation == "acquire_task_slot"
+                else "task.feedback_failed",
+                trace_id=trace,
+                operation=operation,
+                error_type=next(
+                    (kind.__name__ for kind in known if isinstance(exc, kind)), "other"
+                ),
+            )
+
+    async def _acquire_task_slot(self, trace, grant, token, state, finalization, search):
         if not grant.done() and not state["cancelled"]:
             cancelled = asyncio.create_task(token.wait())
             try:
@@ -281,10 +315,49 @@ class Kernel:
         if grant.result() is None:
             token.cancel("cancelled")
             return False
-        acquired = await finalization.persist(self.ledger.acquire_task_slot, trace, *grant.result())
+        try:
+            acquired = await finalization.persist(
+                self.ledger.acquire_task_slot, trace, *grant.result()
+            )
+        except Exception as exc:
+            if search:
+                self._search_write_failed(trace, "acquire_task_slot", exc)
+            raise
         if not acquired:
             self.task_slots.release(trace)
         return acquired
+
+    async def _accept_search(self, trace, window, feedback, acquisition, finalization, state):
+        # Feedback can finish while still queued. Only join after leaving the
+        # registration lane, never from inside a storage command.
+        acceptance = _SearchAcceptance(window)
+        try:
+            await self.reactions.request(trace, "accepted", finalization=finalization)
+            if feedback is not None:
+                await feedback(acceptance=acceptance)
+        except BaseException as feedback_error:
+            self.task_slots.cancel_wait(trace)
+            # Even a completed slot task can have failed. Preserve the original
+            # feedback exception (in particular an uncertain registration).
+            with suppress(Exception, asyncio.CancelledError):
+                await asyncio.shield(acquisition)
+            if (
+                state["cancelled"]
+                and not acceptance.registration_failed
+                and isinstance(feedback_error, Exception)
+            ):
+                self.log.error(
+                    "task.feedback_failed",
+                    trace_id=trace,
+                    error_type=type(feedback_error.__cause__ or feedback_error).__name__,
+                )
+            raise
+
+        acquired = await asyncio.shield(acquisition)
+        if not acquired:
+            state["cancelled"] = True
+        elif acceptance.deadline_rejected:
+            window.token.cancel("deadline")
 
     async def _execute(
         self,
@@ -354,9 +427,14 @@ class Kernel:
                 data={},
                 error={"code": "cancelled", "message": ""},
             )
-        seconds = timeout_s or self.config.get("tasks", {}).get("default_deadline_seconds", 600)
+        image_task = getattr(capability, "image_task", False)
+        if image_task and (denial := recheck()):
+            return denial
+        default = self.config.get("tasks", {}).get("default_deadline_seconds", 600)
+        seconds = timeout_s or default
         if seconds > self.max_task_seconds:
             self.log.warning("task.timeout_capped", tool=call.tool)
+        timeout = min(default if image_task else seconds, self.max_task_seconds)
         claim_id = uuid4().hex
         inv, first = await finalization.persist(
             self.ledger.claim_invocation,
@@ -364,11 +442,11 @@ class Kernel:
             plugin_id,
             call,
             key,
-            timeout=min(seconds, self.max_task_seconds),
+            timeout=timeout,
             invocation_id=claim_id,
             schema=schema or {},
             proactive_limit=proactive_limit,
-            light=light,
+            light=light and not image_task,
         )
         if inv is None:
             return Denial(
@@ -379,8 +457,13 @@ class Kernel:
             return await finalization.persist(self._existing, inv)
         token = self.tokens.setdefault(trace, CancelToken())
         if first:
+            window = None
+            if image_task:
+                window = self.image_tasks[trace] = ImageTaskWindow(self.clock, token, timeout)
             self.queue.release(r["conversation_id"], self.queued.get(trace))
-            grant = self.task_slots.request(trace, invocation.actor)
+            grant = self.task_slots.request(
+                trace, invocation.actor, stamp=window.grant if window else None
+            )
             state["enrolled"] = True
             queued = not grant.done()
 
@@ -408,19 +491,26 @@ class Kernel:
             )
             acquisition = finalization.track(
                 asyncio.create_task(
-                    self._acquire_task_slot(trace, grant, token, state, finalization)
+                    self._acquire_task_slot(
+                        trace, grant, token, state, finalization, window is not None
+                    )
                 )
             )
-            try:
-                await self.reactions.request(trace, "accepted", finalization=finalization)
-                if on_accepted is not None:
-                    await on_accepted()
-                if not await acquisition:
-                    state["cancelled"] = True
-            finally:
-                if not acquisition.done():
-                    self.task_slots.cancel_wait(trace)
-                    await asyncio.shield(acquisition)
+            if window is not None:
+                await self._accept_search(
+                    trace, window, on_accepted, acquisition, finalization, state
+                )
+            else:
+                try:
+                    await self.reactions.request(trace, "accepted", finalization=finalization)
+                    if on_accepted is not None:
+                        await on_accepted()
+                    if not await acquisition:
+                        state["cancelled"] = True
+                finally:
+                    if not acquisition.done():
+                        self.task_slots.cancel_wait(trace)
+                        await asyncio.shield(acquisition)
         elif on_accepted is not None:
             await on_accepted()
         if not state["cancelled"] and not token.cancelled:
@@ -443,8 +533,12 @@ class Kernel:
         state["task"] = asyncio.current_task()
         state["executing"] = True
 
+        child = token.child()
+        image_record = trace in self.image_tasks
+        redact_late = image_record or getattr(capability, "web_source", False)
+
         async def execute_capability():
-            if first and queued:
+            if first and queued or image_task:
                 denial = (recheck() if recheck is not None else None) or access_denial()
                 if denial is not None:
                     return ToolResult(
@@ -455,10 +549,16 @@ class Kernel:
                         error={"code": denial.reason_code, "message": ""},
                     )
             remaining = (deadline_at - self.clock.now()).total_seconds()
+            if image_record:
+                if remaining <= 0:
+                    child.cancel("deadline")
+                child.raise_if_cancelled()
             binding = tool_deadline.set(self.clock.monotonic() + remaining)
+            guard = image_task_deadline.set(deadline_at if image_record else None)
             try:
-                result = await capability.execute(plan, invocation, token.child())
+                result = await capability.execute(plan, invocation, child)
             finally:
+                image_task_deadline.reset(guard)
                 tool_deadline.reset(binding)
             if light and result.assets:
                 return ToolResult(
@@ -476,6 +576,11 @@ class Kernel:
             else datetime.fromisoformat(inv["claimed_at"])
             + timedelta(seconds=min(seconds, self.max_task_seconds))
         )
+        # A page timeout must not cancel the record's token or extend its deadline.
+        record_end = deadline_at
+        if image_record:
+            tool_end = self.clock.now() + timedelta(seconds=seconds)
+            deadline_at = min(tool_end, record_end)
         with record_scope(trace):
             task = asyncio.create_task(execute_capability())
         self.tasks[trace] = task
@@ -484,19 +589,24 @@ class Kernel:
         settled = False
         task_cancelled = False
 
-        async def cancel_invocation():
+        async def cancel_invocation(*, timed_out=False):
             nonlocal settled
             if settled:
                 return None
             settled = True
+            if image_record:
+                child.cancel("deadline" if timed_out else token.reason or "cancelled")
             if not task.done():
                 task.cancel()
             result = ToolResult(
                 call_id=call.call_id,
-                status="cancelled",
-                content="",
+                status="error" if timed_out else "cancelled",
+                content="本次工具调用超时" if timed_out else "",
                 data={},
-                error={"code": token.reason or "cancelled", "message": ""},
+                error={
+                    "code": "timeout" if timed_out else token.reason or "cancelled",
+                    "message": "",
+                },
             )
 
             async def finalize():
@@ -510,7 +620,10 @@ class Kernel:
                     except (Exception, asyncio.CancelledError):
                         return
                     await finalization.persist(
-                        self.ledger.finish_invocation, inv["invocation_id"], value
+                        self.ledger.finish_invocation,
+                        inv["invocation_id"],
+                        value,
+                        **({"redact_late": True} if redact_late else {}),
                     )
 
                 finalization.track(background(late()))
@@ -523,6 +636,31 @@ class Kernel:
             done, _ = await asyncio.wait(
                 {task, deadline, cancelled}, return_when=asyncio.FIRST_COMPLETED
             )
+            if image_record and (self.clock.now() >= deadline_at or token.cancelled):
+                # A completion in the same tick, or during grace, is already late.
+                if self.clock.now() >= record_end:
+                    token.cancel("deadline")
+                child.cancel(token.reason or "deadline")
+                if not task.done():
+                    # Cleanup has its own grace even when the record expires
+                    # first. A tool already in grace never gets a second one.
+                    until = self.clock.now() + timedelta(seconds=self.grace)
+
+                    async def cleanup_deadline():
+                        if not token.cancelled and record_end < until:
+                            await self.clock.sleep_until(record_end)
+                            token.cancel("deadline")
+                        await self.clock.sleep_until(until)
+
+                    grace = asyncio.create_task(cleanup_deadline())
+                    try:
+                        await asyncio.wait({task, grace}, return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        grace.cancel()
+                        await asyncio.gather(grace, return_exceptions=True)
+                if self.clock.now() >= record_end:
+                    token.cancel("deadline")
+                return await cancel_invocation(timed_out=not token.cancelled)
             if task not in done:
                 if deadline in done:
                     token.cancel("deadline")
@@ -558,7 +696,13 @@ class Kernel:
                 )
             settled = True
             finished = await finalization.persist(
-                self.ledger.finish_invocation, inv["invocation_id"], result
+                self.ledger.finish_invocation,
+                inv["invocation_id"],
+                result,
+                redact_late=redact_late,
+                web_images_shareable=bool(
+                    getattr(capability, "web_shareable", False) and not token.cancelled
+                ),
             )
             if (
                 finished
@@ -602,11 +746,66 @@ class Kernel:
             existing.update(invocation_id=inv["invocation_id"], material_first_frames=[])
         return existing
 
-    async def seal(self, trace, status, intents=(), error=None):
+    def business_registration(self, trace, *, task_ack=False, acceptance=None):
+        # Hold this trace's live window through preparation and lane waits.
+        # Cancellation may complete the record before the callback runs.
+        window = acceptance.window if acceptance is not None else self.image_tasks.get(trace)
+        write = self.ledger.register_intents
+        if window:
+            write = partial(write, image_window=window)
+
+        async def register(intents):
+            try:
+                outcome = await self.persist(trace, write, trace, intents, task_ack=task_ack)
+            except Exception as exc:
+                if not window:
+                    raise
+                if task_ack and acceptance is not None:
+                    acceptance.registration_failed = True
+                    self._search_write_failed(trace, "register_intents", exc)
+                raise ImageSealFailure("image task registration failed") from exc
+            if isinstance(outcome, ImageSealCancellation):
+                if acceptance is not None and outcome is ImageSealCancellation.DEADLINE:
+                    # This veto only decides this batch. A failed slot write
+                    # still has to reach the record's error path.
+                    acceptance.deadline_rejected = True
+                else:
+                    window.token.cancel(outcome.value)
+                return False
+            return True
+
+        return register
+
+    async def seal(
+        self, trace, status, intents=(), error=None, *, web_sources=None, web_guarded=()
+    ):
         if any(i.kind == "react" and i.intent_id not in self._reaction_exceptions for i in intents):
             raise ValueError("record cannot react without a declared exception")
-        await self.persist(trace, self.ledger.seal, trace, status, intents, error)
-        await self.complete(trace)
+        window = self.image_tasks.get(trace)
+        seal = self.ledger.seal
+        if window:
+            # Only live control state is shared. Business arguments still pass through
+            # the storage handle's snapshot, including each intent and its sources.
+            seal = partial(seal, image_window=window)
+        try:
+            outcome = await self.persist(
+                trace,
+                seal,
+                trace,
+                status,
+                intents,
+                error,
+                web_sources=web_sources,
+                web_guarded=web_guarded,
+            )
+            if isinstance(outcome, ImageSealCancellation):
+                # Cancellation is durable now. Only touch asyncio on this loop.
+                window.token.cancel(outcome.value)
+            await self.complete(trace)
+        except Exception as exc:
+            if not window:
+                raise
+            raise ImageSealFailure("image task finalization failed") from exc
 
     async def _sent(self, intent, receipt):
         self.emit(
@@ -637,6 +836,7 @@ class Kernel:
         r = await self.persist(trace, self._complete_record, trace)
         if r is None:
             return
+        self.image_tasks.pop(trace, None)
         self.task_slots.release(trace)
         self.log.info(
             "record.completed",

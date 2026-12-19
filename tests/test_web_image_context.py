@@ -218,7 +218,10 @@ async def test_queued_web_image_returns_page_before_kernel_deadline(tmp_path, mo
         await finish(agent)
 
 
-async def test_image_input_receives_retained_web_image_as_temporary_grant(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["ok", "expired", "failed", "hidden", "changed"])
+async def test_image_input_receives_retained_web_image_as_temporary_grant(
+    tmp_path, monkeypatch, mode
+):
     agent, model, caller, _ = await assembled(tmp_path)
     seen = []
     prepare = caller.prepare
@@ -237,9 +240,42 @@ async def test_image_input_receives_retained_web_image_as_temporary_grant(tmp_pa
         await agent.receive(event(agent))
         await agent.drain()
         caller.prepare, caller.run_tool = observe, execute
-        model.turns.append(tool_turn([1]))
+        from clytie.plugin_host.invocations import Frame
+        from clytie.sdk.types import ModelTurn
+
+        agent.config["ledger"] = {"content_retention_days": 1}
+        grants = []
+        grant = Frame.grant
+
+        def observed(frame, value):
+            grants.append(value)
+            return grant(frame, value)
+
+        monkeypatch.setattr(Frame, "grant", observed)
+
+        async def select(req, cancel):
+            row = agent.ledger.rows("invocation")[0]
+            if mode == "expired":
+                agent.clock.advance(24 * 3600 + 1)
+            elif mode == "hidden":
+                monkeypatch.setattr(agent.context, "visible", lambda *args: False)
+            elif mode in {"failed", "changed"}:
+                if mode == "failed":
+                    row["status"] = "error"
+                else:
+                    row["result"]["material"]["images"][0]["asset_id"] = "b" * 64
+                with agent.ledger.transaction():
+                    agent.ledger.put("invocation", row["invocation_id"], row)
+            return ModelTurn(usage={}, **tool_turn([1]))
+
+        model.turns.append(select)
         await agent.receive(event(agent))
         await agent.drain()
+        if mode != "ok":
+            assert not seen and not grants
+            assert "图片 #1 没能加载" in context_text(model.requests[-1])
+            return
+        assert len(grants) == 1
         ((ref, actual),) = seen
         assert actual == picture and ref.origin == "chat"
         with pytest.raises(KeyError):

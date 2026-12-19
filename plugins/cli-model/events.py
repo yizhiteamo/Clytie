@@ -14,6 +14,26 @@ def lookup(event, path):
     return event
 
 
+def refusal(event):
+    if not isinstance(event, dict):
+        return False
+    signals = (
+        "refusal",
+        "content_filter",
+        "content_policy_violation",
+        "safety",
+        "safety_violation",
+        "moderation_blocked",
+    )
+    return bool(event.get("refusal")) or any(
+        isinstance(value, str) and value.lower() in signals
+        for value in (
+            lookup(event, k)
+            for k in ("type", "code", "finish_reason", "status", "error.code", "error.type")
+        )
+    )
+
+
 def matches(event, selector):
     return event.get("type") == selector["type"] and (
         "item_type" not in selector or lookup(event, "item.type") == selector["item_type"]
@@ -31,7 +51,7 @@ def match_errors(result, profile, errors, *, unexpected_item=False):
         raise CheckFailed("cli_failed")
 
 
-def parse_events(result, profile, stats, *, bait=False):
+def parse_events(result, profile, stats, *, bait=False, selecting=False):
     selectors = profile["selectors"]
     warnings = selectors.get("ignore_errors", ())
     stats.update(item_types=[], startup_warnings=0)
@@ -51,6 +71,8 @@ def parse_events(result, profile, stats, *, bait=False):
         if not isinstance(event, dict):
             raise CheckFailed("invalid_event")
         kind = event.get("type")
+        if selecting and (refusal(event) or refusal(event.get("item"))):
+            raise CheckFailed("invalid_response")
         if kind == "turn.started":
             started = True
         if kind == "turn.completed":

@@ -54,7 +54,7 @@ from .migration import MigrationMixin
 from .processes import ProcessPool
 from .registry import assemble, transcriber_options, validate_result
 from .snapshots import UpgradeSnapshots, atomic_write, canonical, contained, identifier
-from .support import FileStorage, HostLog, finish_cleanup, json_copy, timed
+from .support import CaptionCommits, FileStorage, HostLog, finish_cleanup, json_copy, timed
 
 CORE_MODULES = frozenset(
     {
@@ -138,6 +138,7 @@ class Runtime:
     owned_websocket: object = None
     processes: ProcessPool = field(default_factory=ProcessPool)
     granted_permissions: frozenset[str] = frozenset()
+    caption_commits: CaptionCommits = field(default_factory=CaptionCommits)
 
 
 class PluginHost(MigrationMixin):
@@ -883,6 +884,7 @@ class PluginHost(MigrationMixin):
             runtime.model_lifetime.cancel("start_failed")
 
             async def cleanup_start():
+                await runtime.caption_commits.retire()
                 try:
                     await cleanup_units()
                 finally:
@@ -984,6 +986,7 @@ class PluginHost(MigrationMixin):
         if companion_id in self.schedulers:
             await self.schedulers[companion_id].remove(plugin_id)
         runtime.stop_errors.clear()
+        await runtime.caption_commits.retire()
         runtime.status = "stopping"
         await self.emit(
             companion_id,
@@ -1116,6 +1119,7 @@ class PluginHost(MigrationMixin):
         service_caller=None,
         image_frame=None,
         prepared_assets=None,
+        model_entry=None,
     ):
         from .invocations import dispatch
 
@@ -1149,6 +1153,7 @@ class PluginHost(MigrationMixin):
                 service_caller,
                 image_frame,
                 prepared_assets,
+                model_entry,
             )
         )
         runtime.calls.add(task)
@@ -1158,7 +1163,16 @@ class PluginHost(MigrationMixin):
             runtime.calls.discard(task)
 
     async def _invoke(
-        self, runtime, registration, point, args, method, scene, conversation_id=None
+        self,
+        runtime,
+        registration,
+        point,
+        args,
+        method,
+        scene,
+        conversation_id=None,
+        *,
+        model_result=None,
     ):
         if point in {
             "schedule",
@@ -1200,6 +1214,13 @@ class PluginHost(MigrationMixin):
                     result = function(audio, **transcriber_options(runtime.manifest, *options))
                 else:
                     if point == "tool" and method == "execute":
+                        from .material_images import image_task_deadline
+
+                        # The async admission check and dispatch can themselves exhaust the budget.
+                        if (end := image_task_deadline.get()) is not None:
+                            if self.clock.now() >= end:
+                                args[2].cancel("deadline")
+                            args[2].raise_if_cancelled()
                         started = self.clock.monotonic()
                     result = function(*args)
                 if (
@@ -1238,6 +1259,8 @@ class PluginHost(MigrationMixin):
                     else:
                         result = await result
                 result = validate_result(point, method, result)
+                if model_result is not None:
+                    return model_result(result)
                 if point == "tool" and method == "execute":
                     if registration.declaration.get("light") and result.assets:
                         raise ValueError("light tools cannot return assets")

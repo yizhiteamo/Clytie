@@ -12,6 +12,64 @@ from .model_outage import ModelUnreachable
 COOLDOWNS = {"auth_invalid": 1800, "quota_exhausted": 1800, "unavailable": 300}
 
 
+class BackendStopped(Exception):
+    """An enabled routing candidate disappeared before model execution."""
+
+
+class ImageDispatch:
+    """Last backend actually entered in one logical web-image call."""
+
+    def __init__(self, clock, token, count, record_deadline):
+        self.record_deadline = record_deadline
+        self.clock = clock
+        self.token = token
+        self.count = count
+        self.pending = None
+        self.request = self.result = None
+        self.duration_ms = 0
+        self.late = False
+        self.routed = False
+
+    @property
+    def timely_reply(self):
+        # An error is provisional until routing has finished. Never extend
+        # the time available to prepare or dispatch another backend.
+        return (
+            self.result is not None
+            and not self.late
+            and (self.result.finish != "error" or self.routed)
+        )
+
+    def expired(self, child, limit, *, accepting=False):
+        # Only a deadline from the record can cancel the whole task. The
+        # request budget is also used by ordinary conversations and retries.
+        now = self.clock.now()
+        if self.record_deadline is not None and now >= self.record_deadline:
+            self.token.cancel("deadline")
+        if accepting and self.timely_reply:
+            return False
+        if now >= limit or (accepting and self.late):
+            child.cancel("deadline")
+            return True
+        return False
+
+    def start(self, route, request):
+        if self.request is None and self.count:
+            self.pending = self.count()
+        self.request = request
+        self.plugin = route.plugin
+        self.fields = route.fields()
+        self.result = None
+        self.started = self.clock.monotonic()
+
+    def finish_execution(self):
+        self.duration_ms += round((self.clock.monotonic() - self.started) * 1000)
+
+    def returned(self, result, cancel):
+        self.result = result
+        self.late = cancel.cancelled or self.clock.now() >= self.request.budget.deadline
+
+
 @dataclass
 class Call:
     backend: str = "model"
@@ -22,6 +80,11 @@ class Call:
     retry_delay: int | None = None
     should_retry: bool = False
     network_failed: bool = False
+    selecting: bool = False
+    image_context: object = None
+    image_viewer: object = None
+    image_owner: object = None
+    dispatch: ImageDispatch | None = None
 
     def fields(self):
         return dict(backend=self.backend, fallback_from=list(self.skipped))
@@ -46,6 +109,7 @@ class Routing:
         self.last = {}
         self.changed = {}
         self.budgets = {}
+        self.image_replies = set()
         self._refresh_bindings()
 
     def _refresh_bindings(self):
@@ -75,6 +139,7 @@ class Routing:
         self.warnings.clear()
         self.disabled.clear()
         self.budgets.clear()
+        self.image_replies.clear()
         models = {
             (r.key, r.plugin_id): r.implementation
             for r in agent.host.registrations(agent.cid, "model")
@@ -125,6 +190,8 @@ class Routing:
                         "model.backend_disabled", backend=key, reason=self.disabled[key]
                     )
                     continue
+                if features.supports_image_reply:
+                    self.image_replies.add(key)
                 self.budgets[base] = min(
                     self.budgets.get(base, features.context_chars), features.context_chars
                 )
@@ -266,12 +333,40 @@ class Routing:
                 continue
             if turn is not None and agent.clock.now() >= request.budget.deadline:
                 break
-            call.skipped.extend(pending)
-            pending.clear()
+            previous = call.backend, call.plugin, call.index, call.skipped
+            call.skipped = [*call.skipped, *pending]
             first = turn is None
             call.backend, call.plugin, call.index = key, pid, i
-            turn = await attempt()
+            try:
+                turn = await attempt()
+            except BackendStopped:
+                call.backend, call.plugin, call.index, call.skipped = previous
+                pending.append(dict(backend=key, code="disabled"))
+                continue
+            pending.clear()
             if turn.finish == "cancelled" or token.cancelled:
+                return turn
+            if (
+                call.selecting
+                and turn.error
+                and turn.error.code.lower()
+                in (
+                    "invalid_response",
+                    "incomplete_response",
+                    "refusal",
+                    "content_filter",
+                    "content_policy_violation",
+                    "safety_violation",
+                    "moderation_blocked",
+                    "safety",
+                )
+            ):
+                call.network_failed = False
+                # A structured refusal wins even over a conflicting success or tool call.
+                turn = error(turn.error.code).model_copy(
+                    update={"usage": turn.usage, "quota": turn.quota}
+                )
+                self._observe(call, turn)
                 return turn
             self._observe(call, turn)
             if turn.finish in ("stop", "tool_calls"):

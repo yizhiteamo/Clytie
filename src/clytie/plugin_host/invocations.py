@@ -165,9 +165,15 @@ async def dispatch(
     caller,
     image_frame,
     prepared_assets,
+    model_entry=None,
 ):
     cid, pid = runtime.companion_id, runtime.manifest.id
     invoke = partial(host._invoke, runtime, registration, point)
+    if model_entry is not None:
+        # Admission belongs outside the plugin failure handler. The child task
+        # may run after a stop, a registration change or an expired deadline.
+        with bind(None), model_entry(runtime, registration) as (submitted, observe):
+            return await invoke(submitted, method, scene, conversation_id, model_result=observe)
     if point == "tool" and method in {"prepare", "execute"}:
         inv = args[1]
         if image_frame is not None:

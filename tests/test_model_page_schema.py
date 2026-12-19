@@ -129,7 +129,9 @@ def test_attention_other_plugin_must_be_enabled_and_implement_model(
 )
 def test_official_model_fields_and_suggestions(pid, purpose, keys):
     manifest = read_manifest(ROOT / "plugins" / pid / "plugin.json", repo_root=ROOT)
-    assert manifest.data["requires"]["sdk"] == ">=0.37,<1.0"
+    assert manifest.data["requires"]["sdk"] == (
+        ">=0.43,<1.0" if pid in {"web-tools", "openai-api"} else ">=0.37,<1.0"
+    )
     fields = manifest.data["config"]["properties"]
     if pid == "image-gen":
         fields = fields["backends"]["items"]["properties"]

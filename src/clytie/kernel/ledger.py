@@ -5,7 +5,10 @@ import sqlite3
 from collections import deque
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, time, timedelta, timezone
+from enum import Enum
+from threading import Lock
 from uuid import uuid4
+from weakref import WeakSet
 
 from clytie.plugin_host.material_images import HostedToolResult
 from clytie.sdk.types import FeedStats, ProactiveOutcome
@@ -82,6 +85,89 @@ HEALTH_SQL = (
 )
 
 
+class ImageSealCancellation(Enum):
+    CANCELLED = "cancelled"
+    DEADLINE = "deadline"
+
+
+class _RejectImageSeal(Exception):
+    """Abort this transaction only. The command still owns cancellation."""
+
+
+class ImageTaskWindow:
+    """Publish the grant synchronously, even when its ledger write is queued."""
+
+    def __init__(self, clock, token, seconds):
+        self.clock, self.token = clock, token
+        self.seconds = seconds
+        self._lock = Lock()
+        self._deadline = None
+
+    def grant(self):
+        with self._lock:
+            if self._deadline is not None:
+                raise RuntimeError("duplicate image task grant")
+            at = self.clock.now()
+            self._deadline = at + timedelta(seconds=self.seconds)
+            return at
+
+    def expired(self, persisted=None):
+        with self._lock:
+            if persisted is not None and persisted != self._deadline:
+                raise LedgerError("image_deadline_mismatch", "inconsistent task deadline")
+            return self._deadline is not None and self.clock.now() >= self._deadline
+
+
+class _ImageBatch:
+    """One reversible business registration, independent of earlier deliveries."""
+
+    def __init__(self, window):
+        self.window = window
+        self.original = None
+        self.ids = ()
+        self.ack_id = None
+
+    def watch(self, record, intents):
+        self.original = record.copy()
+        self.ids = tuple(i.intent_id for i in intents)
+
+    def prepare(self):
+        if self.original is None:
+            return None
+        deadline = self.original.get("deadline")
+        persisted = datetime.fromisoformat(deadline) if deadline else None
+
+        def decide():
+            # Under the storage owner's commit lock. Never do SQL or wait for the loop here.
+            if self.original["cancelled"] or self.window.token.cancelled:
+                raise _RejectImageSeal(ImageSealCancellation.CANCELLED)
+            if self.window.expired(persisted):
+                raise _RejectImageSeal(ImageSealCancellation.DEADLINE)
+
+        return decide
+
+    @contextmanager
+    def after_rollback(self, ledger):
+        if ledger.db.in_transaction:
+            raise LedgerError("seal_rollback_unknown", "seal still in transaction") from None
+        with ledger.transaction():
+            restored = ledger.get("record", self.original["trace_id"])
+            if restored != self.original or any(
+                ledger.get("intent", k) is not None for k in self.ids
+            ):
+                raise LedgerError("seal_rollback_unknown", "seal rollback not confirmed") from None
+            if (
+                self.ack_id is not None
+                and ledger.db.execute("SELECT 1 FROM audit WHERE id=?", (self.ack_id,)).fetchone()
+            ):
+                raise LedgerError("seal_rollback_unknown", "ack rollback not confirmed") from None
+            yield restored
+
+
+class AttemptRejected(Exception):
+    """A business veto raised from the last reversible commit check."""
+
+
 class LedgerError(ValueError):
     def __init__(self, code, message):
         self.code = code
@@ -101,12 +187,40 @@ def material_image_first_frames(row):
     return tuple(row.get("material_first_frames", ()))
 
 
+class WebImageReads:
+    """One reply's live source records. No database objects cross the owner boundary."""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.traces = set()
+        self.revoked = frozenset()
+
+    def observe(self, record):
+        # Only the storage owner adds traces or publishes a cancellation.
+        trace = record["trace_id"]
+        self.traces.add(trace)
+        with self.lock:
+            if record["cancelled"]:
+                self.revoked |= {trace}
+            else:
+                # A fresh read also resolves any previously uncertain commit.
+                self.revoked -= {trace}
+
+    def revoke(self, cancelled):
+        if self.traces.isdisjoint(cancelled):
+            return
+        with self.lock:
+            self.revoked |= self.traces.intersection(cancelled)
+
+
 class Ledger:
     """运行期间由上层持有 ledger/.lock；只读实例不修正或创建任何文件。"""
 
     def __init__(self, path, companion_id, clock, *, readonly=False, coordination=None):
         self._visible_receipts = {}
         self._receipt_revision = 0
+        self._web_readers = WeakSet()
+        self._cancellations = set()
         # In-memory only. A fresh process cannot reuse the old model sessions.
         self.on_visibility_change = None
         self.path, self.companion_id, self.clock = path, companion_id, clock
@@ -152,13 +266,27 @@ class Ledger:
         return self.clock.now().isoformat()
 
     @contextmanager
-    def transaction(self):
+    def transaction(self, *, prepare_commit=None):
         if self.readonly:
             raise LedgerError("read_only", "ledger is read-only")
         with self.coordination.commit() if self.coordination else nullcontext(), self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            self._cancellations.clear()
             yield
-            before_storage_commit()
+            if prepare_commit is None:
+                before_storage_commit()
+            else:
+                before_storage_commit(check=prepare_commit())
+            # Order grants against the commit, not its future on the event loop.
+            # No lock spans SQLite I/O. An uncertain commit blocks old evidence
+            # until another owner read. A rollback before this point does nothing.
+            if self._cancellations:
+                for reader in self._web_readers:
+                    reader.revoke(self._cancellations)
+
+    def watch_web_reads(self, reader, record):
+        self._web_readers.add(reader)
+        reader.observe(record)
 
     def get(self, table, key):
         assert table in TABLES
@@ -240,6 +368,8 @@ class Ledger:
             f'INSERT INTO "{table}" VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data',
             (key, encode(value)),
         )
+        if table == "record" and value.get("cancelled"):
+            self._cancellations.add(key)
         if table == "inbound" and value.get("reason") == "boundary_paused":
             self.invalidate_visibility(value.get("conversation_id"))
 
@@ -897,7 +1027,9 @@ class Ledger:
             self.put("record", r["trace_id"], r)
         return True
 
-    def finish_invocation(self, invocation_id, result):
+    def finish_invocation(
+        self, invocation_id, result, *, web_images_shareable=False, redact_late=False
+    ):
         with self.transaction():
             inv = self.get("invocation", invocation_id)
             first_frames = ()
@@ -912,8 +1044,10 @@ class Ledger:
                     first_frames=sum(first_frames),
                 )
             if inv["status"] in EXEC_TERMINAL:
-                if isinstance(result, HostedToolResult) or (
-                    result.material and result.material.images
+                if (
+                    redact_late
+                    or isinstance(result, HostedToolResult)
+                    or (result.material and result.material.images)
                 ):
                     # Only delivery products still need references after a late page read.
                     content = result.model_dump(mode="json", include={"status", "assets"})
@@ -921,6 +1055,17 @@ class Ledger:
                     content = dump(result)
                 self.audit("late_result", trace_id=inv["trace_id"], content=content)
                 return False
+            if (
+                web_images_shareable
+                and isinstance(result, HostedToolResult)
+                and result.status == "ok"
+                and result.material
+                and result.material.url
+                and not result.material.sources
+                and result.material.images
+                and not self.get("record", inv["trace_id"])["cancelled"]
+            ):
+                inv["web_images_shareable"] = True
             inv.update(
                 status=result.status,
                 result=dump(result),
@@ -932,7 +1077,7 @@ class Ledger:
             self.put("invocation", invocation_id, inv)
         return True
 
-    def _register(self, r, intents, *, reaction=None):
+    def _register(self, r, intents, *, reaction=None, web_sources=None):
         if (r["exec_status"] in EXEC_TERMINAL or r["cancelled"]) and reaction is None:
             raise ValueError("record closed")
         for intent in intents:
@@ -943,6 +1088,8 @@ class Ledger:
             if reaction is not None and intent.kind != "react":
                 raise ValueError("status reaction must be react")
             data = dump(intent)
+            if sources := (web_sources or {}).get(intent.intent_id):
+                data["web_image_sources"] = sources
             if intent.kind == "feed":
                 data["feed_image_count"] = sum(p.type == "image" for p in intent.parts)
             data.update(
@@ -955,35 +1102,122 @@ class Ledger:
             )
             self.put("intent", intent.intent_id, data)
 
-    def register_intents(self, trace, intents, *, reaction=None, task_ack=False):
-        with self.transaction():
-            r = self.get("record", trace)
-            self._register(r, intents, reaction=reaction)
-            self._aggregate(trace)
-            if task_ack:
-                self.audit(
-                    "task.ack",
-                    trace_id=trace,
-                    reason="sent",
-                    intent_ids=[i.intent_id for i in intents],
-                )
+    def register_intents(self, trace, intents, *, reaction=None, task_ack=False, image_window=None):
+        batch = _ImageBatch(image_window) if image_window and reaction is None else None
+        try:
+            with self.transaction(prepare_commit=batch.prepare if batch else None):
+                r = self.get("record", trace)
+                if batch:
+                    if r["exec_status"] in EXEC_TERMINAL or r["cancelled"]:
+                        if task_ack:
+                            self.audit("task.ack", trace_id=trace, reason="not_accepted")
+                        return ImageSealCancellation.CANCELLED
+                    batch.watch(r, intents)
+                self._register(r, intents, reaction=reaction)
+                self._aggregate(trace)
+                if task_ack:
+                    self.audit(
+                        "task.ack",
+                        trace_id=trace,
+                        reason="sent",
+                        intent_ids=[i.intent_id for i in intents],
+                    )
+                    if batch:
+                        batch.ack_id = self.db.execute("SELECT last_insert_rowid()").fetchone()[0]
+        except _RejectImageSeal as rejection:
+            with batch.after_rollback(self):
+                if task_ack:
+                    self.audit("task.ack", trace_id=trace, reason="not_accepted")
+            return rejection.args[0]
 
-    def seal(self, trace, status, intents=(), error=None):
+    def _valid_web_sources(self, record, intents, associations):
+        for intent in intents:
+            if intent.intent_id not in associations:
+                continue
+            sources = associations[intent.intent_id]
+            if not sources or len(sources) != len(intent.parts):
+                return False
+            for source, part in zip(sources, intent.parts, strict=True):
+                if part.type != "image" or not self.web_image_matches(source, part.asset, record):
+                    return False
+        return True
+
+    def web_image_matches(self, source, asset, target, *, sharing=True):
+        row = self.get("invocation", source["invocation_id"])
+        if not row or (sharing and not row.get("web_images_shareable")) or row["status"] != "ok":
+            return False
+        record = self.get("record", row["trace_id"])
+        material = (row.get("result") or {}).get("material") or {}
+        photos = material.get("images") or []
+        index = source["source_offset"]
+        return bool(
+            record
+            and not record["cancelled"]
+            and material.get("url")
+            and all(record[k] == target[k] for k in ("channel_id", "conversation_id"))
+            and type(index) is int
+            and 0 <= index < len(photos)
+            and photos[index] == dump(asset)
+        )
+
+    def _end_execution(self, record, status, error):
+        if status == "cancelled":
+            record["cancelled"] = True
+        record.update(exec_status=status, finished_at=self.now(), error=error)
+        trace = record["trace_id"]
+        self.put("record", trace, record)
+        self._aggregate(trace)
+
+    def seal(
+        self,
+        trace,
+        status,
+        intents=(),
+        error=None,
+        *,
+        web_sources=None,
+        web_guarded=(),
+        image_window=None,
+    ):
         if status not in EXEC_TERMINAL:
             raise ValueError("execution must end in terminal state")
-        with self.transaction():
-            r = self.get("record", trace)
-            if r["exec_status"] in EXEC_TERMINAL:
-                self.audit("late_execution", trace_id=trace, status=status)
-                return False
-            if status == "cancelled":
-                r["cancelled"] = True
-            if not r["cancelled"]:
-                self._register(r, intents)
-            r.update(exec_status=status, finished_at=self.now(), error=error)
-            self.put("record", trace, r)
-            self._aggregate(trace)
-        return True
+        batch = _ImageBatch(image_window) if image_window and (status == "ok" or intents) else None
+        try:
+            with self.transaction(prepare_commit=batch.prepare if batch else None):
+                r = self.get("record", trace)
+                if r["exec_status"] in EXEC_TERMINAL:
+                    self.audit("late_execution", trace_id=trace, status=status)
+                    return False
+                if batch:
+                    batch.watch(r, intents)
+                if status != "cancelled" and not r["cancelled"]:
+                    if web_sources:
+                        # Retention may have run between the agent's read and this transaction.
+                        # Never register a claim without its pictures. Keep other products.
+                        if not self._valid_web_sources(r, intents, web_sources):
+                            if not web_guarded:
+                                raise ValueError("invalid web image source")
+                            intents = [
+                                i
+                                for i in intents
+                                if i.intent_id not in web_guarded and i.intent_id not in web_sources
+                            ]
+                    self._register(r, intents, web_sources=web_sources)
+                self._end_execution(r, status, error)
+            return True
+        except _RejectImageSeal as rejection:
+            reason = rejection.args[0]
+            with batch.after_rollback(self) as restored:
+                # Time alone vetoes the fallback, not the already known failure.
+                if (
+                    status == "error"
+                    and reason == ImageSealCancellation.DEADLINE
+                    and not image_window.token.cancelled
+                ):
+                    self._end_execution(restored, status, error)
+                    return True
+                self._end_execution(restored, "cancelled", {"code": "cancelled", "message": ""})
+            return reason
 
     def intents(self, trace):
         return [r for r in self.rows("intent") if r["trace_id"] == trace]
@@ -1007,8 +1241,28 @@ class Ledger:
         r["delivery_status"] = status
         self.put("record", trace, r)
 
-    def begin_attempt(self, intent_id):
-        with self.transaction():
+    @contextmanager
+    def _attempt_transaction(self, intent_id, prepare_commit):
+        try:
+            with self.transaction(prepare_commit=prepare_commit):
+                yield
+        except AttemptRejected:
+            # sqlite3.Connection.__exit__ has rolled back. A failed rollback
+            # propagates its own exception. Never turn uncertainty into "unsent".
+            row = self.get("intent", intent_id)
+            if (
+                self.db.in_transaction
+                or row["status"] != "pending"
+                or row["attempts"]
+                or self.get("attempt", encode([intent_id, 1])) is not None
+            ):
+                raise LedgerError(
+                    "attempt_rollback_unknown", "attempt rollback not confirmed"
+                ) from None
+            raise
+
+    def begin_attempt(self, intent_id, *, prepare_commit=None):
+        with self._attempt_transaction(intent_id, prepare_commit):
             intent = self.get("intent", intent_id)
             if intent["status"] not in {"pending", "retry_wait"}:
                 raise ValueError("intent cannot be attempted")
@@ -1219,6 +1473,7 @@ class Ledger:
                 dirty = False
                 if expired(intent["created_at"]) and intent["parts"] is not None:
                     intent["parts"] = None
+                    intent.pop("web_image_sources", None)
                     self.invalidate_visibility(intent.get("conversation_id"))
                     dirty = True
                 if (
@@ -1228,6 +1483,16 @@ class Ledger:
                 ):
                     intent["error"]["message"] = None
                     dirty = True
+                for n, source in enumerate(intent.get("web_image_sources", ())):
+                    if source:
+                        invocation = self.get("invocation", source["invocation_id"])
+                        if (
+                            not invocation
+                            or not invocation["result"]
+                            or expired(invocation["finished_at"])
+                        ):
+                            intent["web_image_sources"][n] = None
+                            dirty = True
                 if dirty:
                     self.put("intent", intent["intent_id"], intent)
                     changed += 1
@@ -1240,6 +1505,7 @@ class Ledger:
                 if expired(inv["finished_at"]) and inv["result"] is not None:
                     inv["result"], dirty = None, True
                     inv["material_first_frames"] = []
+                    inv.pop("web_images_shareable", None)
                     if inv["error"]:
                         inv["error"]["message"] = None
                 if dirty:

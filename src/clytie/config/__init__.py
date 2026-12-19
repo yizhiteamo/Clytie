@@ -447,7 +447,12 @@ class _Reader:
                 self.issue(file, ("requires", "sdk"), "PEP 440 version range", expression)
             else:
                 tools = value["contributes"].get("tools", ())
-                for key, floor in (("ability", "0.28"), ("image_input", "0.29")):
+                for key, floor in (
+                    ("ability", "0.28"),
+                    ("image_input", "0.29"),
+                    ("web_image_source", "0.43"),
+                    ("supports_image_task", "0.43"),
+                ):
                     if key in value or any(key in tool for tool in tools):
                         # PEP 440's strict upper bound also excludes prereleases of the floor.
                         earlier = SpecifierSet(f"<={floor},!={floor}")
@@ -459,6 +464,33 @@ class _Reader:
                                 expression,
                             )
                 for index, tool in enumerate(tools):
+                    pointer = ("contributes", "tools", index)
+                    if tool.get("web_image_source") and not {
+                        "network.public",
+                        "assets.write",
+                    }.issubset(value["permissions"]):
+                        self.issue(
+                            file,
+                            (*pointer, "web_image_source"),
+                            "network.public and assets.write",
+                            "missing",
+                        )
+                    if tool.get("supports_image_task"):
+                        params = tool["parameters"]
+                        flag = _entries(_entries(params.get("properties")).get("image_task"))
+                        if (
+                            not tool.get("light")
+                            or tool.get("heavy")
+                            or flag.get("type") != "boolean"
+                            or flag.get("default", False) is not False
+                            or "image_task" in (params.get("required") or ())
+                        ):
+                            self.issue(
+                                file,
+                                (*pointer, "supports_image_task"),
+                                "light tool with optional boolean image_task default false",
+                                "invalid",
+                            )
                     if "image_input" not in tool:
                         continue
                     pointer = ("contributes", "tools", index)
@@ -1063,7 +1095,13 @@ def load_home(
         for role, tools in _entries(data.get("permissions")).items():
             if role != "owner" and isinstance(tools, list) and "*" in tools:
                 reader.issue(file, ("permissions", role), "wildcard allowed only for owner", tools)
-        for tool, scope in _entries(data.get("tool_scopes")).items():
+        sharing = _entries(data.get("web_image_sharing"))
+        scopes = [
+            (("tool_scopes", tool), scope)
+            for tool, scope in _entries(data.get("tool_scopes")).items()
+        ]
+        scopes.append((("web_image_sharing", "scope"), sharing.get("scope")))
+        for scope_path, scope in scopes:
             excluded = scope.get("exclude", []) if isinstance(scope, dict) else []
             for index, actor_id in enumerate(excluded if isinstance(excluded, list) else []):
                 person = (
@@ -1072,7 +1110,7 @@ def load_home(
                 if not isinstance(person, dict) or person.get("role") == "owner":
                     reader.issue(
                         file,
-                        ("tool_scopes", tool, "exclude", index),
+                        (*scope_path, "exclude", index),
                         "registered non-owner person",
                         actor_id,
                     )
@@ -1380,6 +1418,29 @@ def load_home(
         for tool in _entries(_entries(data.get("proactive")).get("tools")):
             if tool.startswith("core_") or tool not in tool_audiences:
                 reader.issue(file, ("proactive", "tools", tool), "assembled capability tool", tool)
+        for source in (
+            sharing.get("sources", []) if isinstance(sharing.get("sources"), list) else []
+        ):
+            pid = _entries(source).get("plugin")
+            name = _entries(source).get("tool")
+            if (
+                isinstance(pid, str)
+                and isinstance(name, str)
+                and not any(
+                    tool["name"] == name and tool.get("web_image_source")
+                    for tool in enabled_manifests.get(pid, {})
+                    .get("contributes", {})
+                    .get("tools", [])
+                )
+            ):
+                dialogue_notices.append(
+                    {
+                        "companion_id": companion_id,
+                        "code": "web_image_source_unavailable",
+                        "plugin": pid,
+                        "tool": name,
+                    }
+                )
         dialogue_notices.extend(_tool_scope_notices(companion_id, data, tool_audiences))
         if isinstance(boundary, dict) and boundary.get("admission") == "owner_present":
             dialogue_notices.append(
