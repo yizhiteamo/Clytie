@@ -36,7 +36,7 @@ def record_scope(trace):
 
 
 class ImageSealFailure(RuntimeError):
-    """The image task's terminal write must not be retried as a failed reply."""
+    """An uncertain registration or terminal write must not trigger a fallback."""
 
 
 class Kernel:
@@ -671,6 +671,28 @@ class Kernel:
         elif (inv["result"] or {}).get("assets"):
             existing.update(invocation_id=inv["invocation_id"], material_first_frames=[])
         return existing
+
+    def business_registration(self, trace, *, task_ack=False):
+        # Hold this trace's live window through preparation and lane waits.
+        # Cancellation may complete the record before the callback runs.
+        window = self.image_tasks.get(trace)
+        write = self.ledger.register_intents
+        if window:
+            write = partial(write, image_window=window)
+
+        async def register(intents):
+            try:
+                outcome = await self.persist(trace, write, trace, intents, task_ack=task_ack)
+            except Exception as exc:
+                if not window:
+                    raise
+                raise ImageSealFailure("image task registration failed") from exc
+            if isinstance(outcome, ImageSealCancellation):
+                window.token.cancel(outcome.value)
+                return False
+            return True
+
+        return register
 
     async def seal(
         self, trace, status, intents=(), error=None, *, web_sources=None, web_guarded=()

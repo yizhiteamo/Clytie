@@ -2450,6 +2450,7 @@ class Agent:
             if not text.strip():
                 ack_reason = "no_text"
             else:
+                register = self.kernel.business_registration(trace, task_ack=True)
                 intents = await self.outgoing(
                     trace,
                     conversation,
@@ -2464,18 +2465,26 @@ class Agent:
                     task_ack=True,
                 )
                 if intents:
-                    ack_reason = "sent"
-                    snapshot.messages[assistant_index] = snapshot.messages[
-                        assistant_index
-                    ].model_copy(update={"parts": [p for intent in intents for p in intent.parts]})
+                    # Registration owns the audit, including a confirmed veto. A lost
+                    # response must not cause the outer finally to guess the result.
+                    ack_reason = "registering"
+
+                    async def register_ack():
+                        if not await register(intents):
+                            return False
+                        snapshot.messages[assistant_index] = snapshot.messages[
+                            assistant_index
+                        ].model_copy(
+                            update={"parts": [p for intent in intents for p in intent.parts]}
+                        )
+                        return True
+
                     await self.kernel.delivery.deliver(
                         trace,
                         finalization=self.kernel.finalizations.get(trace),
                         task_ack=True,
                         intents=intents,
-                        register=lambda: self.kernel.persist(
-                            trace, self.ledger.register_intents, trace, intents, task_ack=True
-                        ),
+                        register=register_ack,
                     )
                     return
                 ack_reason = "outbound_blocked" if intents is None else "no_text"

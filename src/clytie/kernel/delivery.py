@@ -564,8 +564,8 @@ class Delivery:
                 route = (record["channel_id"], record["conversation_id"])
             lane = self._conversations.setdefault(route, ConversationDelivery())
             async with lane.register:
-                if register is not None:
-                    await register()
+                if register is not None and await register() is False:
+                    return {}
                 # Enqueue in registration order. Later groups can persist their intents
                 # while an earlier split waits for its next not_before.
                 sending = finalization.track(

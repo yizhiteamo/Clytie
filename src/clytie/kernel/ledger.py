@@ -125,6 +125,7 @@ class _ImageBatch:
         self.window = window
         self.original = None
         self.ids = ()
+        self.ack_id = None
 
     def watch(self, record, intents):
         self.original = record.copy()
@@ -155,6 +156,11 @@ class _ImageBatch:
                 ledger.get("intent", k) is not None for k in self.ids
             ):
                 raise LedgerError("seal_rollback_unknown", "seal rollback not confirmed") from None
+            if (
+                self.ack_id is not None
+                and ledger.db.execute("SELECT 1 FROM audit WHERE id=?", (self.ack_id,)).fetchone()
+            ):
+                raise LedgerError("seal_rollback_unknown", "ack rollback not confirmed") from None
             yield restored
 
 
@@ -1096,18 +1102,33 @@ class Ledger:
             )
             self.put("intent", intent.intent_id, data)
 
-    def register_intents(self, trace, intents, *, reaction=None, task_ack=False):
-        with self.transaction():
-            r = self.get("record", trace)
-            self._register(r, intents, reaction=reaction)
-            self._aggregate(trace)
-            if task_ack:
-                self.audit(
-                    "task.ack",
-                    trace_id=trace,
-                    reason="sent",
-                    intent_ids=[i.intent_id for i in intents],
-                )
+    def register_intents(self, trace, intents, *, reaction=None, task_ack=False, image_window=None):
+        batch = _ImageBatch(image_window) if image_window and reaction is None else None
+        try:
+            with self.transaction(prepare_commit=batch.prepare if batch else None):
+                r = self.get("record", trace)
+                if batch:
+                    if r["exec_status"] in EXEC_TERMINAL or r["cancelled"]:
+                        if task_ack:
+                            self.audit("task.ack", trace_id=trace, reason="not_accepted")
+                        return ImageSealCancellation.CANCELLED
+                    batch.watch(r, intents)
+                self._register(r, intents, reaction=reaction)
+                self._aggregate(trace)
+                if task_ack:
+                    self.audit(
+                        "task.ack",
+                        trace_id=trace,
+                        reason="sent",
+                        intent_ids=[i.intent_id for i in intents],
+                    )
+                    if batch:
+                        batch.ack_id = self.db.execute("SELECT last_insert_rowid()").fetchone()[0]
+        except _RejectImageSeal as rejection:
+            with batch.after_rollback(self):
+                if task_ack:
+                    self.audit("task.ack", trace_id=trace, reason="not_accepted")
+            return rejection.args[0]
 
     def _valid_web_sources(self, record, intents, associations):
         for intent in intents:

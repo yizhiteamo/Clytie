@@ -183,6 +183,7 @@ async def owner_tool(agent, trace, actor, call, images, token, *, conversation=N
 
     config = agent.config.get("feed")
     delivery = agent.kernel.delivery
+    register = agent.kernel.business_registration(trace)
 
     def result(status, code):
         return ToolResult(
@@ -271,7 +272,9 @@ async def owner_tool(agent, trace, actor, call, images, token, *, conversation=N
             )
             return result("error", code)
     token.raise_if_cancelled()
-    await agent.kernel.persist(trace, agent.ledger.register_intents, trace, [intent])
+    if not await register([intent]):
+        token.raise_if_cancelled()
+        return result("error", "cancelled")
     status = await delivery.send_one(
         intent.intent_id, finalization=agent.kernel.finalizations.get(trace)
     )
