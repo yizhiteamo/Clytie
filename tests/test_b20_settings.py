@@ -151,21 +151,43 @@ async def test_range_only_refresh_preserves_comments_and_runtime(settings):
         await h.close()
 
 
-@pytest.fixture
-async def live(settings):
-    api = settings
-    await allow(
-        api,
-        {
+@pytest.fixture(scope="module")
+def prepare_allowlist():
+    # Run the same WebUI grant once per worker. Keep only immutable, relative file
+    # contents so every case still gets a fresh home, clock, management API and host.
+    template = ()
+
+    async def prepare(api):
+        nonlocal template
+        if template:
+            for relative, content in template:
+                target = api.home / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(content)
+            return
+
+        rules = {
             "/limit": RULE,
             "/flag": {},
             "/choice": {"ask_first": True},
             "/nested/a~1b": {},
             "/nested/hours": {"max": 5},
-        },
-    )
+        }
+        assert await allow(api, rules) == {"result": "saved"}
+        history = api.path.parent / "config-history"
+        files = (api.path, api.svc.audit.path, *history.iterdir())
+        template = tuple((path.relative_to(api.home), path.read_bytes()) for path in files)
+
+    return prepare
+
+
+@pytest.fixture
+async def live(settings, prepare_allowlist):
+    api = settings
+    await prepare_allowlist(api)
     h = host(api.home, clock=api.clock)
     report = load_home(api.home)
+    assert report.valid, report.errors
     h.configure_report(report)
     runtime = SimpleNamespace(
         home=api.home,
