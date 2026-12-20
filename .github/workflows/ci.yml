@@ -69,7 +69,8 @@ jobs:
       - name: Offline tests
         if: steps.scope.outputs.scope != 'docs' && steps.scope.outputs.scope != 'specs'
         id: offline_tests
-        timeout-minutes: 45
+        # Temporary Windows headroom while W2 reduces full-suite runtime.
+        timeout-minutes: ${{ matrix.os == 'windows-latest' && 60 || 45 }}
         run: uv run --no-sync pytest -n auto --dist loadgroup -v --durations=25
       - name: Validate fictional home
         if: steps.scope.outputs.scope != 'docs' && steps.scope.outputs.scope != 'specs'
