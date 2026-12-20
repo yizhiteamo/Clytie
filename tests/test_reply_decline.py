@@ -6,9 +6,12 @@ from clytie.agent.policy import text_parts
 from clytie.sdk.behavior import Judge, Respond
 from clytie.sdk.types import ImagePart, TextPart
 
+from .manifest_reuse import reuse_repository_manifests  # noqa: F401
 from .test_agent import event, finish, make_agent
 from .test_agent_addressed import facts, group, observe
 from .test_agent_asset_groups import asset, asset_agent
+
+pytestmark = pytest.mark.usefixtures("reuse_repository_manifests")
 
 GUIDANCE = "看完觉得这次不用说话，就什么都不写，不要写任何表示不回复的标记。"
 
