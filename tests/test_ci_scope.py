@@ -166,45 +166,129 @@ def test_github_compare_uses_event_range_and_checks_both_rename_paths(tmp_path, 
     assert scope(start=tip, end=git("rev-parse", "HEAD")) == expected
 
 
-def test_workflow_keeps_required_matrix_and_gates_only_post_scan_steps():
+def workflow():
     import yaml
 
-    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
-    assert workflow.get("on", workflow.get(True)) == {
+    return yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+
+
+def test_workflow_keeps_required_names_and_gates_only_post_scan_steps():
+    ci = workflow()
+    assert ci.get("on", ci.get(True)) == {
         "pull_request": None,
         "push": {"branches": ["main"]},
     }
-    job = workflow["jobs"]["offline"]
-    assert job["name"] == "offline (${{ matrix.os }}, Python ${{ matrix.python }})"
-    assert job["strategy"]["matrix"] == {
-        "os": ["ubuntu-latest", "windows-latest"],
-        "python": ["3.10"],
-    }
-    steps = job["steps"]
-    scan = next(i for i, s in enumerate(steps) if s.get("name") == "Public content scan")
-    assert all("if" not in s for s in steps[: scan + 1])
-    specs = steps[scan + 1]
-    assert specs["if"] == "steps.scope.outputs.scope == 'specs'"
+    jobs = ci["jobs"]
+    for platform in ("windows", "ubuntu"):
+        assert jobs[platform]["name"] == f"offline ({platform}-latest, Python 3.10)"
+    assert jobs["ubuntu"]["runs-on"] == "ubuntu-latest"
+    assert jobs["ubuntu"]["if"] == "${{ !cancelled() }}"
+    scope = jobs["scope"]
+    assert scope["outputs"]["scope"] == "${{ steps.scope.outputs.scope }}"
+    checkout, python, classify = scope["steps"]
+    assert checkout["with"]["fetch-depth"] == 0
+    assert python["with"]["python-version"] == "3.10"
+    assert classify["id"] == "scope"
+    assert "scope=full" in classify["run"]
+    assert "--github" in classify["run"]
+    assert '[[ "$result" == "docs" || "$result" == "specs" ]]' in classify["run"]
+
+    steps = jobs["ubuntu"]["steps"]
+    assert steps == jobs["windows_1"]["steps"]
+    assert "needs.scope.result != 'success'" in steps[0]["if"]
+    assert steps[1:3] == [checkout, python]
+    install, scan, specs = steps[3:6]
+    assert "uv sync --locked" in install["run"]
+    assert "check-public-files --all-files" in scan["run"]
+    assert all("if" not in s for s in steps[1:5])
+    assert specs["if"] == "needs.scope.outputs.scope == 'specs'"
     assert specs["run"].split() == ["uv", "run", "--no-sync", "pytest", *SPEC_READERS.values()]
-    full_guard = "steps.scope.outputs.scope != 'docs' && steps.scope.outputs.scope != 'specs'"
-    assert all(s.get("if") == full_guard for s in steps[scan + 2 :])
-    offline = next(s for s in steps if s.get("id") == "offline_tests")
+    assert [s["name"] for s in steps[6:]] == [
+        "Ruff",
+        "Format",
+        "SDK boundary and clock checks",
+        "Official plugin catalog",
+        "Supervisor subprocess smoke",
+        "API and management subprocess smoke",
+        "Offline tests",
+        "Validate fictional home",
+        "Build wheel and source distribution",
+    ]
+    assert all(s["if"] == "needs.scope.outputs.scope == 'full'" for s in steps[6:])
+
+
+def test_windows_shards_have_unique_receipts_and_keep_full_suite_protections():
+    ci = workflow()
+    jobs = ci["jobs"]
+    primary = jobs["ubuntu"]["steps"]
+    offline = next(s for s in primary if s.get("id") == "offline_tests")
     assert "pytest -n auto --dist loadgroup" in offline["run"]
     assert "--durations=25" in offline["run"].split()
-    assert offline["timeout-minutes"] == "${{ matrix.os == 'windows-latest' && 60 || 45 }}"
-    scope = next(s for s in steps if s.get("id") == "scope")
-    assert "scope=full" in scope["run"]
-    assert "--github" in scope["run"]
-    assert '[[ "$result" == "docs" || "$result" == "specs" ]]' in scope["run"]
+    assert (
+        "runner.os == 'Windows' && format('-p tests.ci_shards --ci-shard={0}', env.SHARD) || ''"
+        in offline["run"]
+    )
+    assert offline["timeout-minutes"] == "${{ runner.os == 'Windows' && 60 || 45 }}"
+    assert "github.job" in offline["env"]["CLYTIE_BENCHMARK_RUNNER_ID"]
+    assert ci["env"]["PYTEST_ADDOPTS"] == "-p no:faulthandler --max-worker-restart=0"
+    assert jobs["ubuntu"]["needs"] == "scope"
+    for i in (1, 2, 3):
+        shard = jobs[f"windows_{i}"]
+        assert shard["runs-on"] == "windows-latest"
+        assert shard["needs"] == "scope"
+        assert shard["env"]["SHARD"] == str(i)
+        assert shard["outputs"]["plan"] == "${{ steps.offline_tests.outputs.plan_" + str(i) + " }}"
+        if i == 1:
+            assert "if" not in shard
+        else:
+            assert shard["if"] == "needs.scope.outputs.scope == 'full'"
+            assert shard["steps"] == [*primary[1:4], offline]
+
+
+def test_windows_gate_rejects_missing_failed_and_disagreeing_shards(monkeypatch):
+    gate = workflow()["jobs"]["windows"]
+    assert gate["if"] == "always()"
+    assert gate["needs"] == ["scope", "windows_1", "windows_2", "windows_3"]
+    (step,) = gate["steps"]
+    assert step["shell"] == "python"
+    assert step["env"]["RESULTS"] == "${{ toJSON(needs) }}"
+
+    def check(scope, results, plans, scope_result="success"):
+        needs = {"scope": {"result": scope_result, "outputs": {"scope": scope}}}
+        for i, (result, plan) in enumerate(zip(results, plans, strict=True), 1):
+            needs[f"windows_{i}"] = {"result": result, "outputs": {"plan": plan} if plan else {}}
+        monkeypatch.setenv("RESULTS", json.dumps(needs))
+        exec(step["run"], {})
+
+    passed = ["success"] * 3
+    plans = ["same"] * 3
+    quick = ["success", "skipped", "skipped"]
+    check("full", passed, plans)
+    for scope in ("docs", "specs"):
+        check(scope, quick, [None] * 3)
+        with pytest.raises(SystemExit):
+            check(scope, ["failure", *quick[1:]], plans)
+        with pytest.raises(SystemExit):
+            check(scope, passed, plans)
+    for i in range(3):
+        for invalid in ("cancelled", "skipped", "failure"):
+            with pytest.raises(SystemExit):
+                check("full", [invalid if j == i else "success" for j in range(3)], plans)
+        for invalid in (None, "different"):
+            with pytest.raises(SystemExit):
+                check("full", passed, [invalid if j == i else "same" for j in range(3)])
+    with pytest.raises(SystemExit):
+        check("full", passed, [None] * 3)
+    with pytest.raises(SystemExit):
+        check("unknown", passed, plans)
+    with pytest.raises(SystemExit):
+        check("full", passed, plans, "failure")
 
 
 @pytest.mark.parametrize("assertion", ["pass", "assert False"], ids=["passed", "failed"])
 def test_ci_timeout_reports_worker_threads_in_teardown(tmp_path, assertion):
-    import yaml
-
-    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
-    job = workflow["jobs"]["offline"]
-    assert job["env"]["CLYTIE_CI_TEST_TIMEOUT"] == "300"
+    ci = workflow()
+    assert ci["env"]["CLYTIE_CI_TEST_TIMEOUT"] == "300"
     shutil.copyfile(ROOT / "conftest.py", tmp_path / "conftest.py")
     (tmp_path / "test_stuck.py").write_text(
         "import threading\n"
@@ -225,7 +309,7 @@ def test_ci_timeout_reports_worker_threads_in_teardown(tmp_path, assertion):
         cwd=tmp_path,
         env={
             **os.environ,
-            "PYTEST_ADDOPTS": job["env"]["PYTEST_ADDOPTS"],
+            "PYTEST_ADDOPTS": ci["env"]["PYTEST_ADDOPTS"],
             "CLYTIE_CI_TEST_TIMEOUT": "1",
         },
         capture_output=True,
