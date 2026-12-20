@@ -191,7 +191,7 @@ def test_workflow_keeps_required_matrix_and_gates_only_post_scan_steps():
     offline = next(s for s in steps if s.get("id") == "offline_tests")
     assert "pytest -n auto --dist loadgroup" in offline["run"]
     assert "--durations=25" in offline["run"].split()
-    assert offline["timeout-minutes"] == 45
+    assert offline["timeout-minutes"] == "${{ matrix.os == 'windows-latest' && 60 || 45 }}"
     scope = next(s for s in steps if s.get("id") == "scope")
     assert "scope=full" in scope["run"]
     assert "--github" in scope["run"]
@@ -204,8 +204,7 @@ def test_ci_timeout_reports_worker_threads_in_teardown(tmp_path, assertion):
 
     workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
     job = workflow["jobs"]["offline"]
-    step = next(s for s in job["steps"] if s.get("id") == "offline_tests")
-    assert 0 < int(job["env"]["CLYTIE_CI_TEST_TIMEOUT"]) < step["timeout-minutes"] * 60
+    assert job["env"]["CLYTIE_CI_TEST_TIMEOUT"] == "300"
     shutil.copyfile(ROOT / "conftest.py", tmp_path / "conftest.py")
     (tmp_path / "test_stuck.py").write_text(
         "import threading\n"
