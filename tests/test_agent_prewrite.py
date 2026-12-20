@@ -10,10 +10,13 @@ from clytie.sdk.behavior import Defer, merge_attention
 from clytie.sdk.types import ModelTurn
 
 from .host_helpers import enable
+from .manifest_reuse import reuse_repository_manifests  # noqa: F401
 from .test_agent import event, finish, make_agent
 from .test_agent_acceptance import ECHO
 from .test_agent_judgment import ANSWER, group
 from .test_agent_model_usage import usages
+
+pytestmark = pytest.mark.usefixtures("reuse_repository_manifests")
 
 
 async def timing_agent(tmp_path, *turns):
