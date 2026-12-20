@@ -1131,6 +1131,244 @@ async def test_busy_session_does_not_mix_parallel_keys(tmp_path):
         await p.stop()
 
 
+async def selection(ctx):
+    from io import BytesIO
+
+    from PIL import Image
+
+    out = BytesIO()
+    Image.new("RGB", (5, 5)).save(out, "PNG")
+    ref = await ctx.asset_writer.put(out.getvalue(), "image/png", "fixture")
+    image = ChatMessage(role="user", parts=[ImagePart(asset=ref)])
+    return chat(ctx, image, reply_image_candidates=[dict(number=8, image_index=1)])
+
+
+SELECTED = '{"result":{"type":"image_reply","images":[8],"text":""}}'
+
+
+@pytest.mark.parametrize("retain", [False, True])
+@pytest.mark.parametrize(
+    "event,expected,reason",
+    [
+        ("partial", "unavailable", "exit"),
+        ("valid", "unavailable", "exit"),
+        ("invalid", "invalid_response", "exit"),
+        ("refusal", "invalid_response", "exit"),
+        ("refusal_tool", "invalid_response", "tool_activity"),
+        ("blocked_tool", "invalid_response", "tool_activity"),
+        ("tool", "tool_activity", "tool_activity"),
+        ("filter_disk", "invalid_response", "protocol_error"),
+        ("disk", "unavailable", "protocol_error"),
+    ],
+)
+async def test_selection_before_service_failure(tmp_path, retain, event, expected, reason):
+    ctx = await context(tmp_path, sessions=retain)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    srv.mode = "hold"
+    try:
+        job = asyncio.create_task(generate(p, await selection(ctx)))
+        await spin(srv.started.is_set)
+        key = srv.turns[0][0]
+        tid = srv.history[key][-1]["id"]
+        if event in ("refusal", "refusal_tool"):
+            srv.notify(key, "item/updated", turnId=tid, item=dict(type="refusal"))
+        if event.endswith("tool"):
+            item = dict(type="commandExecution")
+            if event == "blocked_tool":
+                item["error"] = dict(code="content_filter")
+            srv.notify(key, "item/started", item=item)
+            if event == "blocked_tool":
+                srv.complete(key, SELECTED)
+        elif event.endswith("disk"):
+            error = dict(message="ENOSPC", code="content_filter" if event == "filter_disk" else -1)
+            srv.notify(key, "turn/completed", turn=dict(id=tid, status="failed", error=error))
+        else:
+            if event == "partial":
+                srv.notify(key, "item/completed", item=dict(type="agentMessage", text="{"))
+            elif event in ("valid", "invalid"):
+                srv.complete(key, SELECTED if event == "valid" else "{")
+            srv.out.put_nowait(None)
+        result = await job
+        assert result.error.code == expected
+        assert not result.tool_calls and not result.reply_images
+        await spin(p.backend.resident.ready.is_set)
+        assert srv.closed and p.backend.resident.reason == reason
+        assert len(ctx.subprocess.servers) == 2
+    finally:
+        await p.stop()
+
+
+@pytest.mark.parametrize("fault", ["exit", "disk"])
+async def test_start_refusal_already_delivered(tmp_path, monkeypatch, fault):
+    ctx = await context(tmp_path)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    write = srv.write
+
+    async def reject_start(line):
+        rpc = json.loads(line)
+        if rpc["method"] != "turn/start":
+            return await write(line)
+        message = "ENOSPC" if fault == "disk" else "fixture"
+        srv.emit(id=rpc["id"], error=dict(code="content_filter", message=message))
+        if fault == "exit":
+            srv.out.put_nowait(None)
+
+    monkeypatch.setattr(srv, "write", reject_start)
+    try:
+        result = await generate(p, await selection(ctx))
+        assert result.error.code == "invalid_response"
+        assert p.backend.resident.reason == ("exit" if fault == "exit" else "protocol_error")
+    finally:
+        await p.stop()
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("previous", "unavailable"),
+        ("current", "invalid_response"),
+        ("unnumbered", "invalid_response"),
+        ("conflict", "unavailable"),
+        ("nested", "unavailable"),
+        ("mismatched_start", "unavailable"),
+        ("early_then_exit", "invalid_response"),
+        ("early_then_rpc", "invalid_response"),
+        ("duplicate", "invalid_response"),
+        ("late_refusal", "invalid_response"),
+        ("intermediate", "stop"),
+        ("stale_rpc", "stop"),
+    ],
+)
+async def test_selection_on_reused_thread(tmp_path, monkeypatch, case, expected):
+    ctx = await context(tmp_path, sessions=True)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    srv.mode = "select"
+    try:
+        request = await selection(ctx)
+        assert list((await generate(p, request)).reply_images) == [8]
+        key = srv.turns[0][0]
+        previous = srv.history[key][-1]["id"]
+        write = srv.write
+
+        async def second_turn(line):
+            rpc = json.loads(line)
+            if rpc["method"] != "turn/start":
+                return await write(line)
+            assert rpc["params"]["threadId"] == key
+            current = "second"
+            srv.history[key].append(dict(id=current, input=rpc["params"]["input"]))
+            if case in ("current", "previous", "unnumbered"):
+                fields = (
+                    {}
+                    if case == "unnumbered"
+                    else dict(turnId=previous if case == "previous" else current)
+                )
+                srv.notify(key, "item/completed", item=dict(type="refusal"), **fields)
+            if case in ("early_then_exit", "early_then_rpc", "mismatched_start"):
+                if case == "early_then_exit":
+                    srv.notify(key, "item/completed", item=dict(type="refusal"))
+                item = dict(type="refusal" if case == "mismatched_start" else "reasoning")
+                srv.notify(key, "item/started", turnId="other", item=item)
+                if case == "early_then_rpc":
+                    srv.emit(id=rpc["id"], error=dict(code="content_filter"))
+                if case != "mismatched_start":
+                    srv.out.put_nowait(None)
+                    return
+            srv.emit(id=rpc["id"], result=dict(turn=dict(id=current)))
+            srv.notify(key, "turn/started", turn=dict(id=current))
+            if case == "conflict":
+                srv.notify(
+                    key,
+                    "turn/completed",
+                    turnId=current,
+                    turn=dict(id=previous, status="failed", error=dict(code="content_filter")),
+                )
+                return
+            if case == "nested":
+                srv.notify(key, "error", turnId=current, turn=dict(id=previous, status="refusal"))
+            if case == "stale_rpc":
+                srv.emit(id=rpc["id"], error=dict(code="content_filter"))
+            if case == "intermediate":
+                srv.notify(key, "item/completed", item=dict(type="agentMessage", text="{"))
+            if case == "duplicate":
+                srv.complete(key, "{")
+            srv.complete(key, SELECTED)
+            if case == "late_refusal":
+                srv.notify(key, "error", turnId=current, error=dict(code="safety_violation"))
+
+        monkeypatch.setattr(srv, "write", second_turn)
+        result = await generate(p, request)
+        assert logged(ctx)["session"] == "continued"
+        assert (result.error.code if result.error else result.finish) == expected
+        assert list(result.reply_images) == ([8] if expected == "stop" else [])
+        if expected == "unavailable":
+            assert p.backend.resident.reason == "protocol_error"
+    finally:
+        await p.stop()
+
+
+@pytest.mark.parametrize("refused", [False, True])
+@pytest.mark.parametrize("retain", [False, True])
+async def test_neighbour_delete_timeout(tmp_path, retain, refused):
+    ctx = await context(tmp_path, sessions=retain)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    srv.mode = "hold"
+    try:
+        selecting = asyncio.create_task(generate(p, await selection(ctx)))
+        await spin(srv.started.is_set)
+        key = srv.turns[0][0]
+        if refused:
+            srv.notify(key, "item/completed", item=dict(type="refusal"))
+        srv.mode = "no_delete"
+        neighbour = asyncio.create_task(generate(p))
+        await spin(lambda: bool(srv.deleted))
+        assert key not in srv.deleted and not selecting.done()
+        await ctx.clock.advance_and_drain(6)
+        assert (await neighbour).error.code == "unavailable"
+        assert (await selecting).error.code == ("invalid_response" if refused else "unavailable")
+        await spin(p.backend.resident.ready.is_set)
+        assert srv.closed and p.backend.resident.reason == "protocol_error"
+        assert len(ctx.subprocess.servers) == 2 and not p.backend.resident.active
+    finally:
+        await p.stop()
+
+
+@pytest.mark.parametrize("mode", ["malformed", "refused_item", "select"])
+async def test_selection_with_pending_container_cleanup(tmp_path, monkeypatch, mode):
+    ctx = await context(tmp_path)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    resident = p.backend.resident
+    try:
+        ctx.subprocess.failed_cleanup = True
+        srv.mode = mode
+        notify = srv.notify
+
+        def omit_deleted(key, method, **params):
+            if method != "thread/deleted":
+                notify(key, method, **params)
+
+        monkeypatch.setattr(srv, "notify", omit_deleted)
+        job = asyncio.create_task(generate(p, await selection(ctx)))
+        await spin(lambda: bool(srv.deleted))
+        await ctx.clock.advance_and_drain(6)
+        result = await job
+        assert result.error.code == ("unavailable" if mode == "select" else "invalid_response")
+        await spin(resident.ready.is_set)
+        assert resident.pending_cleanup and not resident.connection
+        ctx.subprocess.failed_cleanup = False
+        assert (await generate(p)).error.code == "unavailable"
+        await ctx.clock.advance_and_drain(300)
+        assert (await generate(p)).finish == "stop"
+        assert not resident.pending_cleanup and len(ctx.subprocess.servers) == 2
+    finally:
+        await p.stop()
+
+
 @pytest.mark.parametrize("retain", [False, True])
 async def test_resident_image_reply_cropped_and_rebuilt(tmp_path, retain):
     from io import BytesIO

@@ -187,7 +187,12 @@ class Resident:
             if prompt:
                 async with conn.sessions.use(prompt, stats) as slot:
                     text, images = prompt.payload(slot.offset)
-                    turn = Turn(stats, False, selecting=getattr(names, "selecting", False))
+                    turn = Turn(
+                        stats,
+                        False,
+                        selecting=getattr(names, "selecting", False),
+                        previous=slot.latest,
+                    )
                     answer = await self.invoke(
                         conn,
                         model,
@@ -250,7 +255,7 @@ class Resident:
     ):
         stats = turn.stats
         try:
-            result = await self.run(
+            await self.run(
                 conn,
                 model,
                 effort,
@@ -264,16 +269,33 @@ class Resident:
             )
         except Rejection as err:
             turn.emit("turn.failed", error={"message": str(err) or "failed"})
-            result = turn.result()
-        if conn.dead:
-            raise CheckFailed(turn.failure or "unavailable")
+        except CheckFailed:
+            if not turn.failure:
+                raise
+
+        # Cleanup and a peer's failure can both wake the turn. Only actual
+        # terminal output can prove a schema error; a refusal needs no final.
+        failure = turn.failure or ("unavailable" if conn.dead else None)
+        if turn.refused:
+            raise CheckFailed("invalid_response")
+        if failure and not (turn.selecting and turn.completed):
+            raise CheckFailed(failure)
+        result = turn.result()
         stats["output_bytes"] = len(result.stdout)
         if bait is not None:
             if any(s.encode() in result.stdout for s in bait):
                 raise CheckFailed("session_leaked" if isolation else "bait_leaked")
             parse_events(result, rules, stats, bait=True)
             return None
-        return decode(result, rules, names, stats=stats)
+        try:
+            answer = decode(result, rules, names, stats=stats)
+        except CheckFailed as exc:
+            if failure and str(exc) != "invalid_response":
+                raise CheckFailed(failure) from None
+            raise
+        if failure:
+            raise CheckFailed(failure)
+        return answer
 
     async def thread(self, conn, model, instructions):
         opening = asyncio.create_task(self._open_thread(conn, model, instructions))
@@ -393,7 +415,7 @@ class Resident:
 
         async def interrupt():
             if not turn.id:
-                turn.id = (await start)["turn"]["id"]
+                turn.bind((await start)["turn"]["id"])
             if not turn.done.is_set():
                 try:
                     await conn.rpc("turn/interrupt", threadId=key, turnId=turn.id)
@@ -405,10 +427,7 @@ class Resident:
 
         try:
             reply = await asyncio.shield(start)
-            tid = reply["turn"]["id"]
-            if not tid or (turn.id and tid != turn.id):
-                raise ValueError
-            turn.id = tid
+            turn.bind(reply["turn"]["id"])
             await turn.done.wait()
             if isolation:
                 try:
@@ -421,11 +440,6 @@ class Resident:
                     raise CheckFailed("session_mismatch") from None
                 if thread.get("id") != key or not valid_path(thread.get("path"), required=True):
                     raise CheckFailed("session_mismatch")
-            return turn.result()
-        except CheckFailed:
-            if turn.failure:
-                raise CheckFailed(turn.failure) from None
-            raise
         except asyncio.CancelledError:
             try:
                 await bounded(self.clock, interrupt(), 10)
@@ -433,7 +447,7 @@ class Resident:
                 conn.fail("interrupt_timeout")
             except Rejection:
                 pass  # turn/start was rejected, so there is no turn to interrupt.
-            except (CheckFailed, KeyError, TypeError):
+            except (CheckFailed, KeyError, TypeError, ValueError):
                 conn.fail("protocol_error")
             raise
         finally:

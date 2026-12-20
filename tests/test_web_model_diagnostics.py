@@ -64,7 +64,20 @@ async def cli_model(stack, tmp_path, monkeypatch, backend, case):
         plugin = await cli["boot"](ctx)
         stack.push_async_callback(plugin.stop)
         server = ctx.subprocess.servers[0]
-        server.mode = "malformed" if case == "invalid" else "refused_rpc"
+        if case == "delete":
+            server.mode = "refused_item"
+            write_line = server.write
+
+            async def reject_delete(line):
+                rpc = json.loads(line)
+                if rpc["method"] == "thread/delete":
+                    server.emit(id=rpc["id"], error=dict(code=-32_000, message="fixture"))
+                    return
+                await write_line(line)
+
+            monkeypatch.setattr(server, "write", reject_delete)
+        else:
+            server.mode = "malformed" if case == "invalid" else "refused_rpc"
         return ctx, plugin.backend, server.turns
 
     ctx.storage = FileStorage(tmp_path / "test-storage", ctx.clock)
@@ -107,6 +120,11 @@ async def cli_model(stack, tmp_path, monkeypatch, backend, case):
         *((backend, "mixed", "direct_error") for backend in API),
         *((backend, "safety", "handler_cancel") for backend in API),
         *((backend, "invalid", "direct_cancel") for backend in CLI),
+        *(
+            (backend, "delete", mode)
+            for backend in ("resident", "retained")
+            for mode in ("normal", "direct_cancel")
+        ),
         *(
             (backend, "status", mode)
             for backend in CLI
@@ -231,6 +249,8 @@ async def test_selection_result_survives_diagnostics(tmp_path, monkeypatch, mode
             assert not any(r.get("web_image_sources") for r in history[trace].values())
             assert [r["parts"][0]["text"] for r in intents.values()] == [ACK, NOTICE]
         if backend in CLI:
+            if case == "delete":
+                assert adapter.resident.reason == "protocol_error"
             cleanup = case in ("cleanup", "both")
             broken = case in ("status", "malformed_status", "both")
             assert updates == ["exchange_cleanup" if cleanup else "invalid_response"]

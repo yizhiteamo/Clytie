@@ -72,23 +72,52 @@ def message(value):
 class Turn:
     """Normalize v2 notifications to the existing preset's JSONL selector contract."""
 
-    def __init__(self, stats, bait, *, selecting=False):
+    def __init__(self, stats, bait, *, selecting=False, previous=None):
         self.selecting = selecting
         self.stats = stats
         self.bait = bait
         self.events = []
         self.usage = {}
         self.id = None
+        self.previous = previous
+        self.reported_id = None
+        self.refused = False
+        self.early_refusal = False
+        self.completed = False
         self.started = False
         self.done = asyncio.Event()
         self.failure = None
 
     def emit(self, kind, **fields):
-        self.events.append(dict(type=kind, **fields))
+        # Freeze the first terminal output. A later safety signal still vetoes it.
+        if not (self.selecting and self.done.is_set()):
+            self.events.append(dict(type=kind, **fields))
+
+    def check_id(self, tid):
+        if not isinstance(tid, str) or not tid or tid == self.previous:
+            raise ValueError
+        if self.reported_id not in (None, tid):
+            raise ValueError
+        self.reported_id = tid
+
+    def bind(self, tid):
+        self.check_id(tid)
+        self.id = tid
+        if self.early_refusal:
+            self.refused = True
+            self.early_refusal = False
 
     def receive(self, method, params):
-        if self.id and params.get("turnId") not in (None, self.id):
-            raise ValueError
+        # A thread has one active turn. Numbered early items also have to
+        # agree with the start response, including on a reused thread.
+        tid = params.get("turnId")
+        if tid is not None:
+            self.check_id(tid)
+        if method in ("turn/started", "turn/completed"):
+            self.bind(params["turn"]["id"])
+        elif self.selecting and isinstance(params.get("turn"), dict) and "id" in params["turn"]:
+            tid = params["turn"]["id"]
+            self.check_id(tid)
         if self.selecting and method in (
             "turn/completed",
             "error",
@@ -99,9 +128,16 @@ class Turn:
             # Preserve a structured refusal before normalization drops the
             # error code. Never classify it by matching user or model text.
             if refusal(params) or refusal(params.get("turn")) or refusal(params.get("item")):
-                self.emit("refusal")
+                if self.previous and not self.id and tid is not None:
+                    self.early_refusal = True
+                else:
+                    self.refused = True
+                    self.emit("refusal")
                 if method.startswith("item/"):
-                    return
+                    # A refusal item is benign. A blocked tool is still tool activity.
+                    kind = (params.get("item") or {}).get("type")
+                    if not kind or refusal({"type": kind}):
+                        return
         if method == "thread/tokenUsage/updated":
             raw = params["tokenUsage"]["last"]
             self.usage = {
@@ -115,14 +151,12 @@ class Turn:
             }
         elif method in ("turn/started", "turn/completed"):
             turn = params["turn"]
-            if self.id and self.id != turn["id"]:
-                raise ValueError
-            self.id = turn["id"]
             if method == "turn/started":
                 self.started = True
                 self.emit("turn.started")
-            else:
-                if turn["status"] == "completed":
+            elif not (self.selecting and self.done.is_set()):
+                self.completed = turn["status"] == "completed"
+                if self.completed:
                     self.emit("turn.completed", usage=self.usage)
                 else:
                     self.emit(
@@ -162,8 +196,6 @@ class Turn:
         raise CheckFailed("tool_activity")
 
     def result(self):
-        if self.failure:
-            raise CheckFailed(self.failure)
         return ProcessResult(
             stdout=b"\n".join(json.dumps(e, ensure_ascii=False).encode() for e in self.events),
             returncode=0,
@@ -260,8 +292,8 @@ class Connection:
                 raise CheckFailed("unavailable")
             if "error" in reply:
                 turn = self.turns.get(params.get("threadId"))
-                if turn and turn.selecting and refusal(reply["error"]):
-                    raise CheckFailed("invalid_response")
+                if method == "turn/start" and turn and turn.selecting and refusal(reply["error"]):
+                    turn.refused = True
                 raise Rejection(message(reply["error"]))
             return reply["result"]
         finally:
@@ -271,6 +303,8 @@ class Connection:
         cancel = CancelToken()
         try:
             while line := await self.handle.read_line(cancel):
+                if self.dead:
+                    return
                 self.dispatch(json.loads(line))
             self.fail("exit")
         except CheckFailed as exc:
@@ -311,6 +345,9 @@ class Connection:
             seen.add(cursor)
 
     def dispatch(self, event):
+        # Deliver a correlated refusal even if this same frame invalidates
+        # the service. No waiting caller can resume before the health check.
+        self.deliver(event)
         if "error" in event or event.get("method") in ("error", "turn/completed"):
             error = (
                 event.get("error")
@@ -321,6 +358,8 @@ class Connection:
                 r"no space left on device|\bENOSPC\b|os error 28\b", message(error), re.I
             ):
                 raise ValueError
+
+    def deliver(self, event):
         if "method" not in event:
             if not isinstance(event.get("result"), dict) and not isinstance(
                 event.get("error"), dict
