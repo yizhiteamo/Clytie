@@ -34,7 +34,9 @@ jobs:
         run: |
           scope=full
           if result=$(python scripts/ci_scope.py --github); then
-            if [ "$result" = "docs" ]; then scope=docs; fi
+            if [[ "$result" == "docs" || "$result" == "specs" ]]; then
+              scope="$result"
+            fi
           fi
           echo "scope=$scope" >> "$GITHUB_OUTPUT"
       - name: Install locked development environment
@@ -43,32 +45,36 @@ jobs:
           uv sync --locked
       - name: Public content scan
         run: uv run --no-sync pre-commit run check-public-files --all-files
+      - name: Specification tests
+        if: steps.scope.outputs.scope == 'specs'
+        run: uv run --no-sync pytest tests/test_agent_relationship.py tests/test_speech_style.py
       - name: Ruff
-        if: steps.scope.outputs.scope != 'docs'
+        if: steps.scope.outputs.scope != 'docs' && steps.scope.outputs.scope != 'specs'
         run: uv run --no-sync ruff check .
       - name: Format
-        if: steps.scope.outputs.scope != 'docs'
+        if: steps.scope.outputs.scope != 'docs' && steps.scope.outputs.scope != 'specs'
         run: uv run --no-sync ruff format --check .
       - name: SDK boundary and clock checks
-        if: steps.scope.outputs.scope != 'docs'
+        if: steps.scope.outputs.scope != 'docs' && steps.scope.outputs.scope != 'specs'
         run: uv run --no-sync python scripts/check_architecture.py
       - name: Official plugin catalog
-        if: steps.scope.outputs.scope != 'docs'
+        if: steps.scope.outputs.scope != 'docs' && steps.scope.outputs.scope != 'specs'
         run: uv run --no-sync python scripts/build_catalog.py --check
       - name: Supervisor subprocess smoke
-        if: steps.scope.outputs.scope != 'docs'
+        if: steps.scope.outputs.scope != 'docs' && steps.scope.outputs.scope != 'specs'
         run: uv run --no-sync pytest tests/test_supervisor_smoke.py
       - name: API and management subprocess smoke
-        if: steps.scope.outputs.scope != 'docs'
+        if: steps.scope.outputs.scope != 'docs' && steps.scope.outputs.scope != 'specs'
         run: uv run --no-sync pytest tests/test_api_smoke.py tests/test_api_startup_read.py tests/test_management_journal.py tests/test_management_workers.py tests/test_management_start_integration.py tests/test_management_http_integration.py -k "real_ or parent_loss or restart_verification"
       - name: Offline tests
-        if: steps.scope.outputs.scope != 'docs'
+        if: steps.scope.outputs.scope != 'docs' && steps.scope.outputs.scope != 'specs'
         id: offline_tests
-        timeout-minutes: 45
-        run: uv run --no-sync pytest -n auto --dist loadgroup -v
+        # Temporary Windows headroom while W2 reduces full-suite runtime.
+        timeout-minutes: ${{ matrix.os == 'windows-latest' && 60 || 45 }}
+        run: uv run --no-sync pytest -n auto --dist loadgroup -v --durations=25
       - name: Validate fictional home
-        if: steps.scope.outputs.scope != 'docs'
+        if: steps.scope.outputs.scope != 'docs' && steps.scope.outputs.scope != 'specs'
         run: uv run --no-sync python -m clytie status --home examples/home --json
       - name: Build wheel and source distribution
-        if: steps.scope.outputs.scope != 'docs'
+        if: steps.scope.outputs.scope != 'docs' && steps.scope.outputs.scope != 'specs'
         run: uv build --no-sources --no-build-isolation

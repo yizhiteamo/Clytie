@@ -17,10 +17,15 @@ TEST_DOCUMENTS = frozenset(
 def classify_files(files):
     if not isinstance(files, list) or not files:
         return "full"
+    scope = "docs"
     for path in files:
-        if not isinstance(path, str) or "\\" in path:
+        if not isinstance(path, str) or not path.isprintable() or "\\" in path:
             return "full"
         if path in TEST_DOCUMENTS:
+            # A later change may still require the full suite.
+            scope = "specs"
+            continue
+        if path.casefold() in TEST_DOCUMENTS:
             return "full"
         parts = path.split("/")
         if any(part in ("", ".", "..") for part in parts):
@@ -30,7 +35,7 @@ def classify_files(files):
         if len(parts) == 1 and path.endswith(".md"):
             continue
         return "full"
-    return "docs"
+    return scope
 
 
 def github_scope(event_name, event_path, root):
@@ -70,7 +75,10 @@ def github_scope(event_name, event_path, root):
         raw = result.stdout.decode("utf-8")
         if not raw or not raw.endswith("\0"):
             return "full"
-        return classify_files(raw[:-1].split("\0"))
+        scope = classify_files(raw[:-1].split("\0"))
+        if scope == "specs" and not all((root / doc).is_file() for doc in TEST_DOCUMENTS):
+            return "full"
+        return scope
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
         return "full"
 
