@@ -184,21 +184,30 @@ async def test_natural_language_core_cancel_checks_requester(tmp_path, same_acto
     await finish(agent)
 
 
-async def test_persona_layers_and_unpaired_marker_line(tmp_path):
-    agent, _, _ = await make_agent(tmp_path)
-    root = tmp_path / "companions/companion_a/persona"
+def test_persona_layers_and_unpaired_marker_line(tmp_path):
+    config = {
+        "persona": {
+            "files": {"base": "base.md", "public": "public.md"},
+            "scenes": {"owner_private": ["base"], "public_group": ["base", "public"]},
+        }
+    }
+    root = tmp_path
+    (root / "base.md").write_text(
+        "Fictional persona <!-- private -->fictional private detail<!-- /private -->",
+        encoding="utf-8",
+    )
     (root / "public.md").write_text("fictional public layer", encoding="utf-8")
-    agent.config["persona"]["files"]["public"] = "public.md"
-    agent.config["persona"]["scenes"]["public_group"] = ["base", "public"]
-    persona = Persona(root, agent.config)
-    assert "fictional public layer" not in persona.render("owner_private")
+    persona = Persona(root, config)
+    private = persona.render("owner_private")
+    assert "fictional public layer" not in private
+    assert "fictional private detail" in private
     rendered = persona.render("public_group")
+    assert "fictional private detail" not in rendered
     assert rendered.index("Fictional persona") < rendered.index("fictional public layer")
     assert rendered.endswith("有人认真需要确认时如实说明。")
     (root / "public.md").write_text("first line\n<!-- private -->oops", encoding="utf-8")
     with pytest.raises(ValueError, match=r"public.md:line 2: unpaired"):
-        Persona(root, agent.config)
-    await finish(agent)
+        Persona(root, config)
 
 
 async def test_agent_model_type_rejected(tmp_path):
