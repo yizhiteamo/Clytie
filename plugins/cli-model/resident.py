@@ -175,6 +175,7 @@ class Resident:
         isolation=False,
         profile=None,
         prompt=None,
+        handoff=None,
     ):
         stats.update(mode="resident", item_types=[], startup_warnings=0)
         conn = await self.acquire(wait)
@@ -185,7 +186,7 @@ class Resident:
                 bait = (secrets.token_hex(24),)
                 seeded = await self.seed(conn, model, instructions, bait[0])
             if prompt:
-                async with conn.sessions.use(prompt, stats) as slot:
+                async with conn.sessions.use(prompt, stats, handoff) as slot:
                     text, images = prompt.payload(slot.offset)
                     turn = Turn(
                         stats,
@@ -363,7 +364,14 @@ class Resident:
         try:
             await asyncio.shield(cleanup)
         except asyncio.CancelledError:
-            await cleanup
+            # A token or deadline can be followed by caller cancellation.
+            # Keep the same bounded deletion alive until both confirmations.
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    continue
+            cleanup.result()
             raise
 
     async def seed(self, conn, model, instructions, secret):
@@ -403,7 +411,6 @@ class Resident:
         one_shot = key is None
         if one_shot:
             key = await self.thread(conn, model, instructions)
-        conn.turns[key] = turn
         inputs = [dict(type="image", url=url) for url in images]
         inputs.append(dict(type="text", text=text))
         params = dict(threadId=key, input=inputs, model=model)
@@ -411,7 +418,7 @@ class Resident:
             params["effort"] = effort
         if names is not None:
             params["outputSchema"] = schema(names)
-        start = asyncio.create_task(conn.rpc("turn/start", **params))
+        start = asyncio.create_task(conn.rpc("turn/start", start=turn, **params))
 
         async def interrupt():
             if not turn.id:
@@ -427,7 +434,14 @@ class Resident:
 
         try:
             reply = await asyncio.shield(start)
-            turn.bind(reply["turn"]["id"])
+            detail = reply.get("turn")
+            tid = detail.get("id") if isinstance(detail, dict) else None
+            if tid is None:
+                # Missing acknowledgement data does not contradict a numbered
+                # notification. Preserve its terminal evidence through invoke.
+                conn.fail("protocol_error")
+                raise CheckFailed("unavailable")
+            turn.bind(tid)
             await turn.done.wait()
             if isolation:
                 try:
@@ -451,9 +465,11 @@ class Resident:
                 conn.fail("protocol_error")
             raise
         finally:
-            start.cancel()
-            await asyncio.gather(start, return_exceptions=True)
-            if one_shot:
-                await self.drop(conn, key)
-            else:
-                conn.turns.pop(key, None)
+            try:
+                start.cancel()
+                await asyncio.gather(start, return_exceptions=True)
+            finally:
+                if one_shot:
+                    await self.drop(conn, key)
+                else:
+                    conn.turns.pop(key, None)

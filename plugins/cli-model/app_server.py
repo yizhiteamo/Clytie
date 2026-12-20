@@ -269,35 +269,47 @@ class Connection:
             if self.handle:
                 await kill_container(self.ctx, self.name)
 
-    async def write(self, obj):
+    async def write(self, obj, future=None, start=None):
         async with self.writer:
             if self.dead:
                 raise CheckFailed("unavailable")
             try:
-                await self.handle.write((json.dumps(obj, ensure_ascii=False) + "\n").encode())
+                data = (json.dumps(obj, ensure_ascii=False) + "\n").encode()
+                # A queued request cannot own replies or notifications yet.
+                if future is not None:
+                    self.pending[obj["id"]] = future
+                if start is not None:
+                    self.turns[obj["params"]["threadId"]] = start
+                await self.handle.write(data)
             except (PluginUnavailable, RuntimeError, OSError, ValueError):
                 self.fail("exit")
                 raise CheckFailed("unavailable") from None
 
-    async def rpc(self, method, **params):
+    async def rpc(self, method, *, start=None, **params):
         self.seq += 1
         key = self.seq
-        future = self.pending[key] = asyncio.get_running_loop().create_future()
+        future = asyncio.get_running_loop().create_future()
         try:
             await self.write(
-                {"id": key, "method": method, **({"params": params} if params else {})}
+                {"id": key, "method": method, **({"params": params} if params else {})},
+                future,
+                start,
             )
             reply = await future
             if reply is None:
                 raise CheckFailed("unavailable")
             if "error" in reply:
-                turn = self.turns.get(params.get("threadId"))
-                if method == "turn/start" and turn and turn.selecting and refusal(reply["error"]):
-                    turn.refused = True
                 raise Rejection(message(reply["error"]))
             return reply["result"]
         finally:
             self.pending.pop(key, None)
+            # The reader may have accepted a refusal before the write failed.
+            # Preserve only that fact, never turn a failed write into success.
+            if method == "turn/start" and future.done() and not future.cancelled():
+                reply = future.result()
+                turn = self.turns.get(params.get("threadId"))
+                if turn and turn.selecting and reply and refusal(reply.get("error")):
+                    turn.refused = True
 
     async def read(self):
         cancel = CancelToken()

@@ -1199,6 +1199,304 @@ async def test_selection_before_service_failure(tmp_path, retain, event, expecte
         await p.stop()
 
 
+def pause_join(monkeypatch, name, count):
+    """Keep the real gather cancellable at a specific task join."""
+    joining = asyncio.Event()
+    gather = asyncio.gather
+
+    def hold(*tasks, **kwargs):
+        if len(tasks) == count and isinstance(tasks[0], asyncio.Task):
+            if tasks[0].get_coro().__qualname__ == name:
+                assert tasks[0].done()
+                joining.set()
+                return gather(*tasks, asyncio.Event().wait(), **kwargs)
+        return gather(*tasks, **kwargs)
+
+    monkeypatch.setattr(asyncio, "gather", hold)
+    return joining
+
+
+@pytest.mark.parametrize("signal", ["cancelled", "deadline", "caller"])
+async def test_cancel_joining_start_releases_thread(tmp_path, monkeypatch, signal):
+    ctx = await context(tmp_path)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    srv.mode = "select"
+    conn = p.backend.resident.connection
+    token = CancelToken()
+    req = await selection(ctx)
+    try:
+        joining = pause_join(monkeypatch, "Connection.rpc", 1)
+        job = asyncio.create_task(generate(p, req, token))
+        await spin(joining.is_set)
+        assert conn.turns["t1"].completed
+        if signal == "caller":
+            job.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await job
+        else:
+            if signal == "deadline":
+                ctx.clock.set(req.budget.deadline)
+            else:
+                token.cancel()
+            assert (await job).finish == signal
+        assert srv.deleted == ["t1"] and not await conn.loaded()
+        assert not (conn.dead or conn.threads or conn.turns or conn.pending or conn.deleting)
+        assert not p.backend.resident.active
+    finally:
+        await p.stop()
+
+
+@pytest.mark.parametrize(
+    "signal", ["cancelled", "deadline", "caller", "error", "success", "replace"]
+)
+async def test_retention_until_handoff(tmp_path, monkeypatch, signal):
+    ctx = await context(tmp_path, sessions=True)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    srv.mode = "select"
+    resident = p.backend.resident
+    conn = resident.connection
+    ready, resume = asyncio.Event(), asyncio.Event()
+    invoke = p.backend.invoke
+
+    async def hold_answer(*args, **kwargs):
+        result = await invoke(*args, **kwargs)
+        assert list(result.reply_images) == [8]
+        ready.set()
+        await resume.wait()
+        if signal == "error":
+            raise RuntimeError("fixture")
+        return result
+
+    req = await selection(ctx)
+    token = CancelToken()
+    try:
+        monkeypatch.setattr(p.backend, "invoke", hold_answer)
+        job = asyncio.create_task(generate(p, req, token))
+        await spin(ready.is_set)
+        monkeypatch.setattr(p.backend, "invoke", invoke)
+        if signal == "replace":
+            conn.fail("exit")
+            await spin(resident.ready.is_set)
+            assert resident.connection is not conn
+            srv = ctx.subprocess.servers[-1]
+            srv.mode = "select"
+            assert (await generate(p, req)).finish == "stop"
+        if signal == "success":
+            competing = await generate(p, req)
+            resume.set()
+            assert (await job).finish == "stop"
+            token.cancel()
+            assert competing.error and competing.error.code == "busy"
+        elif signal in ("caller", "replace"):
+            job.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await job
+        elif signal == "error":
+            resume.set()
+            with pytest.raises(RuntimeError, match="fixture"):
+                await job
+        else:
+            if signal == "deadline":
+                ctx.clock.set(req.budget.deadline)
+            else:
+                token.cancel()
+            assert (await job).finish == signal
+        keep = signal in ("success", "replace")
+        assert srv.deleted == ([] if keep else ["t1"])
+        assert await resident.connection.loaded() == ({"t1"} if keep else set())
+        assert not (resident.active or conn.pending or conn.turns or conn.deleting)
+        assert (await generate(p, await selection(ctx))).finish == "stop"
+        assert logged(ctx)["session"] == ("continued" if keep else "rebuilt")
+        assert srv.turns[-1][0] == ("t1" if keep else "t2")
+    finally:
+        resume.set()
+        await p.stop()
+
+
+@pytest.mark.parametrize("reply", ["refusal", "success", "network", "stale", "none"])
+async def test_selection_write_fails_after_reply(tmp_path, monkeypatch, reply):
+    ctx = await context(tmp_path)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    conn = p.backend.resident.connection
+    write = srv.write
+
+    async def broken(line):
+        rpc = json.loads(line)
+        if rpc["method"] != "turn/start":
+            return await write(line)
+        key = rpc["id"]
+        if reply == "stale":
+            srv.emit(id=key - 1, error=dict(code="content_filter"))
+        elif reply == "success":
+            srv.emit(id=key, result=dict(turn=dict(id="current")))
+        elif reply != "none":
+            code = "content_filter" if reply == "refusal" else "transient"
+            srv.emit(id=key, error=dict(code=code))
+        await spin(srv.out.empty)
+        assert conn.pending[key].done() == (reply not in ("none", "stale"))
+        raise BrokenPipeError
+
+    monkeypatch.setattr(srv, "write", broken)
+    try:
+        result = await generate(p, await selection(ctx))
+        assert result.error.code == ("invalid_response" if reply == "refusal" else "unavailable")
+        assert not result.reply_images and not result.tool_calls
+        assert conn.dead and not conn.pending and p.backend.resident.reason == "exit"
+    finally:
+        await p.stop()
+
+
+@pytest.mark.parametrize("notification", [False, True])
+async def test_queued_start_cannot_receive_refusal(tmp_path, monkeypatch, notification):
+    ctx = await context(tmp_path)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    srv.mode = "select"
+    resident = p.backend.resident
+    conn = resident.connection
+    thread = resident.thread
+    queued = []
+
+    async def hold_writer(*args):
+        key = await thread(*args)
+        await conn.writer.acquire()
+        queued.append(conn.seq + 1)
+        return key
+
+    monkeypatch.setattr(resident, "thread", hold_writer)
+    try:
+        job = asyncio.create_task(generate(p, await selection(ctx)))
+        await spin(lambda: queued and conn.seq == queued[0])
+        assert not srv.turns
+        if notification:
+            srv.notify("t1", "item/completed", item=dict(type="refusal"))
+        else:
+            srv.emit(id=queued[0], error=dict(code="content_filter"))
+        await spin(srv.out.empty)
+        conn.writer.release()
+        result = await job
+        if notification:
+            assert result.error.code == "unavailable" and conn.dead
+        else:
+            assert list(result.reply_images) == [8] and not conn.dead
+        assert not conn.pending
+    finally:
+        await p.stop()
+
+
+@pytest.mark.parametrize("retain", [False, True])
+@pytest.mark.parametrize(
+    "event,expected",
+    [
+        ("refusal", "invalid_response"),
+        ("invalid", "invalid_response"),
+        ("partial", "unavailable"),
+        ("valid", "unavailable"),
+        ("conflict", "unavailable"),
+    ],
+)
+async def test_incomplete_start_ack(tmp_path, monkeypatch, retain, event, expected):
+    ctx = await context(tmp_path, sessions=retain)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    conn = p.backend.resident.connection
+    write = srv.write
+
+    async def respond(line):
+        rpc = json.loads(line)
+        if rpc["method"] != "turn/start":
+            return await write(line)
+        key = rpc["params"]["threadId"]
+        srv.history[key].append(dict(id="current"))
+        srv.notify(key, "turn/started", turn=dict(id="current"))
+        if event == "refusal":
+            srv.notify(key, "error", turnId="current", error=dict(code="content_filter"))
+        elif event == "partial":
+            srv.notify(key, "item/completed", item=dict(type="agentMessage", text="{"))
+        else:
+            srv.complete(key, SELECTED if event == "valid" else "{")
+        await spin(srv.out.empty)
+        srv.emit(id=rpc["id"], result=dict(turn={"id": "other"} if event == "conflict" else {}))
+
+    monkeypatch.setattr(srv, "write", respond)
+    try:
+        result = await generate(p, await selection(ctx))
+        assert result.error.code == expected
+        assert not result.reply_images and not result.tool_calls
+        assert conn.dead and p.backend.resident.reason == "protocol_error"
+    finally:
+        await p.stop()
+
+
+async def test_handoff_join_cancelled(tmp_path, monkeypatch):
+    ctx = await context(tmp_path, sessions=True)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    srv.mode = "select"
+    try:
+        req = await selection(ctx)
+        with monkeypatch.context() as patch:
+            joining = pause_join(patch, "Model.invoke", 3)
+            job = asyncio.create_task(generate(p, req))
+            await spin(joining.is_set)
+            job.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await job
+        assert srv.deleted == ["t1"]
+        assert (await generate(p, req)).finish == "stop"
+        assert logged(ctx)["session"] == "rebuilt"
+    finally:
+        await p.stop()
+
+
+@pytest.mark.parametrize("first", ["notification", "reply"])
+@pytest.mark.parametrize("both", [False, True])
+async def test_cancel_during_delete_confirmation(tmp_path, monkeypatch, first, both):
+    ctx = await context(tmp_path)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    srv.mode = "select"
+    conn = p.backend.resident.connection
+    write = srv.write
+    emit = srv.emit
+    delayed = []
+
+    def hold_confirmation(**event):
+        kind = "reply" if "id" in event else "notification"
+        if kind != first:
+            delayed.append(event)
+        else:
+            emit(**event)
+
+    async def respond(line):
+        if json.loads(line)["method"] == "thread/delete":
+            monkeypatch.setattr(srv, "emit", hold_confirmation)
+        await write(line)
+
+    monkeypatch.setattr(srv, "write", respond)
+    try:
+        token = CancelToken()
+        job = asyncio.create_task(generate(p, await selection(ctx), token))
+        await spin(lambda: delayed and srv.out.empty())
+        if both:
+            token.cancel()
+            await ctx.clock.drain()
+            assert not job.done()
+        job.cancel()
+        await ctx.clock.drain()
+        assert not job.done() and "t1" in conn.deleting and "t1" in conn.threads
+        emit(**delayed.pop())
+        with pytest.raises(asyncio.CancelledError):
+            await job
+        assert srv.deleted == ["t1"]
+        assert not (conn.dead or conn.threads or conn.turns or conn.pending or conn.deleting)
+    finally:
+        await p.stop()
+
+
 @pytest.mark.parametrize("fault", ["exit", "disk"])
 async def test_start_refusal_already_delivered(tmp_path, monkeypatch, fault):
     ctx = await context(tmp_path)
@@ -1235,6 +1533,8 @@ async def test_start_refusal_already_delivered(tmp_path, monkeypatch, fault):
         ("mismatched_start", "unavailable"),
         ("early_then_exit", "invalid_response"),
         ("early_then_rpc", "invalid_response"),
+        ("unbound", "unavailable"),
+        ("confirmed", "invalid_response"),
         ("duplicate", "invalid_response"),
         ("late_refusal", "invalid_response"),
         ("intermediate", "stop"),
@@ -1260,6 +1560,12 @@ async def test_selection_on_reused_thread(tmp_path, monkeypatch, case, expected)
             assert rpc["params"]["threadId"] == key
             current = "second"
             srv.history[key].append(dict(id=current, input=rpc["params"]["input"]))
+            if case in ("unbound", "confirmed"):
+                srv.notify(key, "item/completed", turnId=current, item=dict(type="refusal"))
+                if case == "confirmed":
+                    srv.notify(key, "turn/started", turn=dict(id=current))
+                srv.emit(id=rpc["id"], result={})
+                return
             if case in ("current", "previous", "unnumbered"):
                 fields = (
                     {}

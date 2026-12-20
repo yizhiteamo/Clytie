@@ -139,6 +139,24 @@ class Slot:
         return None, n
 
 
+@dataclass
+class SessionHandoff:
+    """A single generate call owns its slot until it returns the answer."""
+
+    pending: tuple["Sessions", str, Slot] | None = None
+
+    async def finish(self, result):
+        if self.pending is None:
+            return
+        sessions, key, slot = self.pending
+        if sessions.service.connection is not sessions.conn or sessions.slots.get(key) is not slot:
+            return
+        if result is not None and result.finish in ("stop", "tool_calls"):
+            sessions.release(key, slot)
+        else:
+            await sessions.discard(key, "error")
+
+
 class Sessions:
     def __init__(self, service, conn):
         self.service = service
@@ -246,8 +264,13 @@ class Sessions:
         slot.history.extend(prompt.history[n:])
         slot.offset = prompt.start
 
+    def release(self, key, slot):
+        slot.idle_since = self.clock.monotonic()
+        if not self.service.checking and not self.conn.dead:
+            slot.timer = asyncio.create_task(self.expire(key, slot))
+
     @asynccontextmanager
-    async def use(self, prompt, stats):
+    async def use(self, prompt, stats, handoff=None):
         async with self.lock:
             slot, n = await self.reserve(prompt, stats)
         try:
@@ -257,6 +280,7 @@ class Sessions:
             await self.discard(prompt.key, "error")
             raise
         else:
-            slot.idle_since = self.clock.monotonic()
-            if not self.service.checking and not self.conn.dead:
-                slot.timer = asyncio.create_task(self.expire(prompt.key, slot))
+            if handoff is None:
+                self.release(prompt.key, slot)
+            else:
+                handoff.pending = self, prompt.key, slot

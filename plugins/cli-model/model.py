@@ -10,7 +10,7 @@ from .events import refusal
 from .profiles import expand
 from .protocol import decode, prepare
 from .runner import CheckFailed, exchange, launch
-from .sessions import Prompt, Row
+from .sessions import Prompt, Row, SessionHandoff
 
 
 def failure(code, quota=None):
@@ -67,7 +67,18 @@ class Model:
         clock = self.ctx.clock
         if req.budget.deadline <= clock.now():
             return failure("deadline")
-        job = asyncio.create_task(self.invoke(req, cancel))
+        handoff = SessionHandoff()
+        result = None
+        try:
+            result = await self._wait_for_result(req, cancel, handoff)
+            return result
+        finally:
+            # A completed job may still lose the race, even during the final join.
+            await handoff.finish(result)
+
+    async def _wait_for_result(self, req, cancel, handoff):
+        clock = self.ctx.clock
+        job = asyncio.create_task(self.invoke(req, cancel, handoff))
         cancelled = asyncio.create_task(cancel.wait())
         timer = asyncio.create_task(clock.sleep_until(req.budget.deadline))
         try:
@@ -82,7 +93,7 @@ class Model:
                 task.cancel()
             await asyncio.gather(job, cancelled, timer, return_exceptions=True)
 
-    async def invoke(self, req, cancel):
+    async def invoke(self, req, cancel, handoff=None):
         # Verification runs under the same cancellation and deadline as the request.
         if self.verify is not None:
             await self.verify()
@@ -156,6 +167,7 @@ class Model:
                     names if req.tools or names.selecting else None,
                     stats,
                     prompt=prompt,
+                    handoff=handoff,
                     wait=self.profile["wait_seconds"] - (started - queued),
                 )
                 if self.reader and self.reader.latest:
