@@ -76,6 +76,16 @@ async def cli_model(stack, tmp_path, monkeypatch, backend, case):
                 await write_line(line)
 
             monkeypatch.setattr(server, "write", reject_delete)
+        elif case == "network_invalid":
+            complete = server.complete
+
+            def interrupted(key, *args, **kwargs):
+                server.notify(
+                    key, "error", willRetry=True, error=dict(message=cli["ERRORS"]["transient"])
+                )
+                complete(key, '{"result":{"type":"image_reply","images":[1,9],"text":""}}')
+
+            monkeypatch.setattr(server, "complete", interrupted)
         else:
             server.mode = "malformed" if case == "invalid" else "refused_rpc"
         return ctx, plugin.backend, server.turns
@@ -105,6 +115,17 @@ async def cli_model(stack, tmp_path, monkeypatch, backend, case):
         elif case == "transient":
             event = dict(type="error", message="stream disconnected before completion: fixture")
         events = [dict(type="turn.started"), event, dict(type="turn.completed")]
+        if case == "network_invalid":
+            events[1:2] = [
+                dict(type="error", message=cli["ERRORS"]["transient"]),
+                dict(
+                    type="item.completed",
+                    item=dict(
+                        type="agent_message",
+                        text='{"result":{"type":"image_reply","images":[1,9],"text":""}}',
+                    ),
+                ),
+            ]
         data = "\n".join(map(json.dumps, events)).encode()
         return ProcessResult(stdout=data, stderr=b"", returncode=0, truncated=False), None
 
@@ -116,6 +137,7 @@ async def cli_model(stack, tmp_path, monkeypatch, backend, case):
     "backend,case,mode",
     [
         *((backend, "refusal", mode) for backend in API + CLI for mode in LOG_MODES),
+        *((backend, "network_invalid", "normal") for backend in CLI),
         *((backend, "network", mode) for backend in API for mode in ("normal", "direct_cancel")),
         *((backend, "mixed", "direct_error") for backend in API),
         *((backend, "safety", "handler_cancel") for backend in API),
@@ -145,7 +167,7 @@ async def test_selection_result_survives_diagnostics(tmp_path, monkeypatch, mode
         monkeypatch,
         first,
         replies=dict(fallback_private=NOTICE),
-        model_outage=dict(retry_backoff_seconds=[]),
+        model_outage=dict(retry_backoff_seconds=[0] if case == "network_invalid" else []),
     )
     async with AsyncExitStack() as stack:
         stack.push_async_callback(finish, a)
@@ -191,6 +213,8 @@ async def test_selection_result_survives_diagnostics(tmp_path, monkeypatch, mode
             return ModelTurn(usage=dict(input_tokens=17, output_tokens=3), **choose(1))
 
         script.turns.append(primary)
+        if case == "network_invalid":
+            script.turns.append(primary)
         other.generate = fallback
         trace = await a.receive(event(a))
         await a.drain()

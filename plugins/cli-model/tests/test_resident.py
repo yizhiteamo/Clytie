@@ -1814,3 +1814,206 @@ def test_structured_refusal_never_selects_image(signal, skipped):
     )
     with pytest.raises(protocol.CheckFailed, match="invalid_response"):
         protocol.decode(result, resolved(), names)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    ["first", "last", "conflict", "missing", "stale", "started_conflict", "started_missing"],
+)
+async def test_refusal_during_reused_start_write(tmp_path, monkeypatch, reply):
+    ctx = await context(tmp_path, sessions=True)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    srv.mode = "select"
+    service = p.backend.resident
+    conn = service.connection
+    write = srv.write
+
+    async def broken(line):
+        rpc = json.loads(line)
+        if rpc["method"] != "turn/start":
+            return await write(line)
+        assert rpc["params"]["threadId"] == "t1"
+        rid = rpc["id"]
+        response = dict(turn=dict(id="other" if reply.endswith("conflict") else "current"))
+        if reply.startswith("started"):
+            srv.notify("t1", "turn/started", turn=dict(id="current"))
+        if reply == "first":
+            srv.emit(id=rid, result=response)
+        srv.notify("t1", "item/completed", turnId="current", item=dict(type="refusal"))
+        if reply != "first":
+            srv.emit(
+                id=rid - int(reply == "stale"), result={} if reply.endswith("missing") else response
+            )
+        await spin(srv.out.empty)
+        assert conn.pending[rid].done() == (reply != "stale")
+        raise BrokenPipeError
+
+    try:
+        req = await selection(ctx)
+        assert (await generate(p, req)).reply_images == (8,)
+        monkeypatch.setattr(srv, "write", broken)
+        turn = await generate(p, req)
+        assert conn.dead and service.reason == "exit" and not conn.pending
+        assert turn.error.code == (
+            "invalid_response" if reply in ("first", "last", "started_missing") else "unavailable"
+        )
+        assert not turn.reply_images and not turn.tool_calls
+    finally:
+        await p.stop()
+
+
+@pytest.mark.parametrize("retain", [False, True])
+@pytest.mark.parametrize(
+    "case,code,reason",
+    [
+        ("invalid", "invalid_response", None),
+        ("invalid_exit", "invalid_response", "exit"),
+        ("item", "invalid_response", "unexpected_error_item"),
+        ("valid", "transient", None),
+        ("valid_late_error", "transient", None),
+        ("valid_exit", "unavailable", "exit"),
+        ("failed", "transient", None),
+        ("missing", "transient", None),
+    ],
+)
+async def test_selection_across_errors(tmp_path, retain, case, code, reason):
+    ctx = await context(tmp_path, sessions=retain)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    srv.mode = "hold"
+    service = p.backend.resident
+    conn = service.connection
+    try:
+        job = asyncio.create_task(generate(p, await selection(ctx)))
+        await spin(srv.started.is_set)
+        if case == "item":
+            srv.notify("t1", "item/completed", item=dict(type="error", message="fixture"))
+        elif case != "valid_late_error":
+            srv.notify("t1", "error", willRetry=True, error=dict(message=ERRORS["transient"]))
+        bad = SELECTED.replace("[8]", "[8,9]")
+        if case == "failed":
+            srv.notify("t1", "item/completed", item=dict(type="agentMessage", text=bad))
+            srv.complete("t1", status="failed")
+        elif case == "missing":
+            srv.notify(
+                "t1",
+                "turn/completed",
+                turn=dict(id=srv.history["t1"][-1]["id"], status="completed"),
+            )
+        else:
+            srv.complete("t1", SELECTED if case.startswith("valid") else bad)
+        if case == "valid_late_error":
+            srv.notify(
+                "t1",
+                "error",
+                turnId=srv.history["t1"][-1]["id"],
+                error=dict(message=ERRORS["transient"]),
+            )
+        if case.endswith("_exit"):
+            srv.out.put_nowait(None)
+        result = await job
+        assert result.error.code == code and not result.reply_images
+        assert service.reason == reason and conn.dead == bool(reason)
+        await spin(service.ready.is_set)
+        assert not await service.connection.loaded()
+    finally:
+        await p.stop()
+
+
+@pytest.mark.parametrize(
+    "sequence,expected",
+    [
+        ("pick8 pick3 complete", 3),
+        ("pick8 complete pick3", 8),
+        ("pick8 complete pick3 repeat", 8),
+        ("pick8 complete repeat", 8),
+        ("pick8 complete pick3 refusal", "invalid_response"),
+        ("invalid complete pick3 repeat", "invalid_response"),
+        ("network invalid complete", "invalid_response"),
+        ("network invalid complete trailing", "invalid_response"),
+        ("network invalid failed complete", "transient"),
+        ("invalid complete network", "invalid_response"),
+        ("invalid complete tool", "invalid_response"),
+        ("network invalid", "transient"),
+        ("network complete", "transient"),
+        ("network pick8 complete", "transient"),
+        ("invalid complete stderr", "invalid_response"),
+        ("pick8 complete stderr", "transient"),
+        ("invalid complete exit", "invalid_response"),
+        ("pick8 complete exit", "cli_failed"),
+        ("invalid complete docker", "invalid_response"),
+        ("refusal docker", "invalid_response"),
+        ("pick8 complete docker", "unavailable"),
+        ("docker", "unavailable"),
+        ("invalid docker", "unavailable"),
+        ("network invalid complete truncated", "transient"),
+        ("network invalid complete custom", "transient"),
+        ("pick8 complete pick3 repeat custom", 3),
+    ],
+)
+async def test_single_selection_boundary(tmp_path, monkeypatch, sequence, expected):
+    from io import BytesIO
+
+    from PIL import Image
+
+    sequence = sequence.split()
+    ctx = await context(tmp_path, resident=False)
+    module = sys.modules[SPEC.name + ".model"]
+    profile = resolved(resident=False)
+    if "custom" in sequence:
+        profile.pop("preset")
+    model = module.Model(ctx, profile, "test", "fictional", "low", asyncio.Semaphore(1))
+    model.blocked = None
+    model.image = IMAGE
+    parts = []
+    for color in ("red", "blue"):
+        data = BytesIO()
+        Image.new("RGB", (4, 4), color).save(data, "PNG")
+        ref = await ctx.asset_writer.put(data.getvalue(), "image/png", "fixture")
+        parts.append(ImagePart(asset=ref))
+    req = chat(
+        ctx,
+        ChatMessage(role="user", parts=parts),
+        reply_image_candidates=[dict(number=8, image_index=1), dict(number=3, image_index=2)],
+    )
+
+    def message(n):
+        result = dict(type="image_reply", images=[n], text=f"choice {n}")
+        return dict(
+            type="item.completed",
+            item=dict(type="agent_message", text=json.dumps(dict(result=result))),
+        )
+
+    events = {
+        "pick8": message(8),
+        "pick3": message(3),
+        "invalid": message(9),
+        "complete": dict(type="turn.completed", usage=dict(input_tokens=3, output_tokens=1)),
+        "repeat": dict(type="turn.completed", usage=dict(input_tokens=47, output_tokens=11)),
+        "network": dict(type="error", message=ERRORS["transient"]),
+        "refusal": dict(type="refusal"),
+        "failed": dict(type="turn.failed", error=dict(message=ERRORS["transient"])),
+        "tool": dict(type="item.started", item=dict(type="command_execution")),
+    }
+
+    async def launch(*args, **kwargs):
+        data = [dict(type="turn.started"), *(events[k] for k in sequence if k in events)]
+        return ProcessResult(
+            stdout="\n".join(map(json.dumps, data)).encode()
+            + (b"\n{" if "trailing" in sequence else b""),
+            stderr=ERRORS["transient"].encode() if "stderr" in sequence else b"",
+            truncated="truncated" in sequence,
+            returncode=125 if "docker" in sequence else int("exit" in sequence),
+        ), None
+
+    monkeypatch.setattr(module, "launch", launch)
+    result = await model.generate(req, CancelToken())
+    if isinstance(expected, int):
+        assert result.reply_images == (expected,) and result.text == f"choice {expected}"
+        assert (result.usage.input_tokens, result.usage.output_tokens) == (
+            (47, 11) if "custom" in sequence else (3, 1)
+        )
+    else:
+        assert result.error and result.error.code == expected
+        assert not result.reply_images and not result.tool_calls

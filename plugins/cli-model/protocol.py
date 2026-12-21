@@ -8,7 +8,7 @@ from jsonschema import ValidationError, validate
 
 from clytie.sdk.types import ModelTurn, ToolCall
 
-from .events import match_errors, parse_events
+from .events import error_code, parse_events
 from .runner import CheckFailed
 
 
@@ -168,19 +168,31 @@ def reject_constant(value):
     raise ValueError("not JSON")
 
 
-def decode(result, profile, names=None, *, stats=None):
+def decode(result, profile, names=None, *, stats=None, failure=None):
     try:
         if profile["output"] == "text":
-            match_errors(result, profile, [])
-            text, usage = result.stdout.decode(), None
-        else:
-            text, usage = parse_events(
-                result,
-                profile,
-                stats if stats is not None else {},
-                selecting=getattr(names, "selecting", False),
-            )
-        if result.truncated or not text.strip():
+            if code := failure or error_code(result, profile, []):
+                raise CheckFailed(code)
+            return answer(result.stdout.decode(), None, names, result.truncated)
+        return parse_events(
+            result,
+            profile,
+            stats if stats is not None else {},
+            selecting=getattr(names, "selecting", False),
+            failure=failure,
+            convert=lambda text, usage: answer(text, usage, names),
+        )
+    except CheckFailed as exc:
+        if str(exc) not in ("invalid_event", "unexpected_event", "missing_final"):
+            raise
+        raise CheckFailed("invalid_response", backend_failure=exc.backend_failure) from None
+    except (ValueError, RecursionError):
+        raise CheckFailed(failure or "invalid_response") from None
+
+
+def answer(text, usage, names, truncated=False):
+    try:
+        if truncated or not text.strip():
             raise ValueError
         if names is not None:
             obj = json.loads(text, parse_constant=reject_constant)
@@ -208,9 +220,5 @@ def decode(result, profile, names=None, *, stats=None):
             if not text.strip():
                 raise ValueError
         return ModelTurn(text=text, finish="stop", usage=usage or {})
-    except CheckFailed as exc:
-        if str(exc) not in ("invalid_event", "unexpected_event", "missing_final"):
-            raise
-        raise CheckFailed("invalid_response") from None
     except (ValueError, TypeError, ValidationError, RecursionError):
         raise CheckFailed("invalid_response") from None

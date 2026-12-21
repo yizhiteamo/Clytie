@@ -40,22 +40,27 @@ def matches(event, selector):
     )
 
 
-def match_errors(result, profile, errors, *, unexpected_item=False):
+def error_code(result, profile, errors, *, unexpected_item=False):
     stderr = result.stderr.decode("utf8", errors="replace")
     for rule in profile.get("errors", ()):
         if any(s and re.search(rule["pattern"], s, re.I) for s in [*errors, stderr]):
-            raise CheckFailed(rule["code"])
+            return rule["code"]
     if unexpected_item:
-        raise CheckFailed("unexpected_error_item")
+        return "unexpected_error_item"
     if result.returncode or errors:
-        raise CheckFailed("cli_failed")
+        return "cli_failed"
+    return None
 
 
-def parse_events(result, profile, stats, *, bait=False, selecting=False):
+def parse_events(
+    result, profile, stats, *, bait=False, selecting=False, failure=None, convert=None
+):
     selectors = profile["selectors"]
     warnings = selectors.get("ignore_errors", ())
     stats.update(item_types=[], startup_warnings=0)
-    started = complete = False
+    # Only Codex defines a trustworthy end of a single selection turn.
+    single_turn = selecting and profile.get("preset") == "codex"
+    started = complete = ended = False
     final = None
     usage = None
     errors = []
@@ -65,23 +70,32 @@ def parse_events(result, profile, stats, *, bait=False, selecting=False):
             continue
         try:
             event = json.loads(line)
-        except ValueError:
-            match_errors(result, profile, errors, unexpected_item=unexpected_item)
-            raise CheckFailed("invalid_event") from None
+        except (ValueError, RecursionError):
+            failure = (
+                failure
+                or error_code(result, profile, errors, unexpected_item=unexpected_item)
+                or "invalid_event"
+            )
+            break
         if not isinstance(event, dict):
-            raise CheckFailed("invalid_event")
+            failure = failure or "invalid_event"
+            break
         kind = event.get("type")
         if selecting and (refusal(event) or refusal(event.get("item"))):
             raise CheckFailed("invalid_response")
         if kind == "turn.started":
             started = True
-        if kind == "turn.completed":
+        frozen = single_turn and ended
+        if not frozen and kind == "turn.completed":
             complete = True
+        if single_turn and kind in ("turn.completed", "turn.failed"):
+            ended = True
         is_item = kind in ("item.started", "item.updated", "item.completed")
         item_type = lookup(event, "item.type")
         if (is_item and (bait or profile.get("agent"))) or item_type is not None:
             if not isinstance(item_type, str):
-                raise CheckFailed("invalid_event")
+                failure = failure or "invalid_event"
+                break
             safe_type = (
                 item_type if re.fullmatch("[a-zA-Z][a-zA-Z0-9_.-]{0,63}", item_type) else "unknown"
             )
@@ -92,7 +106,9 @@ def parse_events(result, profile, stats, *, bait=False, selecting=False):
                 "reasoning",
                 "error",
             ):
-                raise CheckFailed("tool_activity")
+                if not single_turn:
+                    raise CheckFailed("tool_activity")
+                failure = failure or "tool_activity"
         messages = [
             lookup(event, s["path"]) for s in selectors.get("error", ()) if matches(event, s)
         ]
@@ -117,6 +133,8 @@ def parse_events(result, profile, stats, *, bait=False, selecting=False):
             and kind not in ("thread.started", "turn.started", "turn.completed")
         ):
             raise CheckFailed("unexpected_event")
+        if frozen:
+            continue
         if matches(event, selectors["final"]):
             final = lookup(event, selectors["final"]["path"])
         if (sel := selectors.get("usage")) and matches(event, sel):
@@ -126,12 +144,20 @@ def parse_events(result, profile, stats, *, bait=False, selecting=False):
                 for k, path in sel["fields"].items()
                 if type(n := lookup(value, path)) is int and n >= 0
             } or None
-    match_errors(result, profile, errors, unexpected_item=unexpected_item)
-    if (
-        result.truncated
-        or (bait and not complete)
-        or not isinstance(final, str)
-        or not final.strip()
-    ):
-        raise CheckFailed("missing_final")
-    return final, usage
+    failure = failure or error_code(result, profile, errors, unexpected_item=unexpected_item)
+    if result.truncated or (bait and not complete) or final is None:
+        raise CheckFailed(failure or "missing_final")
+    # A complete bad choice vetoes fallback. A partial message cannot, and
+    # successful validation never erases a transport or CLI failure.
+    if failure and not (single_turn and complete):
+        raise CheckFailed(failure)
+    try:
+        if not isinstance(final, str) or not final.strip():
+            raise CheckFailed("missing_final")
+        answer = convert(final, usage) if convert else (final, usage)
+    except CheckFailed as exc:
+        exc.backend_failure = failure
+        raise
+    if failure:
+        raise CheckFailed(failure)
+    return answer

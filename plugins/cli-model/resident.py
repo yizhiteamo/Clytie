@@ -223,8 +223,9 @@ class Resident:
                 isolation=isolation,
             )
         except CheckFailed as exc:
-            if str(exc) in ("tool_activity", "unexpected_error_item"):
-                conn.fail(str(exc))
+            fault = exc.backend_failure or str(exc)
+            if fault in ("tool_activity", "unexpected_error_item"):
+                conn.fail(fault)
             raise
         except (KeyError, AttributeError, TypeError, ValueError, Rejection):
             conn.fail("protocol_error")
@@ -277,6 +278,8 @@ class Resident:
         # Cleanup and a peer's failure can both wake the turn. Only actual
         # terminal output can prove a schema error; a refusal needs no final.
         failure = turn.failure or ("unavailable" if conn.dead else None)
+        if turn.conflicting_start:
+            raise CheckFailed(failure or "unavailable")
         if turn.refused:
             raise CheckFailed("invalid_response")
         if failure and not (turn.selecting and turn.completed):
@@ -288,15 +291,7 @@ class Resident:
                 raise CheckFailed("session_leaked" if isolation else "bait_leaked")
             parse_events(result, rules, stats, bait=True)
             return None
-        try:
-            answer = decode(result, rules, names, stats=stats)
-        except CheckFailed as exc:
-            if failure and str(exc) != "invalid_response":
-                raise CheckFailed(failure) from None
-            raise
-        if failure:
-            raise CheckFailed(failure)
-        return answer
+        return decode(result, rules, names, stats=stats, failure=failure)
 
     async def thread(self, conn, model, instructions):
         opening = asyncio.create_task(self._open_thread(conn, model, instructions))
@@ -422,7 +417,7 @@ class Resident:
 
         async def interrupt():
             if not turn.id:
-                turn.bind((await start)["turn"]["id"])
+                await start
             if not turn.done.is_set():
                 try:
                     await conn.rpc("turn/interrupt", threadId=key, turnId=turn.id)
@@ -433,15 +428,7 @@ class Resident:
                 await turn.done.wait()
 
         try:
-            reply = await asyncio.shield(start)
-            detail = reply.get("turn")
-            tid = detail.get("id") if isinstance(detail, dict) else None
-            if tid is None:
-                # Missing acknowledgement data does not contradict a numbered
-                # notification. Preserve its terminal evidence through invoke.
-                conn.fail("protocol_error")
-                raise CheckFailed("unavailable")
-            turn.bind(tid)
+            await asyncio.shield(start)
             await turn.done.wait()
             if isolation:
                 try:

@@ -83,15 +83,14 @@ class Turn:
         self.reported_id = None
         self.refused = False
         self.early_refusal = False
+        self.conflicting_start = False
         self.completed = False
         self.started = False
         self.done = asyncio.Event()
         self.failure = None
 
     def emit(self, kind, **fields):
-        # Freeze the first terminal output. A later safety signal still vetoes it.
-        if not (self.selecting and self.done.is_set()):
-            self.events.append(dict(type=kind, **fields))
+        self.events.append(dict(type=kind, **fields))
 
     def check_id(self, tid):
         if not isinstance(tid, str) or not tid or tid == self.previous:
@@ -106,6 +105,24 @@ class Turn:
         if self.early_refusal:
             self.refused = True
             self.early_refusal = False
+
+    def acknowledge(self, reply):
+        """A received start reply can establish identity even when the write fails."""
+        if "error" in reply:
+            if self.selecting and refusal(reply["error"]):
+                self.refused = True
+            return True
+        detail = reply["result"].get("turn")
+        tid = detail.get("id") if isinstance(detail, dict) else None
+        if tid is None:
+            # Missing fields don't contradict an independently confirmed turn.
+            return False
+        try:
+            self.bind(tid)
+        except ValueError:
+            self.conflicting_start = True
+            return False
+        return True
 
     def receive(self, method, params):
         # A thread has one active turn. Numbered early items also have to
@@ -289,6 +306,7 @@ class Connection:
         self.seq += 1
         key = self.seq
         future = asyncio.get_running_loop().create_future()
+        accepted = False
         try:
             await self.write(
                 {"id": key, "method": method, **({"params": params} if params else {})},
@@ -298,18 +316,19 @@ class Connection:
             reply = await future
             if reply is None:
                 raise CheckFailed("unavailable")
-            if "error" in reply:
-                raise Rejection(message(reply["error"]))
-            return reply["result"]
         finally:
             self.pending.pop(key, None)
-            # The reader may have accepted a refusal before the write failed.
-            # Preserve only that fact, never turn a failed write into success.
-            if method == "turn/start" and future.done() and not future.cancelled():
-                reply = future.result()
-                turn = self.turns.get(params.get("threadId"))
-                if turn and turn.selecting and reply and refusal(reply.get("error")):
-                    turn.refused = True
+            # Only a request registered under the writer lock can have a reply.
+            # Capture it once, without replacing a write error or cancellation.
+            if start and future.done() and not future.cancelled():
+                frame = future.result()
+                accepted = frame is not None and start.acknowledge(frame)
+        if start and not accepted:
+            self.fail("protocol_error")
+            raise CheckFailed("unavailable")
+        if "error" in reply:
+            raise Rejection(message(reply["error"]))
+        return reply["result"]
 
     async def read(self):
         cancel = CancelToken()

@@ -19,6 +19,10 @@ RESIDENT_TMPFS = tuple(
 class CheckFailed(Exception):
     cleanup_failed = False
 
+    def __init__(self, code, *, backend_failure=None):
+        super().__init__(code)
+        self.backend_failure = backend_failure
+
 
 def _clean(path):
     # Never follow a stale entry or recurse into an unrecognised directory.

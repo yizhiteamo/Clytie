@@ -197,9 +197,17 @@ class Model:
                     seconds=remaining,
                     image=self.image,
                 )
-                if self.image and result.returncode in (125, 126, 127):
+                launch_failed = self.image and result.returncode in (125, 126, 127)
+                if launch_failed and not (
+                    names.selecting and self.profile.get("preset") == "codex"
+                ):
                     raise CheckFailed("unavailable")
-                turn = decode(result, self.profile, names if req.tools or names.selecting else None)
+                turn = decode(
+                    result,
+                    self.profile,
+                    names if req.tools or names.selecting else None,
+                    failure="unavailable" if launch_failed else None,
+                )
                 return (
                     turn.model_copy(update={"quota": self.reader.latest})
                     if self.reader and self.reader.latest
