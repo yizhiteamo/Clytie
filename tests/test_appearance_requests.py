@@ -13,11 +13,14 @@ from clytie.sdk.types import ImagePart, MediaContent, ModelTurn
 from clytie.supervisor.companion import Companion
 from clytie.supervisor.entry import run as supervisor_command
 
+from .manifest_reuse import reuse_repository_manifests  # noqa: F401
 from .test_agent import ScriptModel, event, finish, make_agent
 from .test_agent_placeholders import with_parts
 from .test_supervisor import make as make_supervisor
 from .test_supervisor import spin
 from .test_vision_image import encoded_image
+
+pytestmark = pytest.mark.usefixtures("reuse_repository_manifests")
 
 
 def add_references(tmp_path):
