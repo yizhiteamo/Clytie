@@ -149,7 +149,11 @@ class SessionHandoff:
         if self.pending is None:
             return
         sessions, key, slot = self.pending
-        if sessions.service.connection is not sessions.conn or sessions.slots.get(key) is not slot:
+        if (
+            sessions.conn.dead
+            or sessions.service.connection is not sessions.conn
+            or sessions.slots.get(key) is not slot
+        ):
             return
         if result is not None and result.finish in ("stop", "tool_calls"):
             sessions.release(key, slot)

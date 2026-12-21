@@ -83,15 +83,29 @@ class Model:
         timer = asyncio.create_task(clock.sleep_until(req.budget.deadline))
         try:
             await asyncio.wait([job, cancelled, timer], return_when=asyncio.FIRST_COMPLETED)
-            if cancel.cancelled:
-                return failure("cancelled")
-            if timer.done():
-                return failure("deadline")
-            return await job
+            stopped = self._stop_reason(cancel, req.budget.deadline)
         finally:
             for task in (job, cancelled, timer):
                 task.cancel()
             await asyncio.gather(job, cancelled, timer, return_exceptions=True)
+
+        if stopped and job.cancelled():
+            return failure(stopped)
+        turn = job.result()
+        # The join is a real scheduling point. Check the budget again before
+        # publishing a successful slot, without losing measured usage.
+        if turn.finish in ("stop", "tool_calls"):
+            stopped = stopped or self._stop_reason(cancel, req.budget.deadline)
+        if stopped:
+            return ModelTurn(finish=stopped, usage=turn.usage, quota=turn.quota)
+        return turn
+
+    def _stop_reason(self, cancel, deadline):
+        if cancel.cancelled:
+            return "deadline" if cancel.reason == "deadline" else "cancelled"
+        if self.ctx.clock.now() >= deadline:
+            return "deadline"
+        return None
 
     async def invoke(self, req, cancel, handoff=None):
         # Verification runs under the same cancellation and deadline as the request.

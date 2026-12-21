@@ -13,6 +13,21 @@ from .runner import CheckFailed
 from .sessions import Sessions
 
 
+async def finish_cleanup(coro):
+    """Join one bounded cleanup even if the caller is cancelled repeatedly."""
+    cleanup = asyncio.create_task(coro)
+    try:
+        await asyncio.shield(cleanup)
+    except asyncio.CancelledError:
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                continue
+        cleanup.result()
+        raise
+
+
 class Resident:
     def __init__(self, ctx, profile, image, *, checking=False):
         self.ctx = ctx
@@ -294,28 +309,38 @@ class Resident:
         return decode(result, rules, names, stats=stats, failure=failure)
 
     async def thread(self, conn, model, instructions):
-        opening = asyncio.create_task(self._open_thread(conn, model, instructions))
-        try:
-            return await asyncio.shield(opening)
-        except asyncio.CancelledError:
-            # The peer may already have created the thread. Keep ownership of its
-            # response and release only that id, even when the caller has gone.
+        issued = asyncio.Event()
+        opening = asyncio.create_task(self._open_thread(conn, model, instructions, issued))
+
+        async def release_opening():
             try:
                 key = await bounded(self.clock, asyncio.shield(opening), 10)
             except Rejection:
-                pass
-            except (TimeoutError, CheckFailed, KeyError, TypeError, ValueError):
+                return  # The server declined to create a thread.
+            except (TimeoutError, CheckFailed, KeyError, AttributeError, TypeError, ValueError):
                 conn.fail("protocol_error")
             else:
                 await self.drop(conn, key)
             finally:
                 opening.cancel()
                 await asyncio.gather(opening, return_exceptions=True)
+
+        try:
+            return await asyncio.shield(opening)
+        except asyncio.CancelledError:
+            if not issued.is_set():
+                # Still queued. Cancel before the writer can send the request.
+                opening.cancel()
+                await asyncio.gather(opening, return_exceptions=True)
+            else:
+                # Creation may already have succeeded, even before we know the id.
+                await finish_cleanup(release_opening())
             raise
 
-    async def _open_thread(self, conn, model, instructions):
+    async def _open_thread(self, conn, model, instructions, issued):
         s = await conn.rpc(
             "thread/start",
+            issued=issued,
             ephemeral=False,
             historyMode="paginated",
             model=model,
@@ -355,19 +380,7 @@ class Resident:
             finally:
                 conn.turns.pop(key, None)
 
-        cleanup = asyncio.create_task(release())
-        try:
-            await asyncio.shield(cleanup)
-        except asyncio.CancelledError:
-            # A token or deadline can be followed by caller cancellation.
-            # Keep the same bounded deletion alive until both confirmations.
-            while not cleanup.done():
-                try:
-                    await asyncio.shield(cleanup)
-                except asyncio.CancelledError:
-                    continue
-            cleanup.result()
-            raise
+        await finish_cleanup(release())
 
     async def seed(self, conn, model, instructions, secret):
         key = await self.thread(conn, model, instructions)
@@ -443,7 +456,8 @@ class Resident:
                     raise CheckFailed("session_mismatch")
         except asyncio.CancelledError:
             try:
-                await bounded(self.clock, interrupt(), 10)
+                if conn.turns.get(key) is turn:
+                    await finish_cleanup(bounded(self.clock, interrupt(), 10))
             except TimeoutError:
                 conn.fail("interrupt_timeout")
             except Rejection:

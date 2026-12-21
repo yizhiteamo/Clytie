@@ -144,8 +144,11 @@ def parse_events(
                 for k, path in sel["fields"].items()
                 if type(n := lookup(value, path)) is int and n >= 0
             } or None
-    failure = failure or error_code(result, profile, errors, unexpected_item=unexpected_item)
-    if result.truncated or (bait and not complete) or final is None:
+    reported = error_code(result, profile, errors, unexpected_item=unexpected_item)
+    failure = failure or reported
+    # An empty, clean completion is invalid even if thread cleanup failed.
+    # A CLI error without an answer supplies no such evidence.
+    if result.truncated or (bait and not complete) or (final is None and reported):
         raise CheckFailed(failure or "missing_final")
     # A complete bad choice vetoes fallback. A partial message cannot, and
     # successful validation never erases a transport or CLI failure.

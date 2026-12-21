@@ -286,7 +286,7 @@ class Connection:
             if self.handle:
                 await kill_container(self.ctx, self.name)
 
-    async def write(self, obj, future=None, start=None):
+    async def write(self, obj, future=None, start=None, issued=None):
         async with self.writer:
             if self.dead:
                 raise CheckFailed("unavailable")
@@ -297,12 +297,14 @@ class Connection:
                     self.pending[obj["id"]] = future
                 if start is not None:
                     self.turns[obj["params"]["threadId"]] = start
+                if issued is not None:
+                    issued.set()
                 await self.handle.write(data)
             except (PluginUnavailable, RuntimeError, OSError, ValueError):
                 self.fail("exit")
                 raise CheckFailed("unavailable") from None
 
-    async def rpc(self, method, *, start=None, **params):
+    async def rpc(self, method, *, start=None, issued=None, **params):
         self.seq += 1
         key = self.seq
         future = asyncio.get_running_loop().create_future()
@@ -312,6 +314,7 @@ class Connection:
                 {"id": key, "method": method, **({"params": params} if params else {})},
                 future,
                 start,
+                issued,
             )
             reply = await future
             if reply is None:

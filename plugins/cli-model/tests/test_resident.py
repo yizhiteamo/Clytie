@@ -2017,3 +2017,301 @@ async def test_single_selection_boundary(tmp_path, monkeypatch, sequence, expect
     else:
         assert result.error and result.error.code == expected
         assert not result.reply_images and not result.tool_calls
+
+
+@pytest.mark.parametrize("retain", [False, True])
+@pytest.mark.parametrize("signal", ["token", "deadline", "direct", "known", "single"])
+async def test_cancel_opening_before_transfer(tmp_path, monkeypatch, retain, signal):
+    ctx = await context(tmp_path, sessions=retain)
+    p = await boot(ctx)
+    service = p.backend.resident
+    srv = ctx.subprocess.servers[0]
+    conn = service.connection
+    replies = []
+    emit = srv.emit
+
+    def delay_start(**frame):
+        if "approvalPolicy" in frame.get("result", {}):
+            replies.append(frame)
+        else:
+            emit(**frame)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(srv, "emit", delay_start)
+            for i in range(3):
+                req = await selection(ctx)
+                token = CancelToken()
+                job = asyncio.create_task(generate(p, req, token))
+                await spin(lambda: len(replies) == i + 1)
+                await ctx.clock.drain()
+                if signal == "deadline":
+                    ctx.clock.set(req.budget.deadline)
+                elif signal == "direct":
+                    job.cancel()
+                else:
+                    token.cancel()
+                await ctx.clock.drain()
+                assert not job.done()
+                key = replies[i]["result"]["thread"]["id"]
+                if signal == "known":
+                    emit(**replies[i])
+                    await spin(lambda: key in conn.threads)
+                    assert not conn.sessions.slots and key not in srv.deleted
+                if signal != "single":
+                    job.cancel()
+                    await ctx.clock.drain()
+                if signal != "known":
+                    emit(**replies[i])
+                await spin(job.done)
+                if signal == "single":
+                    assert (await job).finish == "cancelled"
+                else:
+                    with pytest.raises(asyncio.CancelledError):
+                        await job
+                assert service.connection is conn and not conn.dead
+                assert not await conn.loaded() and srv.deleted.count(key) == 1
+                assert not (conn.threads or conn.pending or conn.deleting or conn.sessions.slots)
+                assert not service.active and not srv.turns
+        # Both slots are really usable, including the previously cancelled key.
+        srv.mode = "hold"
+        req = await selection(ctx)
+        peer = req.model_copy(
+            update={"session": req.session.model_copy(update={"key": "neighbour"})}
+        )
+        jobs = [asyncio.create_task(generate(p, q)) for q in (req, peer)]
+        await spin(lambda: len(srv.turns) == 2)
+        assert service.active == 2 and await conn.loaded() == {"t4", "t5"}
+        for key in ("t5", "t4"):
+            srv.complete(key, SELECTED)
+        assert [r.finish for r in await asyncio.gather(*jobs)] == ["stop", "stop"]
+        assert await conn.loaded() == ({"t4", "t5"} if retain else set())
+    finally:
+        await p.stop()
+
+
+@pytest.mark.parametrize("retain", [False, True])
+@pytest.mark.parametrize("stage", ["opening", "interrupt", "delete"])
+async def test_repeated_cancel_preserves_cleanup_bound(tmp_path, monkeypatch, retain, stage):
+    ctx = await context(tmp_path, sessions=retain)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    service = p.backend.resident
+    conn = service.connection
+    token = CancelToken()
+    emit = srv.emit
+
+    def skip_reply(**frame):
+        if "approvalPolicy" not in frame.get("result", {}):
+            emit(**frame)
+
+    try:
+        if stage == "opening":
+            monkeypatch.setattr(srv, "emit", skip_reply)
+        else:
+            srv.mode = "stuck" if stage == "interrupt" else "hold"
+        job = asyncio.create_task(generate(p, await selection(ctx), token))
+        await spin(srv.opening.is_set if stage == "opening" else srv.started.is_set)
+        await ctx.clock.drain()
+        if stage == "delete":
+            srv.mode = "no_delete"
+        token.cancel()
+        await ctx.clock.drain()
+        if stage == "delete":
+            assert srv.deleted == ["t1"] and "t1" in conn.deleting
+        if stage == "interrupt":
+            assert srv.interrupted.is_set()
+        limit = 5 if stage == "delete" else 10
+        await ctx.clock.advance_and_drain(limit - 1)
+        for _ in range(2):
+            job.cancel()
+            await ctx.clock.drain()
+        assert not conn.dead and not job.done()
+        await ctx.clock.advance_and_drain(1)
+        await spin(job.done)
+        with pytest.raises(asyncio.CancelledError):
+            await job
+        await spin(service.ready.is_set)
+        assert conn.dead and service.connection is not conn and not service.active
+        assert service.reason == ("interrupt_timeout" if stage == "interrupt" else "protocol_error")
+        assert not await service.connection.loaded()
+    finally:
+        await p.stop()
+
+
+@pytest.mark.parametrize("retain", [False, True])
+async def test_cancel_waiting_for_create_writer(tmp_path, retain):
+    ctx = await context(tmp_path, sessions=retain)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    service = p.backend.resident
+    conn = service.connection
+    token = CancelToken()
+    try:
+        async with conn.writer:
+            job = asyncio.create_task(generate(p, await selection(ctx), token))
+            await spin(lambda: service.active == 1)
+            await ctx.clock.drain()
+            assert not conn.pending
+            token.cancel()
+            await ctx.clock.drain()
+        await spin(job.done)
+        assert (await job).finish == "cancelled"
+        assert not conn.dead and not srv.counter and not conn.pending
+    finally:
+        await p.stop()
+
+
+@pytest.mark.parametrize(
+    "signal",
+    [
+        "before",
+        "equal",
+        "over",
+        "early_token",
+        "token",
+        "caller",
+        "after",
+        "disconnect",
+        "disconnect_token",
+        "early_exit",
+    ],
+)
+async def test_return_with_active_neighbour(tmp_path, monkeypatch, signal):
+    from datetime import timedelta
+
+    ctx = await context(tmp_path, sessions=True)
+    p = await boot(ctx)
+    service = p.backend.resident
+    conn = service.connection
+    srv = ctx.subprocess.servers[0]
+    srv.mode = "hold"
+    req = await selection(ctx)
+    other = req.model_copy(
+        update={
+            "session": req.session.model_copy(update={"key": "neighbour"}),
+            "budget": req.budget.model_copy(
+                update={"deadline": req.budget.deadline + timedelta(seconds=10)}
+            ),
+        }
+    )
+    peer = asyncio.create_task(generate(p, other))
+    token = CancelToken()
+    points = []
+    invoke = p.backend.invoke
+
+    def before_return():
+        points.append((job.done(), set(conn.turns)))
+        if signal in ("token", "early_token", "disconnect_token"):
+            token.cancel()
+        if signal == "caller":
+            job.cancel()
+        offset = {"before": -1, "equal": 0, "over": 1}.get(signal)
+        if offset is not None:
+            ctx.clock.set(req.budget.deadline + timedelta(microseconds=offset))
+        if signal.startswith("disconnect"):
+            srv.out.put_nowait(None)
+        else:
+            srv.complete("t1", SELECTED)
+
+    async def mark_completion(*args, **kwargs):
+        answer = await invoke(*args, **kwargs)
+        if answer.finish == "stop":
+            loop = asyncio.get_running_loop()
+
+            # Signal at completion, or one turn later during the final join.
+            def finished(_):
+                if signal == "early_token":
+                    before_return()
+                else:
+                    loop.call_soon(before_return)
+
+            asyncio.current_task().add_done_callback(finished)
+        return answer
+
+    try:
+        await spin(lambda: "t1" in conn.turns and conn.turns["t1"].started)
+        with monkeypatch.context() as patch:
+            patch.setattr(p.backend, "invoke", mark_completion)
+            job = asyncio.create_task(generate(p, req, token))
+            await spin(lambda: "t2" in conn.turns and conn.turns["t2"].started)
+            srv.complete("t2", SELECTED)
+            if signal == "early_exit":
+                srv.out.put_nowait(None)
+            await spin(job.done)
+            if signal == "caller":
+                with pytest.raises(asyncio.CancelledError):
+                    await job
+            else:
+                turn = await job
+                if signal == "after":
+                    token.cancel()
+                    ctx.clock.set(req.budget.deadline)
+        if signal == "early_exit":
+            assert not points and turn.error.code == "unavailable"
+        else:
+            assert points == [(False, {"t1"})]
+            if signal != "caller":
+                expected = {
+                    "token": "cancelled",
+                    "disconnect_token": "cancelled",
+                    "early_token": "cancelled",
+                    "equal": "deadline",
+                    "over": "deadline",
+                }.get(signal, "stop")
+                assert turn.finish == expected
+                assert turn.quota and turn.quota.windows[0].remaining_ratio == 0.79
+                assert list(turn.reply_images) == ([8] if expected == "stop" else [])
+                assert (
+                    turn.usage.input_tokens,
+                    turn.usage.output_tokens,
+                    turn.usage.cached_input_tokens,
+                    turn.usage.cache_write_input_tokens,
+                ) == (21, 2, 9, 5)
+        result = await peer
+        if signal.startswith("disconnect") or signal == "early_exit":
+            assert result.error.code == "unavailable" and conn.dead
+            await spin(service.ready.is_set)
+            assert service.connection is not conn and not await service.connection.loaded()
+        else:
+            assert result.finish == "stop"
+        keep = signal in ("before", "after")
+        ctx.subprocess.servers[-1].mode = "select"
+        assert (await generate(p, await selection(ctx))).finish == "stop"
+        assert (logged(ctx)["session"] == "continued") == keep
+        if not conn.dead:
+            assert ("t2" in await conn.loaded()) == keep
+            assert srv.deleted.count("t2") == int(not keep)
+    finally:
+        if not peer.done():
+            peer.cancel()
+        await asyncio.gather(peer, return_exceptions=True)
+        await p.stop()
+
+
+@pytest.mark.parametrize("network", [False, True])
+async def test_empty_completion_during_delete_failure(tmp_path, network):
+    ctx = await context(tmp_path)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    srv.mode = "hold"
+    service = p.backend.resident
+    try:
+        job = asyncio.create_task(generate(p, await selection(ctx)))
+        await spin(srv.started.is_set)
+        srv.mode = "no_delete"
+        if network:
+            srv.notify("t1", "error", error=dict(message=ERRORS["transient"]))
+        srv.notify(
+            "t1", "turn/completed", turn=dict(id=srv.history["t1"][-1]["id"], status="completed")
+        )
+        await spin(lambda: bool(srv.deleted))
+        await ctx.clock.drain()
+        await ctx.clock.advance_and_drain(5)
+        result = await job
+        assert result.error.code == ("unavailable" if network else "invalid_response")
+        assert not result.reply_images and service.reason == "protocol_error"
+        await spin(service.ready.is_set)
+        assert srv.closed and not await service.connection.loaded()
+    finally:
+        await p.stop()
