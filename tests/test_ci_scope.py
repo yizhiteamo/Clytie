@@ -181,8 +181,7 @@ def test_workflow_keeps_required_names_and_gates_only_post_scan_steps():
     jobs = ci["jobs"]
     for platform in ("windows", "ubuntu"):
         assert jobs[platform]["name"] == f"offline ({platform}-latest, Python 3.10)"
-    assert jobs["ubuntu"]["runs-on"] == "ubuntu-latest"
-    assert jobs["ubuntu"]["if"] == "${{ !cancelled() }}"
+        assert jobs[platform]["runs-on"] == "ubuntu-latest"
     scope = jobs["scope"]
     assert scope["outputs"]["scope"] == "${{ steps.scope.outputs.scope }}"
     checkout, python, classify = scope["steps"]
@@ -193,7 +192,7 @@ def test_workflow_keeps_required_names_and_gates_only_post_scan_steps():
     assert "--github" in classify["run"]
     assert '[[ "$result" == "docs" || "$result" == "specs" ]]' in classify["run"]
 
-    steps = jobs["ubuntu"]["steps"]
+    steps = jobs["ubuntu_1"]["steps"]
     assert steps == jobs["windows_1"]["steps"]
     assert "needs.scope.result != 'success'" in steps[0]["if"]
     assert steps[1:3] == [checkout, python]
@@ -217,27 +216,28 @@ def test_workflow_keeps_required_names_and_gates_only_post_scan_steps():
     assert all(s["if"] == "needs.scope.outputs.scope == 'full'" for s in steps[6:])
 
 
-def test_windows_shards_have_unique_receipts_and_keep_full_suite_protections():
+@pytest.mark.parametrize(("platform", "count"), [("ubuntu", 2), ("windows", 3)])
+def test_shards_have_unique_receipts_and_keep_full_suite_protections(platform, count):
     ci = workflow()
     jobs = ci["jobs"]
-    primary = jobs["ubuntu"]["steps"]
+    primary = jobs[f"{platform}_1"]["steps"]
     offline = next(s for s in primary if s.get("id") == "offline_tests")
     assert "pytest -n auto --dist loadgroup" in offline["run"]
     assert "--durations=25" in offline["run"].split()
-    assert (
-        "runner.os == 'Windows' && format('-p tests.ci_shards --ci-shard={0}', env.SHARD) || ''"
-        in offline["run"]
-    )
+    assert "-p tests.ci_shards --ci-shard=${{ env.SHARD }}" in offline["run"]
+    assert "--ci-shard-count=${{ runner.os == 'Windows' && 3 || 2 }}" in offline["run"]
     assert offline["timeout-minutes"] == "${{ runner.os == 'Windows' && 60 || 45 }}"
     assert "github.job" in offline["env"]["CLYTIE_BENCHMARK_RUNNER_ID"]
     assert ci["env"]["PYTEST_ADDOPTS"] == "-p no:faulthandler --max-worker-restart=0"
-    assert jobs["ubuntu"]["needs"] == "scope"
-    for i in (1, 2, 3):
-        shard = jobs[f"windows_{i}"]
-        assert shard["runs-on"] == "windows-latest"
+    for i in range(1, count + 1):
+        shard = jobs[f"{platform}_{i}"]
+        assert shard["runs-on"] == f"{platform}-latest"
         assert shard["needs"] == "scope"
         assert shard["env"]["SHARD"] == str(i)
-        assert shard["outputs"]["plan"] == "${{ steps.offline_tests.outputs.plan_" + str(i) + " }}"
+        assert (
+            shard["outputs"]["plan"]
+            == "${{ steps.offline_tests.outputs.plan_" + f"{i}_of_{count}" + " }}"
+        )
         if i == 1:
             assert "if" not in shard
         else:
@@ -245,40 +245,42 @@ def test_windows_shards_have_unique_receipts_and_keep_full_suite_protections():
             assert shard["steps"] == [*primary[1:4], offline]
 
 
-def test_windows_gate_rejects_missing_failed_and_disagreeing_shards(monkeypatch):
-    gate = workflow()["jobs"]["windows"]
+@pytest.mark.parametrize(("platform", "count"), [("ubuntu", 2), ("windows", 3)])
+def test_gate_rejects_missing_failed_and_disagreeing_shards(monkeypatch, platform, count):
+    gate = workflow()["jobs"][platform]
     assert gate["if"] == "always()"
-    assert gate["needs"] == ["scope", "windows_1", "windows_2", "windows_3"]
+    assert gate["needs"] == ["scope", *(f"{platform}_{i}" for i in range(1, count + 1))]
     (step,) = gate["steps"]
     assert step["shell"] == "python"
     assert step["env"]["RESULTS"] == "${{ toJSON(needs) }}"
+    monkeypatch.setenv("GITHUB_JOB", platform)
 
     def check(scope, results, plans, scope_result="success"):
         needs = {"scope": {"result": scope_result, "outputs": {"scope": scope}}}
         for i, (result, plan) in enumerate(zip(results, plans, strict=True), 1):
-            needs[f"windows_{i}"] = {"result": result, "outputs": {"plan": plan} if plan else {}}
+            needs[f"{platform}_{i}"] = {"result": result, "outputs": {"plan": plan} if plan else {}}
         monkeypatch.setenv("RESULTS", json.dumps(needs))
         exec(step["run"], {})
 
-    passed = ["success"] * 3
-    plans = ["same"] * 3
-    quick = ["success", "skipped", "skipped"]
+    passed = ["success"] * count
+    plans = ["same"] * count
+    quick = ["success"] + ["skipped"] * (count - 1)
     check("full", passed, plans)
     for scope in ("docs", "specs"):
-        check(scope, quick, [None] * 3)
+        check(scope, quick, [None] * count)
         with pytest.raises(SystemExit):
             check(scope, ["failure", *quick[1:]], plans)
         with pytest.raises(SystemExit):
             check(scope, passed, plans)
-    for i in range(3):
+    for i in range(count):
         for invalid in ("cancelled", "skipped", "failure"):
             with pytest.raises(SystemExit):
-                check("full", [invalid if j == i else "success" for j in range(3)], plans)
+                check("full", [invalid if j == i else "success" for j in range(count)], plans)
         for invalid in (None, "different"):
             with pytest.raises(SystemExit):
-                check("full", passed, [invalid if j == i else "same" for j in range(3)])
+                check("full", passed, [invalid if j == i else "same" for j in range(count)])
     with pytest.raises(SystemExit):
-        check("full", passed, [None] * 3)
+        check("full", passed, [None] * count)
     with pytest.raises(SystemExit):
         check("unknown", passed, plans)
     with pytest.raises(SystemExit):

@@ -38,11 +38,13 @@ jobs:
           fi
           echo "scope=$scope" >> "$GITHUB_OUTPUT"
 
-  ubuntu:
-    name: offline (ubuntu-latest, Python 3.10)
+  ubuntu_1:
     needs: scope
-    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    env:
+      SHARD: "1"
+    outputs:
+      plan: ${{ steps.offline_tests.outputs.plan_1_of_2 }}
     steps: &primary
       - name: Require a valid scope
         if: needs.scope.result != 'success' || !contains(fromJSON('["docs","specs","full"]'), needs.scope.outputs.scope)
@@ -87,7 +89,8 @@ jobs:
           CLYTIE_BENCHMARK_RUNNER_ID: ${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
         run: >-
           uv run --no-sync python -m pytest -n auto --dist loadgroup -v --durations=25
-          ${{ runner.os == 'Windows' && format('-p tests.ci_shards --ci-shard={0}', env.SHARD) || '' }}
+          -p tests.ci_shards --ci-shard=${{ env.SHARD }}
+          --ci-shard-count=${{ runner.os == 'Windows' && 3 || 2 }}
       - name: Validate fictional home
         if: needs.scope.outputs.scope == 'full'
         run: uv run --no-sync python -m clytie status --home examples/home --json
@@ -95,13 +98,27 @@ jobs:
         if: needs.scope.outputs.scope == 'full'
         run: uv build --no-sources --no-build-isolation
 
+  ubuntu_2:
+    needs: scope
+    if: needs.scope.outputs.scope == 'full'
+    runs-on: ubuntu-latest
+    env:
+      SHARD: "2"
+    outputs:
+      plan: ${{ steps.offline_tests.outputs.plan_2_of_2 }}
+    steps: &extra
+      - *checkout
+      - *python
+      - *install
+      - *offline_tests
+
   windows_1:
     needs: scope
     runs-on: windows-latest
     env:
       SHARD: "1"
     outputs:
-      plan: ${{ steps.offline_tests.outputs.plan_1 }}
+      plan: ${{ steps.offline_tests.outputs.plan_1_of_3 }}
     steps: *primary
 
   windows_2:
@@ -111,12 +128,8 @@ jobs:
     env:
       SHARD: "2"
     outputs:
-      plan: ${{ steps.offline_tests.outputs.plan_2 }}
-    steps: &extra
-      - *checkout
-      - *python
-      - *install
-      - *offline_tests
+      plan: ${{ steps.offline_tests.outputs.plan_2_of_3 }}
+    steps: *extra
 
   windows_3:
     needs: scope
@@ -125,16 +138,16 @@ jobs:
     env:
       SHARD: "3"
     outputs:
-      plan: ${{ steps.offline_tests.outputs.plan_3 }}
+      plan: ${{ steps.offline_tests.outputs.plan_3_of_3 }}
     steps: *extra
 
-  windows:
-    name: offline (windows-latest, Python 3.10)
-    needs: [scope, windows_1, windows_2, windows_3]
+  ubuntu:
+    name: offline (ubuntu-latest, Python 3.10)
+    needs: [scope, ubuntu_1, ubuntu_2]
     if: always()
     runs-on: ubuntu-latest
-    steps:
-      - name: Verify Windows results and common test plan
+    steps: &verify
+      - name: Verify shard results and common test plan
         shell: python
         env:
           RESULTS: ${{ toJSON(needs) }}
@@ -144,11 +157,21 @@ jobs:
           scope = jobs["scope"]["outputs"].get("scope")
           if jobs["scope"]["result"] != "success" or scope not in ("docs", "specs", "full"):
               raise SystemExit("Missing or invalid CI scope")
-          shards = [jobs[f"windows_{i}"] for i in (1, 2, 3)]
-          expected = ["success"] * 3 if scope == "full" else ["success", "skipped", "skipped"]
+          platform = os.environ["GITHUB_JOB"]
+          count = {"ubuntu": 2, "windows": 3}[platform]
+          shards = [jobs[f"{platform}_{i}"] for i in range(1, count + 1)]
+          extra = "success" if scope == "full" else "skipped"
+          expected = ["success"] + [extra] * (count - 1)
           if [job["result"] for job in shards] != expected:
-              raise SystemExit("Unexpected Windows job results")
+              raise SystemExit(f"Unexpected {platform} job results")
           if scope == "full":
               plans = [job["outputs"].get("plan") for job in shards]
               if not plans[0] or len(set(plans)) != 1:
-                  raise SystemExit("Missing or inconsistent Windows test plans")
+                  raise SystemExit(f"Missing or inconsistent {platform} test plans")
+
+  windows:
+    name: offline (windows-latest, Python 3.10)
+    needs: [scope, windows_1, windows_2, windows_3]
+    if: always()
+    runs-on: ubuntu-latest
+    steps: *verify
