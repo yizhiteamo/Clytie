@@ -141,6 +141,18 @@ jobs:
       plan: ${{ steps.offline_tests.outputs.plan_3_of_3 }}
     steps: *extra
 
+  # Measurement only. Keep the required Windows checks on their original jobs.
+  windows_3_trial:
+    needs: scope
+    if: needs.scope.outputs.scope == 'full'
+    runs-on: windows-latest
+    env:
+      SHARD: "3"
+      PYTEST_ADDOPTS: -p no:faulthandler --max-worker-restart=0 --maxprocesses=3
+    outputs:
+      plan: ${{ steps.offline_tests.outputs.plan_3_of_3 }}
+    steps: *extra
+
   ubuntu:
     name: offline (ubuntu-latest, Python 3.10)
     needs: [scope, ubuntu_1, ubuntu_2]
