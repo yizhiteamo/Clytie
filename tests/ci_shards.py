@@ -1,4 +1,4 @@
-"""Opt-in Windows CI sharding. Each xdist worker sees the full checkout."""
+"""Opt-in CI sharding. Each xdist worker sees the full checkout."""
 
 import hashlib
 import json
@@ -7,11 +7,11 @@ from collections import defaultdict
 
 import pytest
 
-# The first runner also handles the checks, smoke tests and distribution build.
-FIRST_SHARD_RESERVE = 450
+# Windows reserves capacity for the checks, smoke tests and distribution build.
+WINDOWS_FIRST_SHARD_RESERVE = 450
 
 
-def allocate(rows):
+def allocate(rows, count=3):
     """Keep whole files and every connected set of load groups on one runner."""
     files = defaultdict(list)
     groups = {}
@@ -37,8 +37,10 @@ def allocate(rows):
     blocks = defaultdict(list)
     for path, keys in files.items():
         blocks[root(path)].extend(keys)
-    parts = [[], [], []]
-    loads = [min(FIRST_SHARD_RESERVE, len(seen) // 4), 0, 0]
+    parts = [[] for _ in range(count)]
+    loads = [0] * count
+    if count == 3:
+        loads[0] = min(WINDOWS_FIRST_SHARD_RESERVE, len(seen) // 4)
     for block in sorted(blocks.values(), key=lambda keys: (-len(keys), min(keys))):
         index = loads.index(min(loads))
         parts[index].extend(block)
@@ -61,19 +63,24 @@ def verified_plan(receipts, executed):
 
 def pytest_addoption(parser):
     parser.addoption("--ci-shard", type=int, choices=(1, 2, 3), required=True)
+    parser.addoption("--ci-shard-count", type=int, choices=(2, 3), required=True)
 
 
 def pytest_configure(config):
     shard = config.getoption("--ci-shard")
+    count = config.getoption("--ci-shard-count")
+    if shard > count:
+        raise pytest.UsageError("--ci-shard exceeds --ci-shard-count")
     if hasattr(config, "workerinput"):
-        config.pluginmanager.register(SelectShard(shard))
+        config.pluginmanager.register(SelectShard(shard, count))
     else:
-        config.pluginmanager.register(CheckShard(shard))
+        config.pluginmanager.register(CheckShard(shard, count))
 
 
 class SelectShard:
-    def __init__(self, shard):
+    def __init__(self, shard, count):
         self.shard = shard
+        self.count = count
 
     # Include the loadgroup suffix added by xdist in the IDs checked by the controller.
     @pytest.hookimpl(trylast=True)
@@ -82,7 +89,7 @@ class SelectShard:
             for mark in item.iter_markers("xdist_group"):
                 yield str(mark.args[0] if mark.args else mark.kwargs.get("name", "default"))
 
-        plan = allocate((item.nodeid, groups(item)) for item in items)
+        plan = allocate(((item.nodeid, groups(item)) for item in items), self.count)
         selection = plan[self.shard - 1]
         config.workeroutput["ci_receipt"] = (digest(plan), digest(selection))
         keep = set(selection)
@@ -91,8 +98,9 @@ class SelectShard:
 
 
 class CheckShard:
-    def __init__(self, shard):
+    def __init__(self, shard, count):
         self.shard = shard
+        self.count = count
         self.receipts = []
         self.executed = []
 
@@ -116,4 +124,4 @@ class CheckShard:
         terminal.write_line(f"CI shard {self.shard}: {len(self.executed)} tests, plan {plan}")
         if output := os.environ.get("GITHUB_OUTPUT"):
             with open(output, "a", encoding="utf-8") as stream:
-                print(f"plan_{self.shard}={plan}", file=stream)
+                print(f"plan_{self.shard}_of_{self.count}={plan}", file=stream)
