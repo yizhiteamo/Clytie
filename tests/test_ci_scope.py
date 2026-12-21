@@ -216,8 +216,12 @@ def test_workflow_keeps_required_names_and_gates_only_post_scan_steps():
     assert all(s["if"] == "needs.scope.outputs.scope == 'full'" for s in steps[6:])
 
 
-@pytest.mark.parametrize(("platform", "count"), [("ubuntu", 2), ("windows", 3)])
-def test_shards_have_unique_receipts_and_keep_full_suite_protections(platform, count):
+def test_shards_have_unique_receipts_and_keep_full_suite_protections():
+    for platform, count in (("ubuntu", 2), ("windows", 3)):
+        _check_shard_steps(platform, count)
+
+
+def _check_shard_steps(platform, count):
     ci = workflow()
     jobs = ci["jobs"]
     primary = jobs[f"{platform}_1"]["steps"]
@@ -245,8 +249,13 @@ def test_shards_have_unique_receipts_and_keep_full_suite_protections(platform, c
             assert shard["steps"] == [*primary[1:4], offline]
 
 
-@pytest.mark.parametrize(("platform", "count"), [("ubuntu", 2), ("windows", 3)])
-def test_gate_rejects_missing_failed_and_disagreeing_shards(monkeypatch, platform, count):
+def test_gate_rejects_missing_failed_and_disagreeing_shards(monkeypatch):
+    for platform, count in (("ubuntu", 2), ("windows", 3)):
+        with monkeypatch.context() as env:
+            _check_gate(env, platform, count)
+
+
+def _check_gate(monkeypatch, platform, count):
     gate = workflow()["jobs"][platform]
     assert gate["if"] == "always()"
     assert gate["needs"] == ["scope", *(f"{platform}_{i}" for i in range(1, count + 1))]

@@ -11,8 +11,7 @@ from .ci_shards import allocate, digest, verified_plan
 from .process_timeouts import PROCESS_WAIT_TIMEOUT
 
 
-@pytest.mark.parametrize("count", [2, 3])
-def test_files_and_transitive_groups_are_indivisible(count):
+def test_files_and_transitive_groups_are_indivisible():
     rows = [
         ("a::first", ("ports",)),
         ("a::second", ()),
@@ -23,12 +22,13 @@ def test_files_and_transitive_groups_are_indivisible(count):
         ("e::first", ()),
         ("f::first", ()),
     ]
-    plan = allocate(rows, count)
-    assert len(plan) == count
-    assert plan == allocate(reversed(rows), count)
-    assert sorted(key for part in plan for key in part) == sorted(key for key, _ in rows)
-    assert all(plan)
-    assert any(set(key for key, _ in rows[:5]) <= set(part) for part in plan)
+    for count in (2, 3):
+        plan = allocate(rows, count)
+        assert len(plan) == count
+        assert plan == allocate(reversed(rows), count)
+        assert sorted(key for part in plan for key in part) == sorted(key for key, _ in rows)
+        assert all(plan)
+        assert any(set(key for key, _ in rows[:5]) <= set(part) for part in plan)
 
 
 def test_only_windows_reserves_capacity_for_smokes_and_checks():
@@ -39,12 +39,12 @@ def test_only_windows_reserves_capacity_for_smokes_and_checks():
     assert [len(part) for part in allocate(rows, 2)] == [3000, 3000]
 
 
-@pytest.mark.parametrize("count", [2, 3])
-def test_empty_shards_and_duplicate_ids_fail_closed(count):
-    with pytest.raises(pytest.UsageError, match="empty"):
-        allocate([("a::first", ())], count)
-    with pytest.raises(pytest.UsageError, match="duplicate"):
-        allocate([(f"{name}::first", ()) for name in "abca"], count)
+def test_empty_shards_and_duplicate_ids_fail_closed():
+    for count in (2, 3):
+        with pytest.raises(pytest.UsageError, match="empty"):
+            allocate([("a::first", ())], count)
+        with pytest.raises(pytest.UsageError, match="duplicate"):
+            allocate([(f"{name}::first", ()) for name in "abca"], count)
 
 
 def test_workers_must_agree_and_every_selected_test_must_run_once():
@@ -58,8 +58,14 @@ def test_workers_must_agree_and_every_selected_test_must_run_once():
         assert not verified_plan([receipt], invalid)
 
 
-@pytest.mark.parametrize("count", [2, 3])
-def test_xdist_shards_cover_the_suite_exactly_once(tmp_path, count):
+def test_xdist_shards_cover_the_suite_exactly_once(tmp_path):
+    for count in (2, 3):
+        suite = tmp_path / f"suite_{count}"
+        suite.mkdir()
+        _check_xdist_shards(suite, count)
+
+
+def _check_xdist_shards(tmp_path, count):
     root = Path(__file__).resolve().parents[1]
     for i in range(6):
         (tmp_path / f"test_file_{i}.py").write_text(
