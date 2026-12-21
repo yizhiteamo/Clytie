@@ -168,7 +168,7 @@ def reject_constant(value):
     raise ValueError("not JSON")
 
 
-def decode(result, profile, names=None, *, stats=None, failure=None):
+def decode(result, profile, names=None, *, stats=None, failure=None, report=None):
     try:
         if profile["output"] == "text":
             if code := failure or error_code(result, profile, []):
@@ -179,6 +179,7 @@ def decode(result, profile, names=None, *, stats=None, failure=None):
             profile,
             stats if stats is not None else {},
             selecting=getattr(names, "selecting", False),
+            report=report,
             failure=failure,
             convert=lambda text, usage: answer(text, usage, names),
         )

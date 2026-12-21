@@ -6,7 +6,7 @@ import secrets
 from clytie.sdk import PluginUnavailable
 
 from .app_server import Connection, Rejection, Turn, bounded, valid_path
-from .events import parse_events
+from .events import collect_events, parse_events
 from .protocol import decode, schema
 from .quota import snapshot
 from .runner import CheckFailed
@@ -195,7 +195,7 @@ class Resident:
         stats.update(mode="resident", item_types=[], startup_warnings=0)
         conn = await self.acquire(wait)
         rules = profile or self.profile
-        seeded = None
+        seeded = turn = fault = None
         try:
             if isolation:
                 bait = (secrets.token_hex(24),)
@@ -239,14 +239,18 @@ class Resident:
             )
         except CheckFailed as exc:
             fault = exc.backend_failure or str(exc)
-            if fault in ("tool_activity", "unexpected_error_item"):
-                conn.fail(fault)
             raise
         except (KeyError, AttributeError, TypeError, ValueError, Rejection):
             conn.fail("protocol_error")
             raise CheckFailed("unavailable") from None
         finally:
             try:
+                # Discard can be cancelled after the turn has already been
+                # classified. Apply its health decision to the original service.
+                if turn and turn.backend_failure:
+                    fault = turn.backend_failure
+                if fault in ("tool_activity", "unexpected_error_item"):
+                    conn.fail(fault)
                 if seeded:
                     await self.drop(conn, seeded)
             finally:
@@ -271,6 +275,7 @@ class Resident:
         isolation=False,
     ):
         stats = turn.stats
+        report = None
         try:
             await self.run(
                 conn,
@@ -289,6 +294,13 @@ class Resident:
         except CheckFailed:
             if not turn.failure:
                 raise
+        finally:
+            # run has retired the turn, including any events received during
+            # interrupt or temporary deletion. Cancellation still needs health
+            # classification, but must not decode or publish an answer.
+            if turn.selecting and not turn.conflicting_start and rules["output"] == "jsonl":
+                report = collect_events(turn.events, rules, stats, selecting=True)
+                turn.backend_failure = report.reported
 
         # Cleanup and a peer's failure can both wake the turn. Only actual
         # terminal output can prove a schema error; a refusal needs no final.
@@ -296,7 +308,7 @@ class Resident:
         if turn.conflicting_start:
             raise CheckFailed(failure or "unavailable")
         if turn.refused:
-            raise CheckFailed("invalid_response")
+            raise CheckFailed("invalid_response", backend_failure=failure or turn.backend_failure)
         if failure and not (turn.selecting and turn.completed):
             raise CheckFailed(failure)
         result = turn.result()
@@ -306,7 +318,7 @@ class Resident:
                 raise CheckFailed("session_leaked" if isolation else "bait_leaked")
             parse_events(result, rules, stats, bait=True)
             return None
-        return decode(result, rules, names, stats=stats, failure=failure)
+        return decode(result, rules, names, stats=stats, failure=failure, report=report)
 
     async def thread(self, conn, model, instructions):
         issued = asyncio.Event()

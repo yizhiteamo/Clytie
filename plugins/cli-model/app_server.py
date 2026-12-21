@@ -77,6 +77,7 @@ class Turn:
         self.stats = stats
         self.bait = bait
         self.events = []
+        self.backend_failure = None
         self.usage = {}
         self.id = None
         self.previous = previous
@@ -135,6 +136,7 @@ class Turn:
         elif self.selecting and isinstance(params.get("turn"), dict) and "id" in params["turn"]:
             tid = params["turn"]["id"]
             self.check_id(tid)
+        blocked = False
         if self.selecting and method in (
             "turn/completed",
             "error",
@@ -144,7 +146,8 @@ class Turn:
         ):
             # Preserve a structured refusal before normalization drops the
             # error code. Never classify it by matching user or model text.
-            if refusal(params) or refusal(params.get("turn")) or refusal(params.get("item")):
+            blocked = refusal(params) or refusal(params.get("turn")) or refusal(params.get("item"))
+            if blocked:
                 if self.previous and not self.id and tid is not None:
                     self.early_refusal = True
                 else:
@@ -198,6 +201,9 @@ class Turn:
                 and (self.started or item.get("message") not in codex.STARTUP_WARNINGS)
             ):
                 raise CheckFailed("unexpected_error_item")
+            # An error carrying this frame's refusal is not a second, independent fault.
+            if blocked and kind == "error":
+                item = {**item, "refusal": True}
             self.emit(method.replace("/", "."), item={**item, "type": kind})
         elif method == "error":
             self.emit("error", message=message(params.get("error")) or "failed")

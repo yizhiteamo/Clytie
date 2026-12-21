@@ -1921,6 +1921,190 @@ async def test_selection_across_errors(tmp_path, retain, case, code, reason):
         await p.stop()
 
 
+@pytest.mark.parametrize("after_start", [False, True])
+async def test_selection_warning_with_refusal(tmp_path, monkeypatch, after_start):
+    ctx = await context(tmp_path, sessions=False)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    srv.mode = "hold"
+    conn = p.backend.resident.connection
+    notify = srv.notify
+
+    def with_warning(key, method, **params):
+        if method != "turn/started":
+            return notify(key, method, **params)
+        warning = next(iter(codex.STARTUP_WARNINGS))
+        if not after_start:
+            notify(key, "configWarning", message=warning)
+        notify(key, method, **params)
+        if after_start:
+            notify(key, "configWarning", message=warning)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(srv, "notify", with_warning)
+            job = asyncio.create_task(generate(p, await selection(ctx)))
+            await spin(lambda: "t1" in conn.turns and conn.turns["t1"].started)
+            srv.notify("t1", "item/completed", item=dict(type="refusal"))
+            srv.complete("t1", SELECTED)
+            assert (await job).error.code == "invalid_response"
+            assert logged(ctx)["startup_warnings"] == int(not after_start)
+        await check_next_selection(ctx, p, conn, after_start)
+    finally:
+        await p.stop()
+
+
+@pytest.mark.parametrize("retain", [False, True])
+@pytest.mark.parametrize(
+    "items,finish,rebuild",
+    [
+        ("refusal", "completed", False),
+        ("blocked", "completed", False),
+        ("blocked_frame", "completed", False),
+        ("blocked error", "completed", True),
+        ("error refusal", "completed", True),
+        ("refusal error", "completed", True),
+        ("error", "filtered", True),
+        ("error refusal", "network", False),
+    ],
+)
+async def test_refusal_and_connection_health(tmp_path, retain, items, finish, rebuild):
+    ctx = await context(tmp_path, sessions=retain)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    srv.mode = "hold"
+    service = p.backend.resident
+    conn = service.connection
+    try:
+        job = asyncio.create_task(generate(p, await selection(ctx)))
+        await spin(lambda: "t1" in conn.turns and conn.turns["t1"].started)
+        tid = conn.turns["t1"].id
+        for kind in items.split():
+            item = dict(type=kind, message="fixture")
+            if kind == "blocked":
+                item.update(type="error", code="content_filter")
+            if kind == "blocked_frame":
+                srv.notify(
+                    "t1",
+                    "item/completed",
+                    turnId=tid,
+                    code="content_filter",
+                    item=dict(type="error"),
+                )
+            else:
+                srv.notify("t1", "item/completed", turnId=tid, item=item)
+        if finish == "completed":
+            srv.complete("t1", SELECTED)
+        else:
+            error = (
+                dict(code="content_filter", message="fixture")
+                if finish == "filtered"
+                else dict(message=ERRORS["transient"])
+            )
+            srv.notify("t1", "turn/completed", turn=dict(id=tid, status="failed", error=error))
+        result = await job
+        assert result.error.code == "invalid_response" and not result.reply_images
+        await check_next_selection(ctx, p, conn, rebuild)
+    finally:
+        await p.stop()
+
+
+async def check_next_selection(ctx, p, old, rebuild):
+    service = p.backend.resident
+    await spin(service.ready.is_set)
+    servers = ctx.subprocess.servers
+    assert not service.active and not old.turns and not old.pending and not old.deleting
+    assert not service.connection.sessions.slots and not await service.connection.loaded()
+    assert not service.pending_cleanup
+    assert (service.connection is not old) == old.dead == servers[0].closed == rebuild
+    assert service.reason == ("unexpected_error_item" if rebuild else None)
+    assert [len(s.turns) for s in servers] == ([1, 0] if rebuild else [1])
+    servers[-1].mode = "select"
+    assert (await generate(p, await selection(ctx))).reply_images == (8,)
+    assert [len(s.turns) for s in servers] == ([1, 1] if rebuild else [2])
+
+
+@pytest.mark.parametrize("signal", ["cancelled", "deadline", "caller"])
+@pytest.mark.parametrize(
+    "retain,phase,rebuild",
+    [
+        (False, "active", True),
+        (True, "active", True),
+        (True, "discard", True),
+        (False, "late_item", True),
+        (False, "late_rule", False),
+        (False, "refusal", False),
+    ],
+)
+async def test_cancel_preserves_connection_health(tmp_path, retain, phase, signal, rebuild):
+    from datetime import timedelta
+
+    ctx = await context(tmp_path, sessions=retain)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    srv.mode = "hold"
+    conn = p.backend.resident.connection
+    try:
+        req = await selection(ctx)
+        deadline = ctx.clock.now() + timedelta(seconds=1)
+        req = req.model_copy(
+            update={"budget": req.budget.model_copy(update={"deadline": deadline})}
+        )
+        token = CancelToken()
+        job = asyncio.create_task(generate(p, req, token))
+        await spin(lambda: "t1" in conn.turns and conn.turns["t1"].started)
+        turn = conn.turns["t1"]
+
+        def notify_error():
+            srv.notify(
+                "t1", "item/completed", turnId=turn.id, item=dict(type="error", message="fixture")
+            )
+
+        if phase == "refusal":
+            srv.notify("t1", "item/completed", turnId=turn.id, item=dict(type="refusal"))
+        elif phase != "late_item":
+            notify_error()
+        if phase == "active":
+            await spin(lambda: any(e.get("item", {}).get("type") == "error" for e in turn.events))
+            assert not turn.done.is_set()
+        else:
+            srv.mode = "no_delete"
+            srv.complete("t1", SELECTED.replace("[8]", "[8,9]"))
+            await spin(lambda: "t1" in conn.deleting and srv.deleted == ["t1"])
+            assert turn.done.is_set() and not job.done()
+            if phase in ("late_item", "late_rule"):
+                count = len(turn.events)
+                if phase == "late_item":
+                    notify_error()
+                else:
+                    srv.notify(
+                        "t1", "error", turnId=turn.id, error=dict(message=ERRORS["transient"])
+                    )
+                await spin(lambda: len(turn.events) > count)
+        if signal == "cancelled":
+            token.cancel()
+        elif signal == "deadline":
+            ctx.clock.set(deadline)
+        else:
+            job.cancel()
+        if phase != "active":
+            await ctx.clock.drain()
+            assert not job.done()
+            srv.notify("t1", "thread/deleted")
+        await spin(job.done)
+        if signal == "caller":
+            with pytest.raises(asyncio.CancelledError):
+                await job
+        else:
+            result = await job
+            assert result.finish == signal and not result.reply_images
+        assert srv.interrupted.is_set() == (phase == "active")
+        assert srv.deleted == ["t1"]
+        await check_next_selection(ctx, p, conn, rebuild)
+    finally:
+        await p.stop()
+
+
 @pytest.mark.parametrize(
     "sequence,expected",
     [
@@ -1947,7 +2131,20 @@ async def test_selection_across_errors(tmp_path, retain, case, code, reason):
         ("pick8 complete docker", "unavailable"),
         ("docker", "unavailable"),
         ("invalid docker", "unavailable"),
-        ("network invalid complete truncated", "transient"),
+        # A closed end object, even without LF, can veto a choice but never allow success.
+        ("network invalid complete truncated", "invalid_response"),
+        ("network invalid partial truncated", "transient"),
+        ("network invalid complete trailing truncated", "invalid_response"),
+        ("network pick8 complete truncated", "transient"),
+        ("pick8 complete truncated", "invalid_response"),
+        ("network missing complete", "invalid_response"),
+        ("network null complete", "invalid_response"),
+        ("network null failed", "transient"),
+        ("network broken refusal", "invalid_response"),
+        ("network broken invalid complete", "invalid_response"),
+        ("network broken pick8 complete", "transient"),
+        ("network broken", "transient"),
+        ("network broken refusal custom", "transient"),
         ("network invalid complete custom", "transient"),
         ("pick8 complete pick3 repeat custom", 3),
     ],
@@ -1986,6 +2183,8 @@ async def test_single_selection_boundary(tmp_path, monkeypatch, sequence, expect
         )
 
     events = {
+        "missing": dict(type="item.completed", item=dict(type="agent_message")),
+        "null": dict(type="item.completed", item=dict(type="agent_message", text=None)),
         "pick8": message(8),
         "pick3": message(3),
         "invalid": message(9),
@@ -1998,10 +2197,16 @@ async def test_single_selection_boundary(tmp_path, monkeypatch, sequence, expect
     }
 
     async def launch(*args, **kwargs):
-        data = [dict(type="turn.started"), *(events[k] for k in sequence if k in events)]
+        lines = [json.dumps(dict(type="turn.started"))]
+        for k in sequence:
+            if k in events:
+                lines.append(json.dumps(events[k]))
+            elif k == "partial":
+                lines.append(json.dumps(events["complete"])[:-1])
+            elif k == "broken":
+                lines.append("{")
         return ProcessResult(
-            stdout="\n".join(map(json.dumps, data)).encode()
-            + (b"\n{" if "trailing" in sequence else b""),
+            stdout="\n".join(lines).encode() + (b"\n{" if "trailing" in sequence else b""),
             stderr=ERRORS["transient"].encode() if "stderr" in sequence else b"",
             truncated="truncated" in sequence,
             returncode=125 if "docker" in sequence else int("exit" in sequence),

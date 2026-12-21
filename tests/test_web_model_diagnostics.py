@@ -115,7 +115,7 @@ async def cli_model(stack, tmp_path, monkeypatch, backend, case):
         elif case == "transient":
             event = dict(type="error", message="stream disconnected before completion: fixture")
         events = [dict(type="turn.started"), event, dict(type="turn.completed")]
-        if case == "network_invalid":
+        if case in ("network_invalid", "network_invalid_cut"):
             events[1:2] = [
                 dict(type="error", message=cli["ERRORS"]["transient"]),
                 dict(
@@ -127,7 +127,9 @@ async def cli_model(stack, tmp_path, monkeypatch, backend, case):
                 ),
             ]
         data = "\n".join(map(json.dumps, events)).encode()
-        return ProcessResult(stdout=data, stderr=b"", returncode=0, truncated=False), None
+        return ProcessResult(
+            stdout=data, stderr=b"", returncode=0, truncated=case == "network_invalid_cut"
+        ), None
 
     monkeypatch.setattr(module, "launch", launch)
     return ctx, model, calls
@@ -138,6 +140,7 @@ async def cli_model(stack, tmp_path, monkeypatch, backend, case):
     [
         *((backend, "refusal", mode) for backend in API + CLI for mode in LOG_MODES),
         *((backend, "network_invalid", "normal") for backend in CLI),
+        ("single", "network_invalid_cut", "normal"),
         *((backend, "network", mode) for backend in API for mode in ("normal", "direct_cancel")),
         *((backend, "mixed", "direct_error") for backend in API),
         *((backend, "safety", "handler_cancel") for backend in API),
@@ -167,7 +170,7 @@ async def test_selection_result_survives_diagnostics(tmp_path, monkeypatch, mode
         monkeypatch,
         first,
         replies=dict(fallback_private=NOTICE),
-        model_outage=dict(retry_backoff_seconds=[0] if case == "network_invalid" else []),
+        model_outage=dict(retry_backoff_seconds=[0] if case.startswith("network_invalid") else []),
     )
     async with AsyncExitStack() as stack:
         stack.push_async_callback(finish, a)
@@ -213,7 +216,7 @@ async def test_selection_result_survives_diagnostics(tmp_path, monkeypatch, mode
             return ModelTurn(usage=dict(input_tokens=17, output_tokens=3), **choose(1))
 
         script.turns.append(primary)
-        if case == "network_invalid":
+        if case.startswith("network_invalid"):
             script.turns.append(primary)
         other.generate = fallback
         trace = await a.receive(event(a))
