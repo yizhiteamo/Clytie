@@ -2,6 +2,7 @@
 
 import asyncio
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -46,30 +47,24 @@ def block_stage(monkeypatch, stage, home, block):
 async def test_file_block_does_not_block_capture_callers_event_loop(tmp_path, monkeypatch, stage):
     home, clock = fictional(tmp_path)
     loop = asyncio.get_running_loop()
-    entered, release, loop_progress = threading.Event(), threading.Event(), threading.Event()
     observed = []
 
-    def block():
-        entered.set()
-        assert release.wait(5)
-
-    def observer():
-        assert entered.wait(5)
+    def probe():
+        loop_progress = threading.Event()
         loop.call_soon_threadsafe(loop_progress.set)
-        observed.append(loop_progress.wait(0.5))
-        release.set()
+        return loop_progress.wait(0.5)
+
+    def block():
+        # Start the probe only once the selected I/O operation is blocked.
+        # The independent thread can finish even if the caller runs I/O on the loop.
+        observed.append(observer.submit(probe).result(timeout=5))
 
     block_stage(monkeypatch, stage, home, block)
-    thread = threading.Thread(target=observer)
-    thread.start()
-    try:
+    with ThreadPoolExecutor(max_workers=1) as observer:
         captured = await source.capture_instance(
             home, clock, tmp_path / "stage", source_instance_id="fictional-instance", epoch="test"
         )
-    finally:
-        release.set()
-        thread.join(5)
-    assert observed == [True]
+    assert observed == [True], f"event loop progress during {stage}: {observed}"
     assert captured["manifest"]["completeness"] == "complete"
 
 
