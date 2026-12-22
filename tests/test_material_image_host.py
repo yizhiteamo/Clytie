@@ -356,7 +356,7 @@ async def test_other_calls_cannot_reuse_prepare_writes(tmp_path, outcome):
     async def execute(plan, inv, cancel):
         if outcome == "late":
             release.set()
-            await ready.wait()
+            await writer
         return page(plan, saved)
 
     reader.prepare, reader.run_tool = prepare, execute
@@ -364,6 +364,7 @@ async def test_other_calls_cannot_reuse_prepare_writes(tmp_path, outcome):
         pending = asyncio.create_task(invoke(h, call_id="source"))
         if outcome == "late":
             assert (await pending).status == "error"
+            assert not saved and not h.asset_store.snapshot().registrations
         else:
             await ready.wait()
             if outcome == "cancelled":
@@ -376,4 +377,27 @@ async def test_other_calls_cannot_reuse_prepare_writes(tmp_path, outcome):
     finally:
         release.set()
         await asyncio.gather(*(task for task in (pending, writer) if task), return_exceptions=True)
+        await h.close()
+
+
+async def test_raw_and_converted_writes_restricted_before_return(tmp_path):
+    h, reader, _ = await setup_host(tmp_path)
+    raw = []
+
+    async def execute(plan, inv, cancel):
+        for data in [image_bytes(), image_bytes("GIF"), b"invalid"]:
+            ref = await reader.ctx.asset_writer.put(data, "image/png", "work")
+            raw.append(ref)
+            with pytest.raises(KeyError):
+                await reader.ctx.assets.info(ref.asset_id)
+        return page(plan, raw)
+
+    reader.run_tool = execute
+    try:
+        result = await invoke(h)
+        assert result.status == "ok" and len(result.material.images) == 2
+        for ref in [*raw, *result.material.images]:
+            with pytest.raises(KeyError):
+                await reader.ctx.assets.read(ref.asset_id)
+    finally:
         await h.close()

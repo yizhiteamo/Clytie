@@ -4,6 +4,7 @@
 
 - 网页图片缓存默认保留 7 天，上限为十进制 2 GB。SDK 新增 AssetQuotaExceeded，资料工具可以在额度不足时保留可用文字和其他图片。
 - 模型可用 supports_image_reply 声明选图能力。请求用 ReplyImageCandidate 标明候选，最终回复用 reply_images 选择最多四张实际展示的图。
+- 工具可用 asset_use 分别声明资料和作品用途。网页资料图只在获准调用中提供读取，独立作品保留原有权限。
 - 工具可声明 web_image_source 和 supports_image_task。伴侣配置 web_image_sharing 默认关闭，按插件和工具授权，修改后重启生效。
 - web-tools 0.5.0 支持公开图片直链和搜图委托。openai-api 0.3.0 和 cli-model 0.2.0 支持文字与图片一起回复，也可以只发图。
 

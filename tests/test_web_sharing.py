@@ -20,6 +20,13 @@ def read_page(i=1, **args):
     return row
 
 
+def stored_image(agent, ref):
+    # Compare the bytes behind the actual delivery, without granting the test
+    # caller a permanent SDK read right.
+    store = agent.host.asset_store
+    return store.read_resolved(store.resolve(store.snapshot(), agent.cid, ref.asset_id))
+
+
 def choose(*numbers, text=""):
     return dict(finish="stop", reply_images=list(numbers), text=text)
 
@@ -297,6 +304,10 @@ async def test_static_normalization_and_first_frame_notice(tmp_path, monkeypatch
     try:
         await run(a)
         assert len(seen) == 2
+        for ref in photos(c):
+            for method in (reader.info, reader.read, reader.path):
+                with pytest.raises(KeyError):
+                    await method(ref.asset_id)
         assert all(not getattr(Image.open(BytesIO(data)), "is_animated", False) for data in seen)
         if animated:
             assert "第1、2张" in c.sent[0].parts[0].text
@@ -405,8 +416,7 @@ async def test_two_page_cropped_reply_and_quoted_resend(tmp_path, monkeypatch, e
         assert [x.number for x in m.requests[-1].reply_image_candidates] == [2, 3, 4]
         assert len(photos(c)) == 2, a.ledger.rows("audit")[-3:]
         original = list(photos(c))
-        reader = a.host.asset_store.bind(a.cid)
-        assert [await reader.read(ref.asset_id) for ref in original] == [picture(3), picture(2)]
+        assert [stored_image(a, ref) for ref in original] == [picture(3), picture(2)]
         assert len([i for i in c.sent if i.parts[0].type == "image"]) == 2
         receipts = [r for r in a.ledger.rows("intent") if r.get("web_image_sources")]
         assert len(receipts) == 2
@@ -715,10 +725,7 @@ async def test_four_across_pages_exhausted_rounds_and_bytes(
         assert len(m.requests[-1].reply_image_candidates) == 4
         assert [len(x.parts) for x in c.sent] == [1] + [per_group] * (4 // per_group)
         assert c.sent[0].parts[0].text == "fixture"
-        reader = a.host.asset_store.bind(a.cid)
-        assert [await reader.read(p.asset_id) for p in photos(c)] == [
-            picture(i) for i in [5, 1, 4, 2]
-        ]
+        assert [stored_image(a, p) for p in photos(c)] == [picture(i) for i in [5, 1, 4, 2]]
         assert len(m.downloads) == 6
         assert [
             src["source_offset"]
@@ -1116,8 +1123,7 @@ async def test_eight_then_three_beyond_ten_materials(tmp_path, monkeypatch, outc
     try:
         original = await run(a)
         assert len(m.requests) == 5
-        reader = a.host.asset_store.bind(a.cid)
-        assert [await reader.read(p.asset_id) for p in photos(c)] == (
+        assert [stored_image(a, p) for p in photos(c)] == (
             [picture(4)] if outcome == "partial" else [picture(9), picture(4)]
         )
         if outcome == "cleared":
@@ -1146,7 +1152,7 @@ async def test_eight_then_three_beyond_ten_materials(tmp_path, monkeypatch, outc
         m.turns.extend([tool_round("core_view_image", {"numbers": [number]}), choose(number)])
         await run(a, reply_to=original.message.ref)
         assert len(photos(c)) == (2 if outcome == "partial" else 3)
-        assert await reader.read(photos(c)[-1].asset_id) == picture(4)
+        assert stored_image(a, photos(c)[-1]) == picture(4)
         assert len(m.downloads) == 48
     finally:
         await finish(a)
@@ -1197,7 +1203,7 @@ async def test_web_images_follow_independent_products_once(tmp_path, monkeypatch
         assert len(c.sent) == 3
         assert c.sent[0].parts[0].text.startswith("fictional final")
         assert photos(c)[0] == product
-        assert await a.host.asset_store.bind(a.cid).read(photos(c)[1].asset_id) == picture(1)
+        assert stored_image(a, photos(c)[1]) == picture(1)
         assert [
             bool(a.ledger.get("intent", i.intent_id).get("web_image_sources")) for i in c.sent
         ] == [False, False, True]
@@ -1333,8 +1339,7 @@ async def test_search_to_two_pages_with_followup_sources(tmp_path, monkeypatch, 
         assert len(photos(c)) == len(numbers)
         assert all(p.type == "image" for i in c.sent for p in i.parts)
         assert [u for u in m.downloads if "/page/" in u] == urls
-        contents = a.host.asset_store.bind(a.cid)
-        assert [await contents.read(p.asset_id) for p in photos(c)] == [
+        assert [stored_image(a, p) for p in photos(c)] == [
             picture(n if n <= 2 else n + 2) for n in numbers
         ]
         await run(a, reply_to=original.message.ref, text="fictional source question")

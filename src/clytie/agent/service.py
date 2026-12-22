@@ -692,6 +692,10 @@ class Agent:
                             self._model_images(submitted),
                             appearance=self._appearance_assets(),
                             active=lambda: not child.cancelled and self.clock.now() < limit,
+                            web_valid=viewer.read_check(
+                                (slot for slots in evidence[0].values() for slot in slots),
+                                evidence[1],
+                            ),
                         )
                     )
                 route.selecting = bool(submitted.reply_image_candidates)

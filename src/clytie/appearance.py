@@ -183,7 +183,7 @@ class AppearanceFiles:
             output = yaml.safe_dump(document, allow_unicode=True).encode()
             with companion_coordinator(self.home, self.cid, self.clock).commit():
                 if action == "add":
-                    self.store._register(resolved, old)
+                    self.store._register(resolved, old, appearance=True)
                 atomic_write(self.path("appearance.yaml"), output)
                 if action == "remove":
                     self.store.release_appearance(self.cid, removed["asset"]["asset_id"])

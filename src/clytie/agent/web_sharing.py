@@ -381,6 +381,23 @@ class Sharing:
         checked = [s for slots in attached.values() for s in slots if s]
         return attached, await finalization.read(self.readable, checked) if checked else {}
 
+    def read_check(self, slots, sources):
+        by_asset = {}
+        for slot in slots:
+            if slot and slot.key in sources:
+                by_asset.setdefault(slot.asset.asset_id, []).append((sources[slot.key], slot))
+
+        def valid(asset_id):
+            if asset_id not in by_asset:
+                return False
+            return (
+                self.current_request()
+                and self.still_admitted()
+                and any(source.current(self, slot) for source, slot in by_asset[asset_id])
+            )
+
+        return valid
+
     def prepare_request(self, snapshot, request, evidence, handoff):
         """Filter inside the dispatch task, immediately before binding the grants."""
         self.offered.clear()
@@ -481,7 +498,14 @@ class Selection:
             for b in self.scope.agent.config["channels"]
             if b["account"] == intent.channel_id
         )
-        return web_image_access(intent.companion_id, pid, [p.asset for p in intent.parts], token)
+        check = self.scope.read_check(self.slots, self.origins)
+        return web_image_access(
+            intent.companion_id,
+            pid,
+            [p.asset for p in intent.parts],
+            token,
+            web_valid=lambda aid: self.matches(self.origins) and check(aid),
+        )
 
     def verify_files(self):
         store = self.scope.agent.host.asset_store
@@ -489,7 +513,9 @@ class Selection:
         for slot in self.slots:
             ref = slot.asset
             resolved = store.resolve(snapshot, self.scope.agent.cid, ref.asset_id)
-            if resolved.registration.appearance_only or resolved.registration.size != ref.size:
+            if (
+                resolved.registration.appearance_only and not resolved.registration.web
+            ) or resolved.registration.size != ref.size:
                 return False
             store.verify_resolved(resolved)
         return True

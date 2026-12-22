@@ -206,3 +206,31 @@ def test_cache_config_types(tmp_path, key, bad):
     assert any(
         e.pointer.startswith("/web_image_cache") for e in load_home(home, repo_root=repo).errors
     )
+
+
+@pytest.mark.parametrize(
+    "use,light,valid",
+    [
+        ("material", False, True),
+        ("product", False, True),
+        ("product", True, False),
+        ("other", False, False),
+    ],
+)
+def test_tool_asset_use(tmp_path, use, light, valid):
+    tool = json.loads((ROOT / "plugins/echo-tool/plugin.json").read_bytes())["contributes"][
+        "tools"
+    ][0]
+    tool.update(asset_use=use, light=light)
+    path = make_manifest(
+        tmp_path,
+        "alternate-page",
+        contributes={"tools": [tool]},
+        permissions=["assets.write"],
+        requires={"sdk": ">=0.43,<1"},
+    )
+    if valid:
+        read_manifest(path, repo_root=ROOT)
+    else:
+        with pytest.raises(ManifestError):
+            read_manifest(path, repo_root=ROOT)

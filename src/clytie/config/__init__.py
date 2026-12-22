@@ -450,6 +450,7 @@ class _Reader:
                 for key, floor in (
                     ("ability", "0.28"),
                     ("image_input", "0.29"),
+                    ("asset_use", "0.43"),
                     ("web_image_source", "0.43"),
                     ("supports_image_task", "0.43"),
                 ):
@@ -465,6 +466,17 @@ class _Reader:
                             )
                 for index, tool in enumerate(tools):
                     pointer = ("contributes", "tools", index)
+                    if "asset_use" in tool and (
+                        "assets.write" not in value["permissions"]
+                        or tool["asset_use"] == "product"
+                        and (tool.get("light") or tool.get("web_image_source"))
+                    ):
+                        self.issue(
+                            file,
+                            (*pointer, "asset_use"),
+                            "compatible tool use and assets.write",
+                            tool["asset_use"],
+                        )
                     if tool.get("web_image_source") and not {
                         "network.public",
                         "assets.write",

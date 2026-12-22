@@ -218,7 +218,7 @@ async def test_queued_web_image_returns_page_before_kernel_deadline(tmp_path, mo
         await finish(agent)
 
 
-@pytest.mark.parametrize("mode", ["ok", "expired", "failed", "hidden", "changed"])
+@pytest.mark.parametrize("mode", ["ok", "alias_expired", "expired", "failed", "hidden", "changed"])
 async def test_image_input_receives_retained_web_image_as_temporary_grant(
     tmp_path, monkeypatch, mode
 ):
@@ -229,6 +229,14 @@ async def test_image_input_receives_retained_web_image_as_temporary_grant(
     async def observe(call, inv):
         (ref,) = inv.images
         seen.append((ref, await caller.ctx.assets.read(ref.asset_id)))
+        if mode == "alias_expired":
+            agent.clock.advance(1)
+            for method in (caller.ctx.assets.info, caller.ctx.assets.read):
+                try:
+                    await method(ref.asset_id)
+                except KeyError:
+                    continue
+                seen.append("unexpected_read")
         return await prepare(call, inv)
 
     async def execute(plan, inv, cancel):
@@ -255,6 +263,14 @@ async def test_image_input_receives_retained_web_image_as_temporary_grant(
 
         async def select(req, cancel):
             row = agent.ledger.rows("invocation")[0]
+            if mode == "alias_expired":
+                from datetime import timedelta
+
+                row["web_images_acquired_at"] = (
+                    agent.clock.now() - timedelta(days=7) + timedelta(seconds=1)
+                ).isoformat()
+                with agent.ledger.transaction():
+                    agent.ledger.put("invocation", row["invocation_id"], row)
             if mode == "expired":
                 agent.clock.advance(24 * 3600 + 1)
             elif mode == "hidden":
@@ -271,7 +287,7 @@ async def test_image_input_receives_retained_web_image_as_temporary_grant(
         model.turns.append(select)
         await agent.receive(event(agent))
         await agent.drain()
-        if mode != "ok":
+        if mode not in ("ok", "alias_expired"):
             assert not seen and not grants
             assert "图片 #1 没能加载" in context_text(model.requests[-1])
             return

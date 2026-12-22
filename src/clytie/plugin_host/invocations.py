@@ -23,14 +23,44 @@ class ToolAssetWrites:
     cid: str
     pid: str
     refs: dict | None
+    use: str
+    cancel: object | None
+
+    def check(self):
+        if self.refs is None:
+            raise PermissionError("expired_invocation")
+        if self.cancel is not None:
+            self.cancel.raise_if_cancelled()
+        if self.use == "ambiguous":
+            raise PermissionError("asset_use_required")
+
+
+def tool_use(runtime, declaration):
+    if declaration.get("web_image_source") or declaration.get("asset_use") == "material":
+        return "material"
+    if declaration.get("light") and requires_sdk_at_least(runtime.manifest, "0.31"):
+        return "material"
+    if "network.public" in runtime.manifest.data.get("permissions", ()) and not declaration.get(
+        "asset_use"
+    ):
+        return "ambiguous"
+    return "product"
 
 
 ACQUIRED = object()  # Host observation carried with the prepare receipts.
 
 
-def current_writes(cid, pid):
+def current_writer(cid, pid):
     writes = _frame.get()[2]
     if writes is not None and (writes.cid, writes.pid) == (cid, pid):
+        return writes
+    return None
+
+
+def current_writes(cid, pid):
+    writes = current_writer(cid, pid)
+    if writes and writes.use == "material":
+        writes.check()
         return writes.refs
     return None
 
@@ -40,6 +70,7 @@ class GrantedAsset:
     ref: AssetRef
     read: Callable[[], Awaitable[bytes]]
     product: bool
+    valid: Callable[[], bool] | None = None
 
 
 @dataclass
@@ -73,6 +104,8 @@ class Frame:
         grant = self.assets.get(asset_id)
         if grant is not None:
             self.check()
+            if grant.valid and not grant.valid():
+                raise KeyError(asset_id)
         return grant
 
     def tool_result(self, result):
@@ -193,10 +226,18 @@ async def dispatch(
         if prepared_assets is not None:
             prepared_assets.clear()
         writes = None
-        if "assets.write" in runtime.granted_permissions and requires_sdk_at_least(
-            runtime.manifest, "0.31"
-        ):
-            writes = ToolAssetWrites(cid, pid, receipts)
+        if "assets.write" in runtime.granted_permissions:
+            writes = ToolAssetWrites(
+                cid,
+                pid,
+                receipts,
+                tool_use(runtime, registration.declaration),
+                args[2]
+                if method == "execute"
+                else image_frame.call.cancel
+                if image_frame
+                else None,
+            )
         if method == "prepare":
             with bind(image_frame, preparing=True, writes=writes):
                 plan = await invoke(args, method, scene, conversation_id)
@@ -208,6 +249,8 @@ async def dispatch(
         frame.call = call
         with bind(frame, writes=writes):
             result = await invoke(args, method, scene, conversation_id)
+            if writes and writes.use == "material" and result.assets:
+                raise PermissionError("material_cannot_be_product")
             return frame.tool_result(result)
     contextual = point == "service" and registration.declaration.get("context")
     scope_as = point == "service" and registration.declaration.get("scope_as")

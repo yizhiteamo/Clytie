@@ -27,12 +27,12 @@ _delivery_grant = ContextVar("web_image_delivery", default=None)
 
 
 @contextmanager
-def web_image_access(cid, pid, selected, cancel):
+def web_image_access(cid, pid, selected, cancel, *, web_valid=None):
     # Child tasks share the revocable grant even when the platform returns late.
     allowed = {ref.asset_id for ref in selected}
     binding = _delivery_grant.set((cid, pid, allowed, cancel))
     try:
-        with model_image_access(cid, pid, selected):
+        with model_image_access(cid, pid, selected, web_valid=web_valid):
             yield
     finally:
         allowed.clear()
@@ -49,7 +49,7 @@ def _current_model_grant():
 
 
 @contextmanager
-def model_image_access(cid, pid, selected, *, appearance=None, active=None):
+def model_image_access(cid, pid, selected, *, appearance=None, active=None, web_valid=None):
     # Clear the shared set on exit: child tasks inherit the ContextVar value.
     ids = {ref.asset_id: ref for ref in selected}
     pinned = {
@@ -57,7 +57,7 @@ def model_image_access(cid, pid, selected, *, appearance=None, active=None):
         for ref in selected
         if appearance and ref.origin == "appearance" and ref.asset_id in appearance
     }
-    token = _model_grant.set((cid, pid, ids, pinned))
+    token = _model_grant.set((cid, pid, ids, pinned, web_valid))
     binding = _model_active.set(active)
     try:
         yield
@@ -407,7 +407,7 @@ class AssetStore:
         self.verify_resolved(resolved)
         return resolved, existing
 
-    def _register(self, resolved, expected):
+    def _register(self, resolved, expected, *, appearance=False):
         row = resolved.registration
         with self._lock("registry").commit():
             snapshot = self.snapshot()
@@ -423,6 +423,11 @@ class AssetStore:
                 raise AssetError("asset_registration_changed")
             self.check_identity(resolved)
             if previous is not None:
+                if appearance and previous.web == "exclusive":
+                    updated = replace(previous, web="shared", appearance_only=True)
+                    self._save(
+                        tuple(updated if r == previous else r for r in snapshot.registrations)
+                    )
                 return previous.ref()
             self._save((*snapshot.registrations, row))
         return row.ref()
@@ -431,12 +436,13 @@ class AssetStore:
         # Independent inbound and product registrations survive removal from the list.
         with self._lock("registry").commit():
             snapshot = self.snapshot()
-            keep = tuple(
-                r
-                for r in snapshot.registrations
-                if not (r.companion_id == cid and r.asset_id == asset_id and r.appearance_only)
-            )
-            if len(keep) != len(snapshot.registrations):
+            keep = []
+            for row in snapshot.registrations:
+                if row.companion_id != cid or row.asset_id != asset_id or not row.appearance_only:
+                    keep.append(row)
+                elif row.web:
+                    keep.append(replace(row, appearance_only=False, web="exclusive"))
+            if tuple(keep) != snapshot.registrations:
                 self._save(keep)
 
     def register_private(self, companion_id, ref, relative_path):
@@ -565,7 +571,7 @@ class AssetStore:
             if (
                 expected is not None
                 and expected.restricted
-                and (expected.appearance_only or not inbound_only)
+                and (expected.appearance_only or not inbound_only or expected.web == "exclusive")
             ):
                 # A trusted tool writer supplied the actual bytes, independently
                 # establishing a product source. A hash alone cannot do this.
@@ -580,6 +586,7 @@ class AssetStore:
                         media_type=media_type,
                         inbound_only=inbound_only,
                         appearance_only=False,
+                        web="shared" if expected.web else None,
                     )
                     self._save(
                         tuple(product if row == expected else row for row in snapshot.registrations)
@@ -606,13 +613,18 @@ class BoundAssets:
         if grant and grant[:2] == (self._companion_id, self._plugin_id) and asset_id in grant[3]:
             return grant[3][asset_id]
         resolved = self._store.resolve(self._store.snapshot(), self._companion_id, asset_id)
-        if resolved.registration.appearance_only:
+        if resolved.registration.appearance_only and not resolved.registration.web:
             raise KeyError(asset_id)
         if resolved.registration.restricted:
             if (
                 not grant
                 or grant[:2] != (self._companion_id, self._plugin_id)
                 or asset_id not in grant[2]
+                or (
+                    resolved.registration.web
+                    and not resolved.registration.inbound_only
+                    and (not grant[4] or not grant[4](asset_id))
+                )
             ):
                 raise KeyError(asset_id)
         return resolved
@@ -645,6 +657,11 @@ class BoundAssets:
         if resolved.path.stat().st_mode & 0o222:
             raise AssetError("asset_path_not_readonly")
         return resolved.path
+
+    async def put_web(self, data, media_type, origin, *, active):
+        return await self._store.put_web(
+            self._companion_id, data, media_type, origin, active=active
+        )
 
     async def put(self, data, media_type, origin):
         return await self._store.put(self._companion_id, data, media_type, origin)

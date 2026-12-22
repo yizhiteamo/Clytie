@@ -57,7 +57,10 @@ def _verify_sources(ledger, selected, *, scope=None):
 def _pin_asset(store, snapshot, cid, slot):
     ref = slot.asset
     resolved = store.resolve(snapshot, cid, ref.asset_id)
-    if resolved.registration.appearance_only or ref.size != resolved.registration.size:
+    if (
+        resolved.registration.appearance_only
+        and not (_from_web(slot) and resolved.registration.web)
+    ) or ref.size != resolved.registration.size:
         raise ValueError("unavailable")
     if ref.media_type not in {"image/png", "image/jpeg", "image/webp", "image/gif"}:
         raise ValueError("unsupported")
@@ -118,4 +121,11 @@ async def resolve_image_inputs(
         if deadline is not None and scope.agent.clock.now() >= deadline:
             cancel.cancel("deadline")
         cancel.raise_if_cancelled()
+        for grant, (_, slot) in zip(grants, selected):
+            if _from_web(slot):
+                grant.valid = lambda source=valid[slot.key], slot=slot: (
+                    scope.current_request()
+                    and scope.still_admitted()
+                    and source.current(scope, slot)
+                )
         return [grant_alias(item) for item in grants] if grant_alias else grants

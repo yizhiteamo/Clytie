@@ -6,7 +6,7 @@ from functools import partial
 
 from pydantic import Field
 
-from clytie.sdk import Cancelled
+from clytie.sdk import AssetQuotaExceeded, Cancelled
 from clytie.sdk.types import ToolResult
 
 from .invocations import ACQUIRED, current_writes
@@ -58,6 +58,7 @@ async def verify_material(host, runtime, frame, result, deadline):
     fetcher = host.material_image_fetcher(frame.cid)
     store = host.asset_store
     refs, first_frames = [], []
+    over_quota = False
     for ref in sources:
         try:
             frame.check()
@@ -73,8 +74,12 @@ async def verify_material(host, runtime, frame, result, deadline):
                 if remaining <= 0:
                     break
                 ref = await timed(
-                    store.put(
-                        frame.cid, image.data, image.media_type, "material_image", inbound_only=True
+                    store.put_web(
+                        frame.cid,
+                        image.data,
+                        image.media_type,
+                        "material_image",
+                        active=frame.check,
                     ),
                     host.clock,
                     remaining,
@@ -82,6 +87,8 @@ async def verify_material(host, runtime, frame, result, deadline):
             frame.check()
             refs.append(ref.model_copy(update={"media_type": image.media_type}))
             first_frames.append(image.first_frame)
+        except AssetQuotaExceeded:
+            over_quota = True
         except Cancelled:
             if frame.call.cancel.reason != "deadline":
                 raise
@@ -96,6 +103,8 @@ async def verify_material(host, runtime, frame, result, deadline):
         frame.check()
     rejected = len(sources) - len(refs)
     content = result.content
+    if over_quota:
+        content += "\n网页图片缓存额度不足，本次有图片无法保存。"
     if rejected:
         content += f"\n有 {rejected} 张图没能加载"
     return HostedToolResult(

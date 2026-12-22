@@ -202,6 +202,7 @@
                 "minLength": 1
               },
               "ability": {"$ref": "#/$defs/ability", "unevaluatedProperties": false},
+              "asset_use": {"enum": ["material", "product"]},
               "web_image_source": {"type": "boolean", "default": false},
               "supports_image_task": {"type": "boolean", "default": false},
               "image_input": {
