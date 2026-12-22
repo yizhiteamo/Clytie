@@ -68,6 +68,21 @@ async def test_offline_complete_source_passes_restore_validation(tmp_path):
     )
     assert result["manifest"]["completeness"] == "complete", result["missing"]
     validate_contents(tmp_path / "stage", result, repo_root=ROOT)
+    assert result["manifest"]["schema_version"] == 3
+    from clytie.assets.upgrade import POLICY, REGISTRY
+    from clytie.backup.assets import layout
+
+    assert not result["manifest"]["assets"]
+    for missing in (POLICY, REGISTRY):
+        with pytest.raises(ValueError):
+            layout(
+                tmp_path / "stage",
+                {**result, "files": [r for r in result["files"] if r["path"] != missing]},
+            )
+    with pytest.raises(ValueError):
+        layout(
+            tmp_path / "stage", {**result, "manifest": {**result["manifest"], "schema_version": 2}}
+        )
     assert all(not f["path"].endswith(("-wal", "-shm", ".lock")) for f in result["files"])
 
 

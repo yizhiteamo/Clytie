@@ -487,6 +487,40 @@ def _prepare_source(home, staging, scope, cid, repo_root, check):
         key: []
         for key in ("files", "companions", "plugins", "assets", "consistency_groups", "missing")
     }
+    if scope == "instance":
+        from clytie.assets.policy import configured, read_policy
+        from clytie.assets.store import validate_registry
+        from clytie.assets.upgrade import MARKER, POLICY
+
+        from .assets import REGISTRY
+
+        policy_path = contained(home, home / POLICY)
+        registry = contained(home, home / REGISTRY)
+        marker = contained(home, home / MARKER)
+        if marker.exists() and (
+            json.loads(atomic_read(marker)) != {"phase": "ready"} or not registry.exists()
+        ):
+            raise SourceError("snapshot_inconsistent")
+        if policy_path.exists():
+            policy = read_policy(policy_path)
+        else:
+            if (
+                marker.exists()
+                or registry.exists()
+                and validate_registry(json.loads(atomic_read(registry))).format == 2
+            ):
+                raise SourceError("snapshot_inconsistent")
+            # A pre-upgrade instance may have no assets or policy at all.
+            policy = configured(
+                yaml.safe_load(documents[f"companions/{selected[0]}/companion.yaml"])
+                if selected
+                else {}
+            )
+        result["web_policy"] = policy.dump()
+        result["had_policy"] = policy_path.exists()
+        result["legacy_registry"] = (
+            registry.exists() and validate_registry(json.loads(atomic_read(registry))).format == 1
+        )
     versions = {name: _hash(raw) for name, raw in documents.items()}
     check()
     return home, staging, root, documents, exclusions, selected, manifests, result, versions
@@ -610,11 +644,47 @@ def _finish_source(
                 {"component": "configuration", "reason": "snapshot_inconsistent"}
             )
     if scope == "instance":
+        from clytie.assets.policy import read_policy
+        from clytie.assets.upgrade import POLICY
+        from clytie.plugin_host.snapshots import canonical
+
         from .assets import consolidate
 
-        consolidate(staging, result, epoch)
+        path = contained(home, home / POLICY)
+        data = result.pop("web_policy")
+        if path.exists() != result.pop("had_policy") or (
+            path.exists() and read_policy(path).dump() != data
+        ):
+            raise SourceError("snapshot_inconsistent")
+        entry = _put(staging, POLICY, canonical(data))
+        result["files"].append(entry)
+        result["consistency_groups"].append(_group(epoch, [entry]))
+        if result.pop("legacy_registry") and result["assets"]:
+            # A backup can precede first startup. Classify only the frozen
+            # package against its own ledger, without changing the live store.
+            from clytie.assets.store import validate_registry
+            from clytie.assets.upgrade import classify
+
+            for companion in result["companions"]:
+                cid = companion["id"]
+                assets = [
+                    row
+                    for asset in result["assets"]
+                    for row in asset["registrations"]
+                    if row["companion_id"] == cid
+                ]
+                snapshot = validate_registry(
+                    dict(format=1, revision="0" * 32, registrations=assets)
+                )
+                db = contained(staging, staging / f"companions/{cid}/ledger/ledger.sqlite3")
+                for raw, classified in zip(
+                    assets, classify(snapshot, db, cid, frozen=True), strict=True
+                ):
+                    raw.clear()
+                    raw.update(classified.as_dict())
+        consolidate(staging, result, epoch, lifecycle=True)
     manifest = {
-        "schema_version": 2 if result["assets"] else 1,
+        "schema_version": 3 if scope == "instance" else 1,
         "scope": scope,
         "completeness": "partial" if result["missing"] else "complete",
         "source_instance_id": source_instance_id,
@@ -633,7 +703,19 @@ def _finish_source(
     }
 
 
-async def capture_instance(
+async def capture_instance(home, clock, staging, *, scope="instance", **options):
+    # Unlike the short capture barrier this excludes only physical reclaim.
+    # Writers remain free to publish while files are copied out.
+    if scope == "memory":
+        return await _capture_instance(home, clock, staging, scope=scope, **options)
+    with file_lock(
+        contained(Path(home), Path(home) / "shared/assets/web-capture.lock"),
+        {"operation": "asset_capture"},
+    ):
+        return await _capture_instance(home, clock, staging, scope=scope, **options)
+
+
+async def _capture_instance(
     home,
     clock,
     staging,

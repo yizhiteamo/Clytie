@@ -79,7 +79,13 @@ def configured(config):
 
 def read_policy(path):
     try:
-        data = json.loads(atomic_read(path))
+        return parse_policy(json.loads(atomic_read(path)))
+    except (OSError, ValueError) as exc:
+        raise AssetError("web_policy_invalid") from exc
+
+
+def parse_policy(data):
+    try:
         if set(data) != {"image", "material"}:
             raise ValueError
 
@@ -106,6 +112,30 @@ def activate(store, config):
     policy = Policy(
         old.image.changed(now, desired.image.days), old.material.changed(now, desired.material.days)
     )
+    from clytie.assets.upgrade import MARKER
+
+    if (
+        not store._safe(MARKER).exists()
+        or json.loads(store._safe(MARKER).read_bytes()).get("phase") != "ready"
+    ):
+        from clytie.backup.restore import read_state
+
+        state = read_state(store.home)
+        if state and "web_policy_floor" in state:
+            history = parse_policy(state["web_policy_floor"])
+
+            def stricter(term, previous):
+                floor = previous.changed(now, term.days)
+                return Term(
+                    term.days,
+                    max(
+                        (v for v in (floor.boundary, term.boundary) if v is not None), default=None
+                    ),
+                )
+
+            policy = Policy(
+                stricter(policy.image, history.image), stricter(policy.material, history.material)
+            )
     atomic_write(
         path,
         canonical(policy.dump()),

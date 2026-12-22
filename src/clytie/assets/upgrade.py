@@ -33,11 +33,13 @@ POLICY = "shared/assets/web-image-policy.json"
 MARKER = "shared/assets/web-image-upgrade.json"
 
 
-def classify(snapshot, db, cid):
+def classify(snapshot, db, cid, *, frozen=False):
     """Old ownership is ambiguous unless an independent use is attested."""
     web, products = set(), set()
     if db.exists():
-        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+        # Only standalone SQLite backup copies have no live WAL to consult.
+        flags = "?mode=ro&immutable=1" if frozen else "?mode=ro"
+        with closing(sqlite3.connect(db.as_uri() + flags, uri=True)) as conn:
             if conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='invocation'"
             ).fetchone():

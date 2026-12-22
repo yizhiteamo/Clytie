@@ -20,7 +20,7 @@ from clytie.clock import SystemClock
 from clytie.config import repository_root
 from clytie.memory.store import content_hash, fingerprint
 from clytie.plugin_host.locking import _os_lock, _owner, file_lock, process_identity
-from clytie.plugin_host.snapshots import atomic_write, canonical, identifier
+from clytie.plugin_host.snapshots import atomic_write, canonical, contained, identifier
 from clytie.sdk.types import MemoryRecord
 
 from .container import _name, _safe, owned_marker, unpack
@@ -553,7 +553,7 @@ def validate_contents(root, envelope, *, repo_root=None, budgeted=False, check=N
     try:
         manifest = envelope["manifest"]
         if (
-            manifest["schema_version"] not in {1, 2}
+            manifest["schema_version"] not in {1, 2, 3}
             or manifest["scope"] != "instance"
             or manifest["completeness"] != "complete"
             or manifest["code_version"] != version("clytie")
@@ -1029,6 +1029,21 @@ class RestoreManager:
                 )
                 _safe(directory)
                 directory.mkdir(parents=True, exist_ok=True)
+            manifest = plan["envelope"]["manifest"]
+            from clytie.assets.policy import read_policy
+            from clytie.assets.upgrade import POLICY
+
+            identity_file = contained(self.home, self.home / "supervisor/backup-instance.json")
+            if (
+                identity_file.exists()
+                and json.loads(identity_file.read_bytes()).get("instance_id")
+                == manifest["source_instance_id"]
+            ):
+                history = contained(self.home, self.home / POLICY)
+                if history.exists():
+                    # Keep the authenticated package unchanged through validation.
+                    # Use this floor on first activation in the restored target.
+                    state["web_policy_floor"] = read_policy(history).dump()
             state.update(
                 data_state="ready_for_switch",
                 credential_exclusions=validation["credential_exclusions"],

@@ -159,7 +159,7 @@ def capture(store, cid, fixed, ids, root, *, declarations=(), appearance=None, c
     return files, assets, missing
 
 
-def consolidate(root, result, epoch):
+def consolidate(root, result, epoch, *, lifecycle=False):
     """仅处理已成功捕获的明确文件；重复内容删除单个受控暂存副本。"""
     by_hash, rows, removed = {}, {}, set()
     for asset in result["assets"]:
@@ -177,10 +177,10 @@ def consolidate(root, result, epoch):
             if row not in current["registrations"]:
                 current["registrations"].append(row)
         current["references"] = sorted(set(current["references"]) | set(asset["references"]))
-    if not by_hash:
+    if not by_hash and not lifecycle:
         return
     registry = dict(
-        format=1,
+        format=2 if lifecycle else 1,
         revision=hashlib.sha256(canonical(list(rows.values()))).hexdigest()[:32],
         registrations=list(rows.values()),
     )
@@ -223,11 +223,20 @@ def layout(root, envelope):
         if manifest["assets"] or asset_members:
             raise ValueError("restore_asset_unsupported")
         return {}, {}
-    if manifest["schema_version"] != 2:
+    if manifest["schema_version"] not in (2, 3):
         raise ValueError("restore_asset_unsupported")
-    if asset_members != {REGISTRY, *(row["path"] for row in manifest["assets"])}:
+    expected = {REGISTRY, *(row["path"] for row in manifest["assets"])}
+    if manifest["schema_version"] == 3:
+        from clytie.assets.policy import read_policy
+        from clytie.assets.upgrade import POLICY
+
+        expected.add(POLICY)
+        read_policy(contained(root, Path(root) / POLICY))
+    if asset_members != expected:
         raise ValueError("restore_asset_invalid")
     registry = validate_registry(json.loads(contained(root, Path(root) / REGISTRY).read_bytes()))
+    if registry.format != manifest["schema_version"] - 1:
+        raise ValueError("restore_asset_unsupported")
     listed = {}
     permissions, targets = {}, {}
     members = {row["path"]: row for row in envelope["files"]}

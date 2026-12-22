@@ -107,11 +107,15 @@ async def test_material_image_sources_retention_and_encrypted_restore(short_tmp_
     previous = await store.put(cid, first_bytes, "application/octet-stream", "other-tool")
     # The host identified a format which differs from the original product's declared type.
     first = previous.model_copy(update={"media_type": "image/png"})
-    second = await store.put(cid, second_bytes, "image/png", "material_image", inbound_only=True)
+    from clytie.assets.policy import activate
+
+    activate(store, {"web_image_cache": {"retention_days": 3}})
+    second = await store.put_web(cid, second_bytes, "image/png", "material_image")
     images = [first, second]
     stored_result = HostedToolResult(
         **web_result(images).model_dump(),
         first_frames=(False, True),
+        web_images_acquired_at=clock.now(),
         rejected_images=1,
         source_image_bytes=345,
     )
@@ -135,6 +139,7 @@ async def test_material_image_sources_retention_and_encrypted_restore(short_tmp_
         assert ledger.get("record", trace)["kind"] == "chat"
         row = ledger.get("invocation", inv["invocation_id"])
         assert row["material_first_frames"] == [False, True]
+        assert row["web_images_acquired_at"] == clock.now().isoformat()
         assert row["result"]["data"] == {"first_frames": "plugin-defined"}
         assert row["asset_ids"] == row["result"]["assets"] == []
         assert ledger.rows("intent") == []
@@ -189,7 +194,18 @@ async def test_material_image_sources_retention_and_encrypted_restore(short_tmp_
     assert {item["asset_id"] for item in capture["manifest"]["assets"]} == (
         {first.asset_id} if expired else {first.asset_id, second.asset_id}
     )
+    # A verified later local boundary must survive restoring an older package.
+    management = tmp_path / "maintenance"
+    (management / "supervisor").mkdir(parents=True)
+    (management / "supervisor/backup-instance.json").write_bytes(b'{"instance_id":"fixture"}')
+    history = activate(
+        AssetStore(management, clock),
+        {"web_image_cache": {"retention_days": 1}, "ledger": {"content_retention_days": 2}},
+    )
     target, _ = restore(capture, stage, tmp_path, clock)
+    effective = activate(AssetStore(target, clock), {})
+    assert effective.image.boundary == history.image.boundary
+    assert effective.material.boundary == history.material.boundary
     reader = AssetStore(target, clock).bind(cid)
     assert await reader.info(first.asset_id) == previous
     assert await reader.read(first.asset_id) == first_bytes
@@ -206,7 +222,9 @@ async def test_material_image_sources_retention_and_encrypted_restore(short_tmp_
             from clytie.assets.store import model_image_access
 
             model = AssetStore(target, clock).bind(cid, "fake-model")
-            with model_image_access(cid, "fake-model", images):
+            with model_image_access(
+                cid, "fake-model", images, web_valid=lambda aid: aid == second.asset_id
+            ):
                 assert await model.read(second.asset_id) == second_bytes
                 assert await model.info(first.asset_id) == first
             with pytest.raises(KeyError):
