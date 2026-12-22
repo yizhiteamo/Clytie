@@ -254,6 +254,35 @@ class AssetStore:
         self.home, self.clock = Path(home).absolute(), clock
         self.root = self._safe("shared/assets")
         self.registry_path = self._safe("shared/assets/registry.json")
+        self.max_web_bytes = 2_000_000_000
+        self.reclaim_web = None
+
+    def web_bytes(self):
+        from .capacity import usage
+
+        with self._lock("registry").commit():
+            return usage(self, self.snapshot())
+
+    def recover_web(self):
+        from .capacity import recover
+
+        recover(self)
+
+    async def put_web(self, cid, data, media_type, origin, *, active=None):
+        from clytie.sdk import AssetQuotaExceeded
+
+        from .capacity import publish
+
+        for retry in (False, True):
+            try:
+                return await asyncio.to_thread(
+                    publish, self, identifier(cid), bytes(data), media_type, origin, active
+                )
+            except AssetQuotaExceeded:
+                if retry:
+                    raise
+                if self.reclaim_web:
+                    await self.reclaim_web()
 
     def _safe(self, relative):
         try:
@@ -463,7 +492,7 @@ class AssetStore:
             updated = replace(row, shared_with=tuple(sorted(set(row.shared_with + recipients))))
             self._save(tuple(updated if old == row else old for old in snapshot.registrations))
 
-    def _publish(self, data, ref):
+    def _publish(self, data, ref, *, pending_name=None):
         path = self._safe(f"shared/assets/objects/{ref.asset_id}")
         row = AssetRegistration(
             "owner",
@@ -479,7 +508,9 @@ class AssetStore:
                     self.resolve(AssetSnapshot("0", (row,)), "owner", ref.asset_id)
                 )
                 return row.path
-            pending = self._safe(f"shared/assets/pending/{uuid.uuid4().hex}.pending")
+            pending = self._safe(
+                f"shared/assets/pending/{pending_name or uuid.uuid4().hex}.pending"
+            )
             pending.parent.mkdir(parents=True, exist_ok=True)
             with pending.open("xb") as stream:
                 stream.write(data)

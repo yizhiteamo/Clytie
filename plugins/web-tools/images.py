@@ -5,6 +5,8 @@ import re
 from dataclasses import dataclass
 from urllib.parse import urldefrag, urljoin, urlsplit
 
+from clytie.sdk import AssetQuotaExceeded
+
 
 @dataclass
 class PageImage:
@@ -72,7 +74,10 @@ async def download_images(ctx, urls, read_deadline):
                 return None
             mime = media_type(response.body)
             if mime:
-                return await ctx.asset_writer.put(response.body, mime, "web-tools")
+                try:
+                    return await ctx.asset_writer.put(response.body, mime, "web-tools")
+                except AssetQuotaExceeded:
+                    return None
             return None
 
     tasks = [asyncio.create_task(download(url)) for url in urls]

@@ -122,6 +122,10 @@ class ServiceCall:
     cancel: CancelToken
 
 
+class AssetQuotaExceeded(Exception):
+    """The web cache cannot accept additional bytes within the tool budget."""
+
+
 class AssetWriter(Protocol):
     async def put(self, data: bytes, media_type: str, origin: str) -> AssetRef: ...
 

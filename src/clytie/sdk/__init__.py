@@ -5,6 +5,7 @@ from .cancellation import Cancelled, CancelToken
 from .channel import ChannelUnavailable, MediaTooLarge
 from .clock import Clock
 from .context import (
+    AssetQuotaExceeded,
     CredentialUnavailable,
     PluginContext,
     ProcessHandle,
@@ -36,6 +37,7 @@ from .video_reader import VideoReader
 
 __version__ = "0.43.0"
 __all__ = [
+    "AssetQuotaExceeded",
     "BackupEntry",
     "BackupProvider",
     "BackupRequest",

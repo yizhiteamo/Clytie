@@ -471,3 +471,52 @@ async def test_direct_image_rejects_svg_with_image_mime(site):
     paths["/post"] = web.Response(body=b"<svg/>", content_type="image/png")
     result = await read()
     assert result.status == "error" and result.material is None
+
+
+@pytest.mark.parametrize("direct", [True, False])
+async def test_quota_is_not_a_storage_failure(tmp_path, direct):
+    from clytie.sdk import AssetQuotaExceeded
+
+    ctx = FakeContext(
+        "web-tools",
+        root=tmp_path,
+        permissions=("assets.write", "network.public"),
+        config={"model": "fixture", "credential": "search_key"},
+    )
+
+    async def request(method, url, **options):
+        if not direct and url.endswith("/post"):
+            return HttpResponse(
+                status=200,
+                headers={"Content-Type": "text/html"},
+                body=b'<main>fictional page text<img src="/first"><img src="/second"></main>',
+            )
+        return HttpResponse(
+            status=200, headers={}, body=picture(number=int(url.endswith("/second")))
+        )
+
+    put = ctx.asset_writer.put
+
+    async def limited(data, *args):
+        if data == picture():
+            raise AssetQuotaExceeded()
+        return await put(data, *args)
+
+    ctx.http.request = request
+    ctx.asset_writer.put = limited
+    plugin = load_plugin()
+    await plugin.start(ctx)
+    try:
+        tool = plugin.create_read()
+        inv = sample_invocation()
+        call = ToolCall(
+            tool="read_url", call_id="quota", arguments={"url": "http://fictional.example/post"}
+        )
+        result = await tool.execute(await tool.prepare(call, inv), inv, CancelToken())
+        if direct:
+            assert result.status == "error" and "无法保存" in result.content
+        else:
+            assert result.status == "ok" and "fictional page text" in result.material.text
+            assert len(result.material.images) == 1
+    finally:
+        await plugin.stop()

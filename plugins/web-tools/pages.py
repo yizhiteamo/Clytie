@@ -9,6 +9,7 @@ from email.message import Message
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
+from clytie.sdk import AssetQuotaExceeded
 from clytie.sdk.types import Material
 
 from .images import PageImage, download_images, media_type
@@ -399,7 +400,10 @@ async def fetch(ctx, url, *, metadata=False):
             return None
         images = []
         if ctx.config.get("read_url", {}).get("max_images", 4):
-            images.append(await ctx.asset_writer.put(response.body, mime, "web-tools"))
+            try:
+                images.append(await ctx.asset_writer.put(response.body, mime, "web-tools"))
+            except AssetQuotaExceeded:
+                raise WebError("image_quota", "网页图片缓存额度不足，本次无法保存图片。") from None
         return (
             Material(title=urlsplit(source).hostname, url=source, text="图片直链。", images=images),
             1,
