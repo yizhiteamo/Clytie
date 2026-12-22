@@ -708,11 +708,20 @@ async def capture_instance(home, clock, staging, *, scope="instance", **options)
     # Writers remain free to publish while files are copied out.
     if scope == "memory":
         return await _capture_instance(home, clock, staging, scope=scope, **options)
-    with file_lock(
-        contained(Path(home), Path(home) / "shared/assets/web-capture.lock"),
-        {"operation": "asset_capture"},
-    ):
-        return await _capture_instance(home, clock, staging, scope=scope, **options)
+    from clytie.api.management_io import FileCommands
+
+    locks = ExitStack()
+
+    def protect():
+        path = contained(Path(home), Path(home) / "shared/assets/web-capture.lock")
+        locks.enter_context(file_lock(path, {"operation": "asset_capture"}))
+
+    async with FileCommands(clock) as files:
+        try:
+            await files.run(protect)
+            return await _capture_instance(home, clock, staging, scope=scope, **options)
+        finally:
+            await files.run(locks.close, _cleanup=True)
 
 
 async def _capture_instance(

@@ -213,6 +213,14 @@ class WebImageReads:
             self.revoked |= self.traces.intersection(cancelled)
 
 
+def clear_web_part(intent, index):
+    images = [p for p in intent["parts"] if p["type"] == "image"]
+    if len(images) != len(intent["web_image_sources"]):
+        raise ValueError("web_source_mismatch")
+    images[index].update(asset=None, raw_ref=None)
+    intent["web_image_sources"][index] = None
+
+
 class Ledger:
     """运行期间由上层持有 ledger/.lock；只读实例不修正或创建任何文件。"""
 
@@ -220,6 +228,7 @@ class Ledger:
         self._visible_receipts = {}
         self._receipt_revision = 0
         self._web_readers = WeakSet()
+        self._web_observer = None
         self._cancellations = set()
         # In-memory only. A fresh process cannot reuse the old model sessions.
         self.on_visibility_change = None
@@ -362,18 +371,25 @@ class Ledger:
         if self.on_visibility_change:
             self.on_visibility_change(conversation_id)
 
+    def watch_web_references(self, observer):
+        self._web_observer = observer
+
     def put(self, table, key, value):
         assert table in TABLES
         self.db.execute(
             f'INSERT INTO "{table}" VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data',
             (key, encode(value)),
         )
+        if self._web_observer:
+            self._web_observer(table, value)
         if table == "record" and value.get("cancelled"):
             self._cancellations.add(key)
         if table == "inbound" and value.get("reason") == "boundary_paused":
             self.invalidate_visibility(value.get("conversation_id"))
 
     def audit(self, kind, *, trace_id=None, **data):
+        if self._web_observer:
+            self._web_observer("audit", dict(kind=kind, **data))
         self.db.execute(
             "INSERT INTO audit(data) VALUES (?)",
             (encode(dict(kind=kind, trace_id=trace_id, at=self.now(), **data)),),
@@ -1498,8 +1514,9 @@ class Ledger:
                             or not invocation["result"]
                             or expired(invocation["finished_at"])
                         ):
-                            intent["web_image_sources"][n] = None
-                            dirty = True
+                            if intent["status"] in INTENT_TERMINAL:
+                                clear_web_part(intent, n)
+                                dirty = True
                 if dirty:
                     self.put("intent", intent["intent_id"], intent)
                     changed += 1

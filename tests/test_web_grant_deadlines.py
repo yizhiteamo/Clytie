@@ -433,7 +433,18 @@ async def test_model_grant_is_per_execution_and_revoked_in_children(tmp_path, mo
         assert catalog.resolve(
             catalog.snapshot(), a.cid, issued[0].asset_id
         ).registration.restricted
-        with store.model_image_access(a.cid, pid, issued):
+        # This second execution has its own authorization. An identifier
+        # copied from a previous request alone is insufficient.
+        from clytie.assets.policy import current
+
+        (source,) = a.ledger.rows("invocation")
+
+        def independent(aid):
+            return current(a).active(source, a.clock.now()) and any(
+                r["asset_id"] == aid for r in source["result"]["material"]["images"]
+            )
+
+        with store.model_image_access(a.cid, pid, issued, web_valid=independent):
             a.kernel.tokens[trace].cancel("superseded")
             await completed.wait()
             await inspect("independent", issued[0])

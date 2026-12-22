@@ -471,7 +471,8 @@ async def test_plugin_and_background_route_and_images(runtime):
     grants = []
 
     async def check(request, token):
-        _, pid, images, _ = _model_grant.get()
+        _, pid, images, _, web_valid = _model_grant.get()
+        assert web_valid is None
         grants.append((pid, list(images)))
         return ModelTurn(finish="stop", text="ok", usage={})
 

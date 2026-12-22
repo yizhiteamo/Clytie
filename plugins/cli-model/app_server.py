@@ -141,6 +141,12 @@ class Turn:
             tid = params["turn"]["id"]
             self.check_id(tid)
         if self.selecting and not self.id and (tid is not None or self.unconfirmed):
+            # Executing tools violates the service isolation contract on any
+            # turn. This health signal does not need a business owner.
+            if method in ("item/started", "item/updated", "item/completed"):
+                kind = params["item"].get("type")
+                if kind and not refusal({"type": kind}):
+                    self.check_activity(kind)
             # A numbered notification does not establish the current turn.
             # Defer all of its effects, including warnings and error classification.
             self.unconfirmed.append((tid is not None, method, params))
@@ -200,8 +206,7 @@ class Turn:
                 return
             if kind == "agentMessage":
                 kind = "agent_message"
-            if kind not in ("agent_message", "reasoning", "error"):
-                self.tool(kind)
+            self.check_activity(kind)
             if kind not in self.stats["item_types"]:
                 self.stats["item_types"].append(kind)
             if (
@@ -221,6 +226,10 @@ class Turn:
             and params.get("message") in codex.STARTUP_WARNINGS
         ):
             self.emit("item.completed", item={"type": "error", "message": params["message"]})
+
+    def check_activity(self, kind):
+        if kind not in ("userMessage", "agentMessage", "agent_message", "reasoning", "error"):
+            self.tool(kind)
 
     def tool(self, name):
         safe = name if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name) else "unknown"

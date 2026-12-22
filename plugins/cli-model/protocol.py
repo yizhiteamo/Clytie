@@ -214,7 +214,12 @@ def answer(text, usage, names, truncated=False):
                     )
                 return ModelTurn(finish="tool_calls", tool_calls=calls, usage=usage or {})
             if obj["type"] == "image_reply":
-                obj["text"].encode("utf-8")
+                try:
+                    obj["text"].encode("utf-8")
+                except UnicodeEncodeError:
+                    # Reject the entire selection without losing the usage that
+                    # would have accompanied this completed model response.
+                    raise CheckFailed("invalid_response", usage=usage or {}) from None
                 return ModelTurn(
                     text=obj["text"], reply_images=obj["images"], finish="stop", usage=usage or {}
                 )

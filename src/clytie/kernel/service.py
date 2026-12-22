@@ -272,7 +272,13 @@ class Kernel:
 
         follow = operation.follow if finalization is not None else operation.run
 
+        from clytie.assets.store import web_writes
+
         async def invoke():
+            with web_writes():
+                return await execute_owned()
+
+        async def execute_owned():
             returned = False
             try:
                 result = await self._execute(

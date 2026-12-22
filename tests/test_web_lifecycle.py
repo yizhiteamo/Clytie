@@ -20,6 +20,7 @@ async def test_registry_upgrade_and_recovery(store):
     from clytie.assets import upgrade
 
     refs = [await store.put(CID, bytes([i]), "image/png", "fixture") for i in range(3)]
+    inbound = await store.put(CID, b"media", "image/png", "platform", inbound_only=True)
     original = store.snapshot().as_dict()
     original["format"] = 1
     store.registry_path.write_text(json.dumps(original), encoding="utf8")
@@ -28,6 +29,16 @@ async def test_registry_upgrade_and_recovery(store):
 
     with sqlite3.connect(db) as conn:
         conn.execute("create table invocation(id text, data text)")
+        conn.execute("create table inbound_media(id text, data text)")
+        conn.execute(
+            "insert into inbound_media values (?,?)",
+            (
+                "media",
+                json.dumps(
+                    dict(status="ok", asset_id=inbound.asset_id, asset=inbound.model_dump())
+                ),
+            ),
+        )
         conn.execute(
             "insert into invocation values (?, ?)",
             (
@@ -36,7 +47,7 @@ async def test_registry_upgrade_and_recovery(store):
                     dict(
                         status="ok",
                         result=dict(
-                            material=dict(images=[r.model_dump() for r in refs[:2]]),
+                            material=dict(images=[r.model_dump() for r in [*refs[:2], inbound]]),
                             assets=[refs[1].model_dump()],
                         ),
                     )
@@ -58,7 +69,12 @@ async def test_registry_upgrade_and_recovery(store):
     assert db.read_bytes() == before and pending.read_bytes() == b"incomplete"
     policy = store._safe(upgrade.POLICY)
     upgrade.prepare(store, CID, lambda: policy.write_bytes(b"{}"))
-    first, second, third = store.snapshot().registrations
+    first, second, third, known = store.snapshot().registrations
+    assert known.inbound_only and known.web == "shared"
+    from clytie.assets.store import model_image_access
+
+    with model_image_access(CID, "model", [inbound]):
+        assert await store.bind(CID, "model").read(inbound.asset_id) == b"media"
     assert first.web == "pending" and second.web == "shared" and third.web is None
     with pytest.raises(KeyError):
         await store.bind(CID).read(first.asset_id)

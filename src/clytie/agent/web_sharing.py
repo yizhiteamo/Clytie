@@ -309,11 +309,15 @@ class Sharing:
                 else None
             )
             if link or not sharing:
+                try:
+                    finished = datetime.fromisoformat(inv["finished_at"])
+                except (ValueError, TypeError):
+                    continue
                 evidence = WebSource(
                     key,
                     ref,
                     inv["trace_id"],
-                    datetime.fromisoformat(inv["finished_at"]),
+                    finished,
                     r["scene"],
                     r["conversation_id"],
                     (inv["plugin_id"], inv["tool"]),
@@ -389,7 +393,7 @@ class Sharing:
 
         def valid(asset_id):
             if asset_id not in by_asset:
-                return False
+                return None
             return (
                 self.current_request()
                 and self.still_admitted()

@@ -369,7 +369,7 @@ class Context:
             delivery = deliveries.get((key, index)) if outgoing and deliveries else None
             if outgoing:
                 asset = parts[index].asset if sub == -1 else None
-                if not asset:
+                if not asset and delivery != ():
                     continue
             elif row:
                 asset = AssetRef.model_validate(row["asset"]) if row.get("asset") else None
@@ -541,6 +541,12 @@ class Context:
                     if part.get("asset"):
                         ref = AssetRef.model_validate(part["asset"])
                         deliveries[row["intent_id"], i] = scope.delivery_source(row, i, ref) or ()
+                    elif (
+                        part["type"] == "image"
+                        and i < len(row["web_image_sources"])
+                        and row["web_image_sources"][i] is None
+                    ):
+                        deliveries[row["intent_id"], i] = ()
         tables["deliveries"] = deliveries
         tables["mention_names"] = self.read_mention_names(conversation, tables, messages, quotes)
         return tables

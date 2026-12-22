@@ -40,9 +40,14 @@ def inspect_image(store, cid, ref, limit):
 
     resolved = store.resolve(store.snapshot(), cid, ref.asset_id)
     if ref.size > limit or ref.size != resolved.registration.size:
-        raise ValueError("too_large")
+        return None
     data = store.read_resolved(resolved)
-    image = normalize_image(data, limit, flatten_apng=True, static_gif_png=True)
+    try:
+        image = normalize_image(data, limit, flatten_apng=True, static_gif_png=True)
+    except Exception:
+        # A decoder failure is local to this image. Storage and publication
+        # faults must reach the normal tool failure path.
+        return None
     return image, image.data != data
 
 
@@ -66,9 +71,12 @@ async def verify_material(host, runtime, frame, result, deadline):
             if remaining <= 0:
                 break
             inspect = partial(inspect_image, store, frame.cid, ref, fetcher.max_bytes)
-            image, converted = await fetcher.inspect_outgoing(
+            decoded = await fetcher.inspect_outgoing(
                 inspect, frame.call.cancel, timeout_s=remaining
             )
+            if decoded is None:
+                continue
+            image, converted = decoded
             if converted:
                 remaining = deadline - host.clock.monotonic()
                 if remaining <= 0:
@@ -95,9 +103,6 @@ async def verify_material(host, runtime, frame, result, deadline):
             break
         except TimeoutError:
             break
-        except Exception:
-            # A corrupt or unavailable image does not invalidate the page's text.
-            continue
 
     if frame.call.cancel.reason != "deadline":
         frame.check()

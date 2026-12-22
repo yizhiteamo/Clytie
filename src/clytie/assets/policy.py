@@ -70,6 +70,16 @@ class Policy:
         return dict(image=self.image.dump(), material=self.material.dump())
 
 
+class Suspended:
+    """A failed settings commit cannot grant reads or authorize deletion."""
+
+    def allows(self, acquired, finished, now):
+        return False
+
+    def active(self, row, now):
+        return False
+
+
 def configured(config):
     return Policy(
         Term(config.get("web_image_cache", {}).get("retention_days", 7)),

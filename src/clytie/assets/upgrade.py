@@ -35,7 +35,7 @@ MARKER = "shared/assets/web-image-upgrade.json"
 
 def classify(snapshot, db, cid, *, frozen=False):
     """Old ownership is ambiguous unless an independent use is attested."""
-    web, products = set(), set()
+    web, products, inbound = set(), set(), set()
     if db.exists():
         # Only standalone SQLite backup copies have no live WAL to consult.
         flags = "?mode=ro&immutable=1" if frozen else "?mode=ro"
@@ -55,10 +55,22 @@ def classify(snapshot, db, cid, *, frozen=False):
                     products.update(
                         AssetRef.model_validate(r).asset_id for r in result.get("assets", ())
                     )
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbound_media'"
+            ).fetchone():
+                from clytie.backup.asset_references import ledger_references
+
+                for (raw,) in conn.execute("SELECT data FROM inbound_media"):
+                    inbound.update(ledger_references("inbound_media", json.loads(raw)))
     for row in snapshot.registrations:
         if row.companion_id != cid or row.asset_id not in web:
             yield row
-        elif row.asset_id in products or row.appearance_only or row.shared_with:
+        elif (
+            row.asset_id in products
+            or row.appearance_only
+            or row.shared_with
+            or (row.inbound_only and row.asset_id in inbound)
+        ):
             yield replace(row, web="shared")
         else:
             # Old converted images could also be inbound media. Neither the

@@ -13,10 +13,12 @@ from .runner import CheckFailed, exchange, launch
 from .sessions import Prompt, Row, SessionHandoff
 
 
-def failure(code, quota=None):
+def failure(code, quota=None, usage=None):
     if code in ("deadline", "cancelled"):
         return ModelTurn(finish=code, usage={})
-    return ModelTurn(finish="error", usage={}, error=dict(code=code, message=""), quota=quota)
+    return ModelTurn(
+        finish="error", usage=usage or {}, error=dict(code=code, message=""), quota=quota
+    )
 
 
 def stops_selection(code):
@@ -145,6 +147,7 @@ class Model:
         preserve = stops_selection if req.reply_image_candidates else None
         code = None
         status = None
+        measured = None
         result = None
         images = []
         stats = dict(mode="resident", item_types=[], startup_warnings=0) if self.resident else {}
@@ -233,6 +236,7 @@ class Model:
             code = "unavailable"
         except CheckFailed as exc:
             code = str(exc)
+            measured = exc.usage
             if exc.cleanup_failed:
                 status = "exchange_cleanup"
                 self._log(self.ctx.log.warning, "cli_model.cleanup_failed", code=status)
@@ -258,5 +262,9 @@ class Model:
                     raise
                 self._log(self.ctx.log.warning, "cli_model.status_write_failed")
         return failure(
-            code, self.reader.latest if code == "quota_exhausted" and self.reader else None
+            code,
+            self.reader.latest
+            if (code == "quota_exhausted" or measured is not None) and self.reader
+            else None,
+            measured,
         )

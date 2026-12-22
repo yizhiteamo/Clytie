@@ -55,6 +55,7 @@ class Companion:
         self.host.feed_backends[cid] = (self._feed_submit, self._feed_result, self._feed_stats)
         self.runtime = LedgerRuntime(home, cid, clock, log=self.log)
         self.runtime.owner_managed = True
+        self.web_maintenance = None
         self.storage_owner = None
         self.stop_finalization = None
         self._storage_close_stage = None
@@ -168,6 +169,20 @@ class Companion:
             raise StartupBlocked("migration_blocked") from None
         if self.stop_requested():
             return False
+        from clytie.assets.maintenance import initialize
+        from clytie.plugin_host.support import finish_cleanup
+
+        try:
+            active, cancelled = await finish_cleanup(
+                asyncio.to_thread(initialize, self.host.asset_store, self.cid, config)
+            )
+            if cancelled:
+                raise asyncio.CancelledError
+        except (OSError, ValueError, OperationBusy):
+            self.log.warning("web_cache_unavailable")
+            raise StartupBlocked("migration_blocked") from None
+        if not active:
+            self.log.warning("web_cache_unavailable")
         self.host.configure_report(report)
         ledger = await self._open_storage()
         # 重启修正先于插件启动；状态回应仍由 Agent.start 初始化。
@@ -286,6 +301,20 @@ class Companion:
         await self.refresh_health()
         self._notice_start_pending = self.agent.reply_notices.generated
         self._start_reply_notices_when_online()
+        from clytie.assets.maintenance import WebMaintenance
+        from clytie.config.assets import companion_dependencies
+
+        def dependencies():
+            return set(self.agent._appearance_assets()) | {
+                r["asset_id"]
+                for r in companion_dependencies(self.report, self.cid, self.host.manifests)
+            }
+
+        if active:
+            store = self.host.asset_store
+            job = WebMaintenance(store, ledger, self.cid, dependencies, self.log)
+            store.reclaim_web = job.step
+            self.web_maintenance = asyncio.create_task(job.maintain())
         return True
 
     def _start_reply_notices_when_online(self):
@@ -472,6 +501,11 @@ class Companion:
         return await run_sync(ledger, function, *args, **kwargs)
 
     async def _stop(self, mode, *, orphan=False):
+        if self.web_maintenance:
+            self.host.asset_store.reclaim_web = None
+            self.web_maintenance.cancel()
+            await asyncio.gather(self.web_maintenance, return_exceptions=True)
+            self.web_maintenance = None
         self.host.proactive_backends.pop(self.cid, None)
         self.host.feed_backends.pop(self.cid, None)
         if mode == "cancel" or self.escalated.is_set():

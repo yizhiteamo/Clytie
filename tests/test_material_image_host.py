@@ -401,3 +401,32 @@ async def test_raw_and_converted_writes_restricted_before_return(tmp_path):
                 await reader.ctx.assets.read(ref.asset_id)
     finally:
         await h.close()
+
+
+@pytest.mark.parametrize("disk_error", [False, True])
+async def test_conversion_respects_storage_failure_and_quota(tmp_path, monkeypatch, disk_error):
+    h, reader, _ = await setup_host(tmp_path)
+    data = image_bytes("GIF")
+
+    async def execute(plan, inv, cancel):
+        ref = await reader.ctx.asset_writer.put(data, "image/gif", "fixture")
+        if disk_error:
+
+            def fail(*args, **kwargs):
+                raise OSError("fixture")
+
+            monkeypatch.setattr(h.asset_store, "_publish", fail)
+        return page(plan, [ref])
+
+    reader.run_tool = execute
+    h.asset_store.max_web_bytes = 1024 if disk_error else len(data)
+    try:
+        result = await invoke(h)
+        if disk_error:
+            assert result.status == "error" and result.material is None
+        else:
+            assert result.status == "ok" and not result.material.images
+            assert "额度" in result.content and result.material.text
+        assert h.asset_store.web_bytes() == len(data)
+    finally:
+        await h.close()

@@ -1929,6 +1929,9 @@ async def test_selection_across_errors(tmp_path, retain, case, code, reason):
             srv.out.put_nowait(None)
         result = await job
         assert result.error.code == code and not result.reply_images
+        if case == "caption":
+            assert (result.usage.input_tokens, result.usage.output_tokens) == (21, 2)
+            assert result.quota and result.quota.windows[0].remaining_ratio == 0.79
         assert service.reason == reason and conn.dead == bool(reason)
         await spin(service.ready.is_set)
         assert not await service.connection.loaded()
@@ -2538,7 +2541,7 @@ async def test_empty_completion_during_delete_failure(tmp_path, network):
 
 
 @pytest.mark.parametrize(
-    "early", ["blocked", "error", "auth_invalid", "encoding", "warning", "matched"]
+    "early", ["blocked", "error", "auth_invalid", "encoding", "warning", "matched", "tool"]
 )
 async def test_unconfirmed_items(tmp_path, monkeypatch, early):
     ctx = await context(tmp_path, sessions=True)
@@ -2570,6 +2573,8 @@ async def test_unconfirmed_items(tmp_path, monkeypatch, early):
                     item=dict(type="error"),
                     code="content_filter",
                 )
+            elif early == "tool":
+                srv.notify(key, "item/completed", turnId=tid, item=dict(type="commandExecution"))
             elif early == "auth_invalid":
                 srv.notify(key, "error", turnId=tid, error=dict(message=ERRORS[early]))
             elif early == "encoding":
@@ -2594,6 +2599,12 @@ async def test_unconfirmed_items(tmp_path, monkeypatch, early):
         with monkeypatch.context() as patch:
             patch.setattr(srv, "write", issue)
             turn = await generate(p, req)
+        if early == "tool":
+            assert turn.error.code == "tool_activity"
+            await spin(service.ready.is_set)
+            assert conn.dead and srv.closed and service.reason == "tool_activity"
+            assert service.connection is not conn and not conn.turns
+            return
         assert turn.error.code == {"matched": "invalid_response", "error": "cli_failed"}.get(
             early, "transient"
         )

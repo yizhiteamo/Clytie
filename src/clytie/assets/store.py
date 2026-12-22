@@ -8,7 +8,9 @@ import json
 import os
 import re
 import stat
+import threading
 import uuid
+from collections import Counter
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -21,6 +23,20 @@ from clytie.sdk.types import AssetRef
 
 class AssetError(ValueError):
     """稳定错误码；不返回来源文本或私有路径。"""
+
+
+_web_writes = ContextVar("web_writes", default=None)
+
+
+@contextmanager
+def web_writes():
+    """Keep verified tool inputs alive until invocation finalization commits."""
+    with ExitStack() as pins:
+        binding = _web_writes.set(pins)
+        try:
+            yield
+        finally:
+            _web_writes.reset(binding)
 
 
 _delivery_grant = ContextVar("web_image_delivery", default=None)
@@ -256,6 +272,20 @@ class AssetStore:
         self.registry_path = self._safe("shared/assets/registry.json")
         self.max_web_bytes = 2_000_000_000
         self.reclaim_web = None
+        self.pins = Counter()
+        self.pin_lock = threading.Lock()
+
+    @contextmanager
+    def hold(self, aid):
+        with self.pin_lock:
+            self.pins[aid] += 1
+        try:
+            yield
+        finally:
+            with self.pin_lock:
+                self.pins[aid] -= 1
+                if not self.pins[aid]:
+                    del self.pins[aid]
 
     def web_bytes(self):
         from .capacity import usage
@@ -273,6 +303,9 @@ class AssetStore:
 
         from .capacity import publish
 
+        pins = _web_writes.get()
+        if pins is not None:
+            pins.enter_context(self.hold(hashlib.sha256(data).hexdigest()))
         for retry in (False, True):
             try:
                 return await asyncio.to_thread(
@@ -330,6 +363,10 @@ class AssetStore:
         return b"".join(self.iter_resolved(resolved))
 
     def iter_resolved(self, resolved, *, check=None, reader=None):
+        with self.hold(resolved.registration.asset_id):
+            yield from self._iter(resolved, check=check, reader=reader)
+
+    def _iter(self, resolved, *, check, reader):
         """固定授权、路径及身份；捕获后无需查最新登记，也不按哈希找替代文件。"""
         row = resolved.registration
         if resolved.companion_id not in (row.companion_id, *row.shared_with):
@@ -563,6 +600,12 @@ class AssetStore:
         return self._prepare_registration(row)
 
     async def put(self, companion_id, data, media_type, origin, *, inbound_only=False):
+        with self.hold(hashlib.sha256(data).hexdigest()):
+            return await self._put(
+                companion_id, data, media_type, origin, inbound_only=inbound_only
+            )
+
+    async def _put(self, companion_id, data, media_type, origin, *, inbound_only):
         cid = identifier(companion_id)
         resolved, expected = await asyncio.to_thread(
             self._stage_put, cid, data, media_type, origin, inbound_only=inbound_only
@@ -620,25 +663,28 @@ class BoundAssets:
                 not grant
                 or grant[:2] != (self._companion_id, self._plugin_id)
                 or asset_id not in grant[2]
-                or (
-                    resolved.registration.web
-                    and not resolved.registration.inbound_only
-                    and (not grant[4] or not grant[4](asset_id))
-                )
             ):
                 raise KeyError(asset_id)
+            if resolved.registration.web:
+                verified = grant[4](asset_id) if grant[4] else None
+                if verified is False or (
+                    verified is None and not resolved.registration.inbound_only
+                ):
+                    raise KeyError(asset_id)
         return resolved
 
     async def info(self, asset_id):
-        resolved = self._resolve(asset_id)
-        await asyncio.to_thread(self._store.verify_resolved, resolved)
+        with self._store.hold(asset_id):
+            resolved = self._resolve(asset_id)
+            await asyncio.to_thread(self._store.verify_resolved, resolved)
         grant = _current_model_grant()
         if grant and grant[:2] == (self._companion_id, self._plugin_id) and asset_id in grant[2]:
             return grant[2][asset_id]
         return resolved.registration.ref()
 
     async def read(self, asset_id):
-        return await asyncio.to_thread(self._store.read_resolved, self._resolve(asset_id))
+        with self._store.hold(asset_id):
+            return await asyncio.to_thread(self._store.read_resolved, self._resolve(asset_id))
 
     async def path(self, asset_id):
         resolved = self._resolve(asset_id)

@@ -266,3 +266,43 @@ async def test_connect_failure_uses_error_code_not_message(tmp_path, monkeypatch
                 await runtime.start()
     finally:
         await runtime.stop()
+
+
+async def test_web_cache_activation_before_plugins_and_independent_maintenance(
+    tmp_path, monkeypatch
+):
+    home = home_copy(tmp_path)
+    cid = "companion_a"
+    path = home / "companions" / cid / "companion.yaml"
+    config = yaml.safe_load(path.read_bytes())
+    config["web_image_cache"] = {"retention_days": 2, "max_bytes": 10}
+    config.setdefault("ledger", {})["content_retention_days"] = 3
+    path.write_text(yaml.safe_dump(config), encoding="utf8")
+    clock = MockClock()
+    runtime = Companion(home, cid, clock)
+    try:
+        assert await runtime.start()
+        store = runtime.host.asset_store
+        assert store.web_policy.image.days == 2 and store.web_policy.material.days == 3
+        assert store.max_web_bytes == 10
+        ref = await store.put_web(cid, b"discard", "image/png", "fixture")
+        await store.reclaim_web()
+        assert not (store.root / "objects" / ref.asset_id).exists()
+    finally:
+        await runtime.stop()
+    assert store.reclaim_web is None
+    from clytie.assets import policy
+
+    def fail(*args, **kwargs):
+        raise OSError("policy not saved")
+
+    monkeypatch.setattr(policy, "atomic_write", fail)
+    offline = Companion(home, cid, clock)
+    try:
+        assert await offline.start()
+        paused = offline.host.asset_store
+        assert paused.reclaim_web is None
+        assert not paused.web_policy.allows(clock.now(), clock.now(), clock.now())
+        assert any(name == "web_cache_unavailable" for _, name, _ in offline.log.entries)
+    finally:
+        await offline.stop()
