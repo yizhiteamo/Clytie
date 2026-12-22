@@ -97,13 +97,17 @@ class AssetRegistration:
     shared_with: tuple[str, ...] = ()
     inbound_only: bool = False
     appearance_only: bool = False
+    # A shared web use keeps the existing product, appearance or inbound rights.
+    web: str | None = None
 
     @property
     def restricted(self):
-        return self.inbound_only or self.appearance_only
+        return self.inbound_only or self.appearance_only or self.web in ("exclusive", "pending")
 
     def as_dict(self):
         value = {**self.__dict__, "shared_with": list(self.shared_with)}
+        if self.web is None:
+            del value["web"]
         if not self.inbound_only:
             del value["inbound_only"]
         if not self.appearance_only:
@@ -120,10 +124,11 @@ class AssetRegistration:
 class AssetSnapshot:
     revision: str
     registrations: tuple[AssetRegistration, ...]
+    format: int = 1
 
     def as_dict(self):
         return {
-            "format": 1,
+            "format": self.format,
             "revision": self.revision,
             "registrations": [row.as_dict() for row in self.registrations],
         }
@@ -141,7 +146,11 @@ class ResolvedAsset:
 def validate_registry(value):
     """校验持久格式及授权/路径；不读取文件，供捕获及恢复使用。"""
     try:
-        if set(value) != {"format", "revision", "registrations"} or value["format"] != 1:
+        if (
+            set(value) != {"format", "revision", "registrations"}
+            or type(value["format"]) is not int
+            or value["format"] not in (1, 2)
+        ):
             raise ValueError
         revision = value["revision"]
         if not isinstance(revision, str) or not re.fullmatch(r"0|[0-9a-f]{32}", revision):
@@ -150,7 +159,12 @@ def validate_registry(value):
             raise ValueError
         rows, keys, access = [], set(), {}
         for raw in value["registrations"]:
-            if set(raw) - {"inbound_only", "appearance_only"} != {
+            web = raw.get("web")
+            if "web" in raw and (
+                value["format"] != 2 or web not in ("pending", "shared", "exclusive")
+            ):
+                raise ValueError
+            if set(raw) - {"inbound_only", "appearance_only", "web"} != {
                 "companion_id",
                 "asset_id",
                 "size",
@@ -190,7 +204,11 @@ def validate_registry(value):
             restricted = raw.get("inbound_only", False)
             appearance = raw.get("appearance_only", False)
             if (
-                type(restricted) is not bool
+                web in ("exclusive", "pending")
+                and (restricted or appearance or shares)
+                or web == "exclusive"
+                and path != shared_path
+                or type(restricted) is not bool
                 or type(appearance) is not bool
                 or (restricted or appearance)
                 and shares
@@ -208,6 +226,7 @@ def validate_registry(value):
                 shares,
                 restricted,
                 appearance,
+                web,
             )
             # 同一接收者不能遇到两个不同来源候选，连相同字节也不猜来源。
             for recipient in (cid, *shares):
@@ -225,7 +244,7 @@ def validate_registry(value):
             ):
                 raise ValueError
             paths[key] = row
-        return AssetSnapshot(revision, tuple(rows))
+        return AssetSnapshot(revision, tuple(rows), value["format"])
     except (KeyError, TypeError, ValueError) as exc:
         raise AssetError("asset_registry_invalid") from exc
 
@@ -333,8 +352,10 @@ class AssetStore:
         except OSError as exc:
             raise AssetError("asset_unavailable") from exc
 
-    def _save(self, rows):
-        value = AssetSnapshot(uuid.uuid4().hex, tuple(rows)).as_dict()
+    def _save(self, rows, *, version=None):
+        if version is None:
+            version = self.snapshot().format
+        value = AssetSnapshot(uuid.uuid4().hex, tuple(rows), version).as_dict()
         validate_registry(value)
         atomic_write(
             self._safe("shared/assets/registry.json"), canonical(value), retry_sharing=True

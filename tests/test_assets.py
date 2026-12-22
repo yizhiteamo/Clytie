@@ -136,7 +136,7 @@ async def test_registry_rejects_conflicting_authorization_and_paths(store):
     for mutation in ("unknown_format", "duplicate", "foreign_path", "invalid_cid"):
         candidate = json.loads(json.dumps(value))
         if mutation == "unknown_format":
-            candidate["format"] = 2
+            candidate["format"] = 3
         elif mutation == "duplicate":
             candidate["registrations"].append(candidate["registrations"][0])
         elif mutation == "foreign_path":
