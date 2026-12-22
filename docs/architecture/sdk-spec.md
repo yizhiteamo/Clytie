@@ -742,4 +742,5 @@ backup.snapshot 的 capture 不得重入被捕获屏障暂停的本体存储队�
 - `contributes.tools[]` 的 `web_image_source` 和 `supports_image_task` 均为可选布尔值，默认 `false`。后者要求轻量工具在参数 Schema 声明可选布尔值 `image_task`，缺省为 `false`。声明、授权、接单见 [B26 第 3、4 节](web-image-sharing-spec.md)。
 - `contributes.tools[].asset_use` 为可选枚举。`material` 仅允许写入资料图，`product` 仅允许独立产物写入。声明须有 `assets.write`，调用时仍须获准。`web_image_source: true` 隐含 `material`。`product` 不得与网页来源或轻量工具并用。按清单错误报告未知值、冲突、缺权限或版本下限不符的字段位置，不得按普通写入继续。
 - 复用 `ctx.asset_writer.put` 和 `AssetRef`。在调用准备前绑定唯一用途。只有本次资料写入的图片才能用于本次 `Material.images`。旧轻量资料工具按原限制写入。旧非轻量工具同时具备公网和写入能力且用途不明确时，在相应写入前停止并提示适配，保留可独立运行的文字功能。无关创作工具沿用原契约。
+- 新增公开异常 `clytie.sdk.AssetQuotaExceeded`，继承 `Exception`。`AssetWriter.put` 的参数和成功返回的 `AssetRef` 不变。仅在[网页图缓存额度](web-image-sharing-spec.md)不足且按规定复核仍无法新增占用时抛出。按异常类型识别，不能依赖异常文字。资料工具跳过相应图片，保留可用文字和其余图片。纯图请求须说明无法保存。磁盘写满、登记失败及取消不得转换为该异常。独立作品不使用网页额度。
 - 采用新契约的插件将 `requires.sdk` 下限设为 0.43。旧声明不补授权限。`Material.images`、`ToolResult.assets` 与 `DeliveryIntent` 的公共含义不变。账本关联仅由本体保存。详见 [ADR 0067](../adr/0067-web-image-sharing.md) 和 [ADR 0069](../adr/0069-web-image-lifecycle.md)。
