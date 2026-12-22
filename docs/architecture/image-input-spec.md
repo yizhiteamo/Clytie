@@ -63,6 +63,7 @@
 - 本体在调用插件的 `prepare` 之前处理 `images`：
   - 编号不在本次上下文中：返回 `invalid_request`，告诉她"没有图片 #n"；
   - 图片没能加载、格式不支持、已经过期：返回 `invalid_request`，告诉她"图片 #n 没能加载"；
+  - 请求含网页资料图或与其关联的历史出站图时，发放临时引用前按 [网页图片分享第 3.3 节](web-image-sharing-spec.md) 复核会话准入。失去准入或无法确认时，不发放引用，不调用插件。仅关闭分享不影响已获准的改图。
   - 全部有效时，按她写的顺序换成临时引用。动图交出的是已经存下的第一帧。
 - 插件在 `Invocation.images` 中拿到这些临时引用（第 8 节），用 `ctx.assets.info`、`ctx.assets.read` 读取。
 - 临时引用和 `appearance.read` 的相同（comic-spec §8.1）：
