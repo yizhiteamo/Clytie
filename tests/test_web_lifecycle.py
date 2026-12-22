@@ -94,3 +94,65 @@ async def test_interrupted_upgrade_preserves_changed_files(store, monkeypatch):
         upgrade.prepare(store, CID, lambda: None)
     assert previous == store.registry_path.read_bytes()
     assert await store.bind(CID).read(ref.asset_id) == b"original"
+
+
+def test_policy_switch_does_not_visit_inventory(store, monkeypatch):
+    from clytie.assets.policy import activate
+
+    day = 24 * 3600
+    clock = store.clock
+    start = clock.now()
+
+    def forbidden(*args):
+        pytest.fail("inventory read on policy path")
+
+    monkeypatch.setattr(store, "snapshot", forbidden)
+    monkeypatch.setattr(store, "_lock", forbidden)
+
+    def switch(days, article=None):
+        return activate(
+            store,
+            {
+                "web_image_cache": {"retention_days": days},
+                "ledger": {"content_retention_days": article},
+            },
+        )
+
+    policy = switch(7)
+    clock.advance(2 * day)
+    second = clock.now()
+    clock.advance(3 * day)
+    third = clock.now()
+    clock.advance(2 * day)
+    assert not policy.allows(start, start, clock.now())
+    policy = switch(30)
+    assert not policy.allows(start, start, clock.now())
+    assert policy.allows(second, second, clock.now())
+    policy = switch(3)
+    assert not policy.allows(second, second, clock.now())
+    assert policy.allows(third, third, clock.now())
+    policy = switch(30)
+    assert not policy.allows(second, second, clock.now())
+    assert policy.allows(third, third, clock.now())
+    switch(30, 1)
+    fourth = clock.now()
+    clock.advance(1)
+    finished = clock.now()
+    clock.advance(day - 1)
+    policy = switch(30)
+    assert policy.allows(fourth, finished, clock.now())
+    assert not policy.allows(fourth, fourth, clock.now())
+    switch(3)
+    clock.advance(day * 4)
+    assert not switch(30).allows(fourth, finished, clock.now())
+
+
+def test_corrupt_policy_is_not_reinitialized(store):
+    from clytie.assets.policy import activate
+
+    activate(store, {})
+    path = store.root / "web-image-policy.json"
+    path.write_bytes(b"{}")
+    with pytest.raises(AssetError):
+        activate(store, {})
+    assert path.read_bytes() == b"{}"

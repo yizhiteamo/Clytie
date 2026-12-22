@@ -1095,6 +1095,12 @@ def load_home(
         for role, tools in _entries(data.get("permissions")).items():
             if role != "owner" and isinstance(tools, list) and "*" in tools:
                 reader.issue(file, ("permissions", role), "wildcard allowed only for owner", tools)
+        for key, value in _entries(data.get("web_image_cache")).items():
+            maximum = 3_652_059 if key == "retention_days" else 2**63 - 1
+            if type(value) is not int or not 1 <= value <= maximum:
+                reader.issue(
+                    file, ("web_image_cache", key), f"integer between 1 and {maximum}", value
+                )
         sharing = _entries(data.get("web_image_sharing"))
         scopes = [
             (("tool_scopes", tool), scope)

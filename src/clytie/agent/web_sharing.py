@@ -3,10 +3,11 @@
 import asyncio
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
 from clytie.abilities import RoleAccess, scope_allows_role, tool_access
+from clytie.assets.policy import current as web_policy
 from clytie.kernel.ledger import WebImageReads
 from clytie.plugin_host.registry import requires_sdk_at_least
 from clytie.plugin_host.support import CaptionCommits
@@ -115,12 +116,13 @@ class WebSource:
     provider: tuple
     link: str | None
 
+    acquired: str | None
+
     def active(self, scope):
         a = scope.agent
-        days = a.config.get("ledger", {}).get("content_retention_days")
         record = dict(scene=self.scene, conversation_id=self.conversation_id)
-        return a.context.visible(record, scope.conversation) and (
-            not days or a.clock.now() < self.finished + timedelta(days=days)
+        return a.context.visible(record, scope.conversation) and web_policy(a).allows(
+            self.acquired, self.finished, a.clock.now()
         )
 
     def current(self, scope, slot):
@@ -316,6 +318,7 @@ class Sharing:
                     r["conversation_id"],
                     (inv["plugin_id"], inv["tool"]),
                     link,
+                    inv.get("web_images_acquired_at", inv["finished_at"]),
                 )
                 if evidence.active(self):
                     a.ledger.watch_web_reads(self.reads, r)
@@ -514,16 +517,11 @@ class Selection:
         _, sources = self.delivery_state(self.scope.trace)
         for gate in sorted(self.gates, key=id):
             stack.enter_context(gate.lock)
-        retained = self.scope.agent.config.get("ledger", {}).get("content_retention_days")
-        expires = (
-            min(v.finished for v in self.origins.values()) + timedelta(days=retained)
-            if retained
-            else None
-        )
+        policy = web_policy(self.scope.agent)
         matched = self.matches(sources)
         return lambda now: (
             matched
-            and (expires is None or now < expires)
+            and all(policy.allows(v.acquired, v.finished, now) for v in self.origins.values())
             and not any(g.retired.is_set() for g in self.gates)
         )
 
@@ -648,7 +646,7 @@ def previous_shares(scope, ledger, events, shown, reference, offsets):
     }
     if not explicit and not traces:
         return reference
-    days = scope.agent.config.get("ledger", {}).get("content_retention_days")
+    policy = web_policy(scope.agent)
     slots = {}
     links = {}
     referenced = {
@@ -666,9 +664,7 @@ def previous_shares(scope, ledger, events, shown, reference, offsets):
             or inv["status"] != "ok"
             or inv["trace_id"] not in records
             or (inv["plugin_id"], inv["tool"]) not in allowed
-            or days
-            and datetime.fromisoformat(inv["finished_at"]) + timedelta(days=days)
-            <= scope.agent.clock.now()
+            or not policy.active(inv, scope.agent.clock.now())
         ):
             continue
         material = (inv["result"] or {}).get("material")

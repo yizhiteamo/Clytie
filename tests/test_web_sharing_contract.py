@@ -183,3 +183,26 @@ async def test_restricted_delivery_revocation_inherited_by_children(tmp_path):
             await platform.read(refs[0].asset_id)
     done.set()
     await child
+
+
+@pytest.mark.parametrize(
+    "key,bad",
+    [
+        ("retention_days", 1.0),
+        ("max_bytes", True),
+        ("retention_days", 0),
+        ("max_bytes", 2**64),
+        ("unknown", 1),
+    ],
+)
+def test_cache_config_types(tmp_path, key, bad):
+    home, repo, _, data = make_home(tmp_path)
+    path = home / "companions/companion_a/companion.yaml"
+    data["web_image_cache"] = {"retention_days": 7, "max_bytes": 42}
+    write_yaml(path, data)
+    assert not load_home(home, repo_root=repo).errors
+    data["web_image_cache"][key] = bad
+    write_yaml(path, data)
+    assert any(
+        e.pointer.startswith("/web_image_cache") for e in load_home(home, repo_root=repo).errors
+    )

@@ -22,7 +22,10 @@ _frame = ContextVar("plugin_invocation", default=(None, False, None))
 class ToolAssetWrites:
     cid: str
     pid: str
-    refs: dict[str, AssetRef] | None
+    refs: dict | None
+
+
+ACQUIRED = object()  # Host observation carried with the prepare receipts.
 
 
 def current_writes(cid, pid):

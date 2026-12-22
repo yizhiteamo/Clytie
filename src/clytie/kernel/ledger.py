@@ -1056,6 +1056,13 @@ class Ledger:
                 self.audit("late_result", trace_id=inv["trace_id"], content=content)
                 return False
             if (
+                isinstance(result, HostedToolResult)
+                and result.web_images_acquired_at
+                and result.material
+                and result.material.images
+            ):
+                inv["web_images_acquired_at"] = result.web_images_acquired_at.isoformat()
+            if (
                 web_images_shareable
                 and isinstance(result, HostedToolResult)
                 and result.status == "ok"

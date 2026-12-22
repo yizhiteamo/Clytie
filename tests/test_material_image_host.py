@@ -287,8 +287,11 @@ async def test_prepare_write_belongs_to_same_call(tmp_path, entry):
 
     h, reader, _ = await setup_host(tmp_path)
 
+    acquired = h.clock.now()
+
     async def prepare(call, inv):
         ref = await reader.ctx.asset_writer.put(image_bytes(), "image/png", "prepare")
+        h.clock.advance(1)
         return Plan(
             summary="page", heavy=False, data={"call_id": call.call_id, "ref": ref.model_dump()}
         )
@@ -311,6 +314,8 @@ async def test_prepare_write_belongs_to_same_call(tmp_path, entry):
             )
             result = await capability.execute(plan, inv, CancelToken())
         assert result.status == "ok" and len(result.material.images) == 1
+        assert result.web_images_acquired_at == acquired
+        assert "web_images_acquired_at" not in result.model_dump()
     finally:
         await h.close()
 

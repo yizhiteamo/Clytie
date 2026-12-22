@@ -1,6 +1,7 @@
 """Host-only verification for images returned with single-source material."""
 
 from contextvars import ContextVar
+from datetime import datetime
 from functools import partial
 
 from pydantic import Field
@@ -8,7 +9,7 @@ from pydantic import Field
 from clytie.sdk import Cancelled
 from clytie.sdk.types import ToolResult
 
-from .invocations import current_writes
+from .invocations import ACQUIRED, current_writes
 from .support import timed
 
 # The kernel may cap a tool or reuse an earlier task deadline.
@@ -19,6 +20,7 @@ RESULT_RESERVE_S = 1
 
 class HostedToolResult(ToolResult):
     # Only the ledger persists these observations, separately from the SDK result.
+    web_images_acquired_at: datetime | None = Field(default=None, exclude=True)
     first_frames: tuple[bool, ...] = Field(default=(), exclude=True)
     rejected_images: int = Field(default=0, exclude=True)
     source_image_bytes: int = Field(default=0, exclude=True)
@@ -102,6 +104,7 @@ async def verify_material(host, runtime, frame, result, deadline):
             "content": content,
             "material": result.material.model_copy(update={"images": refs}),
         },
+        web_images_acquired_at=writes[ACQUIRED],
         first_frames=tuple(first_frames),
         rejected_images=rejected,
         source_image_bytes=sum(ref.size for ref in sources),

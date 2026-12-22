@@ -17,7 +17,7 @@ from clytie.sdk.types import (
     ProcessResult,
 )
 
-from .invocations import AppearanceReader, current_frame, current_writes
+from .invocations import ACQUIRED, AppearanceReader, current_frame, current_writes
 from .memory import memory_view
 from .support import json_copy, timed
 from .surface import surface
@@ -30,14 +30,16 @@ class BackendUnavailable(ValueError):
 
 
 class AssetWriter:
-    def __init__(self, backend, cid, pid):
+    def __init__(self, backend, cid, pid, clock):
         self._backend = backend
-        self._cid, self._pid = cid, pid
+        self._cid, self._pid, self._clock = cid, pid, clock
 
     async def put(self, data, media_type, origin):
-        ref = AssetRef.model_validate(await self._backend.put(bytes(data), media_type, origin))
         writes = current_writes(self._cid, self._pid)
         if writes is not None:
+            writes.setdefault(ACQUIRED, self._clock.now())
+        ref = AssetRef.model_validate(await self._backend.put(bytes(data), media_type, origin))
+        if writes is not None and current_writes(self._cid, self._pid) is writes:
             writes[ref.asset_id] = ref
         return ref
 
@@ -473,7 +475,7 @@ def build_context(host, runtime, config, backends, *, permissions=None, migratio
         elif name == "model":
             backend = Model(backend, host.log)
         elif name == "asset_writer":
-            backend = AssetWriter(backend, runtime.companion_id, manifest.id)
+            backend = AssetWriter(backend, runtime.companion_id, manifest.id, host.clock)
         elif name == "peer":
             backend = Peer(backend)
         elif name == "proactive":

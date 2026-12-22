@@ -1150,6 +1150,14 @@
       },
       "additionalProperties": false
     },
+    "web_image_cache": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "retention_days": {"type": "integer", "minimum": 1},
+        "max_bytes": {"type": "integer", "minimum": 1}
+      }
+    },
     "web_image_sharing": {
       "type": "object",
       "additionalProperties": false,
