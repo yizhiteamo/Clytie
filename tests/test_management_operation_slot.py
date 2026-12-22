@@ -5,6 +5,7 @@ import threading
 
 import pytest
 
+from clytie.api.management_io import settle
 from clytie.api.management_journal import Journal
 from clytie.api.management_worker import execute
 from clytie.api.memory import MemoryAPI
@@ -116,6 +117,33 @@ def connected(runtime, operation):
     return channel, control, session, frames
 
 
+async def backup_result(operation, frames):
+    # The deadline belongs to the test. Cancelling execute() would leave its
+    # shielded worker behind, or interrupt offline recovery while it holds the gate.
+    task = asyncio.create_task(operation)
+    try:
+        return await timed(asyncio.shield(task), SystemClock(), 15)
+    except (TimeoutError, asyncio.CancelledError) as failure:
+        if isinstance(failure, TimeoutError) and not task.done():
+            actions = [frame["arguments"]["action"] for frame in frames]
+            counts = {key: actions.count(key) for key in ("acquire", "charge", "release")}
+            print("Backup I/O requests at deadline", counts)
+        try:
+            await settle(task)
+        except (Exception, asyncio.CancelledError) as late:
+            if late is not failure:
+                raise failure from late
+        raise
+
+
+async def finish_session(task, control, session):
+    # The test has already released its artificial blocker or resumed the worker.
+    try:
+        await settle(task)
+    finally:
+        await control.ended(session, confirmed=True)
+
+
 async def wait_until(predicate):
     for _ in range(500):
         if predicate():
@@ -149,15 +177,17 @@ async def test_queued_management_cancel_precedes_materializing_and_leaves_owner_
         assert live.value["state"] == "preparing" and "database" not in live.value
         assert (await run_sync(memory, memory.get_raw, record.record_id)).content == record.content
         live.cancel()
-        result = await timed(job, SystemClock(), 5)
+        result = await timed(asyncio.shield(job), SystemClock(), 5)
         assert result["code"] == "cancelled"
         assert control.budget.status()["waiting"] == 0
         assert len([f for f in frames if f["arguments"]["action"] == "acquire"]) == 1
     finally:
         await endpoint.request({"action": "release", "stage": "blocker"})
-        await control.ended(session, confirmed=True)
-        if not job.done():
-            await timed(job, SystemClock(), 5)
+        try:
+            if not job.done():
+                await timed(asyncio.shield(job), SystemClock(), 5)
+        finally:
+            await finish_session(job, control, session)
 
 
 async def test_eof_after_publication_recovers_on_original_owner_without_new_acquire(
@@ -319,6 +349,8 @@ async def test_recovery_authorization_precheck_failure_cannot_launch_worker(tmp_
     assert not launched and not workers.io_control.sessions
 
 
+# Keep just the concurrent snapshot/import cases on one worker.
+@pytest.mark.xdist_group("operation_slot_backup_apply")
 @pytest.mark.parametrize("managed", [False], indirect=True)
 async def test_actual_backup_apply_keeps_normal_charges_across_snapshot_and_owner(
     managed, tmp_path, monkeypatch
@@ -354,7 +386,7 @@ async def test_actual_backup_apply_keeps_normal_charges_across_snapshot_and_owne
 
     monkeypatch.setattr(OperationSlot, "borrow", borrow)
     try:
-        result = await timed(
+        result = await backup_result(
             execute(
                 runtime.home,
                 runtime.cid,
@@ -363,8 +395,7 @@ async def test_actual_backup_apply_keeps_normal_charges_across_snapshot_and_owne
                 clock=runtime.clock,
                 hosted=runtime,
             ),
-            SystemClock(),
-            15,
+            frames,
         )
         assert result["ok"], result
         assert len(await run_sync(memory, memory.all_records)) == 1
@@ -418,13 +449,13 @@ async def test_cancel_during_acquire_or_release_delivery_does_not_leak_slot(
         assert not task.done()
         assert memory._owner.status()["finalizers"] == 1
         resume.set()
-        result = await timed(request, SystemClock(), 5)
+        result = await timed(asyncio.shield(request), SystemClock(), 5)
         assert result["ok"] is (phase == "release")
         assert control.budget.status()["active"] is None
         assert memory._owner.status()["finalizers"] == 0
     finally:
         resume.set()
-        await control.ended(session, confirmed=True)
+        await finish_session(request, control, session)
         # A failed assertion must not hide a retained finalizer by hanging teardown.
         if memory._owner.status()["finalizers"]:
             from clytie.storage.finalization import release_finalizer
@@ -433,6 +464,7 @@ async def test_cancel_during_acquire_or_release_delivery_does_not_leak_slot(
                 release_finalizer(finalizer, executor_finished=True, obligations_complete=True)
 
 
+@pytest.mark.xdist_group("operation_slot_backup_apply")
 async def test_offline_backup_apply_keeps_original_store_and_moves_temporary_validation(
     tmp_path, monkeypatch
 ):
@@ -449,7 +481,7 @@ async def test_offline_backup_apply_keeps_original_store_and_moves_temporary_val
     plan = await api.backup_plan("companion_a", **arguments)
     journal = Journal.create(home, "companion_a", "import/apply", clock)
     runtime = SimpleNamespace(home=home, cid="companion_a", clock=clock)
-    channel, control, session, _ = connected(runtime, journal.value["id"])
+    channel, control, session, frames = connected(runtime, journal.value["id"])
     loop_thread = threading.get_ident()
     validated = []
     original_validate = package._validate_database
@@ -472,7 +504,7 @@ async def test_offline_backup_apply_keeps_original_store_and_moves_temporary_val
     monkeypatch.setattr(package, "_validate_database", validate)
     monkeypatch.setattr(MemoryStore, "transaction", transaction)
     try:
-        result = await timed(
+        result = await backup_result(
             execute(
                 home,
                 "companion_a",
@@ -481,8 +513,7 @@ async def test_offline_backup_apply_keeps_original_store_and_moves_temporary_val
                 clock=clock,
                 io_channel=channel,
             ),
-            clock,
-            15,
+            frames,
         )
         assert result["ok"], result
         assert validated
@@ -492,6 +523,7 @@ async def test_offline_backup_apply_keeps_original_store_and_moves_temporary_val
         await control.ended(session, confirmed=True)
 
 
+@pytest.mark.xdist_group("operation_slot_backup_apply")
 @pytest.mark.parametrize("managed", [False], indirect=True)
 @pytest.mark.parametrize("hosted", [False, True])
 async def test_backup_apply_eof_after_db_commit_preserves_evidence_and_slot(
@@ -544,7 +576,7 @@ async def test_backup_apply_eof_after_db_commit_preserves_evidence_and_slot(
     monkeypatch.setattr(OperationSlot, "borrow", borrow)
     monkeypatch.setattr(Journal, "_recover", recover)
     try:
-        result = await timed(
+        result = await backup_result(
             execute(
                 home,
                 "companion_a",
@@ -554,8 +586,7 @@ async def test_backup_apply_eof_after_db_commit_preserves_evidence_and_slot(
                 hosted=runtime if hosted else None,
                 io_channel=None if hosted else channel,
             ),
-            SystemClock(),
-            15,
+            frames,
         )
         assert result["ok"], result
         saved = Journal.load(journal.path, api.clock)
@@ -580,7 +611,7 @@ async def test_backup_plan_cancellation_still_releases_existing_generation(
     runtime.management_journals = {}
     _, arguments = external_backup(tmp_path / "external")
     journal = Journal.create(runtime.home, runtime.cid, "backup/plan", runtime.clock)
-    _, control, session, _ = connected(runtime, journal.value["id"])
+    _, control, session, frames = connected(runtime, journal.value["id"])
     cancelled, cleaned = [], []
     original = memory_source.BackupMemorySource.failed_generation
 
@@ -596,7 +627,7 @@ async def test_backup_plan_cancellation_still_releases_existing_generation(
     monkeypatch.setattr(memory_source, "_validate_database", cancel)
     monkeypatch.setattr(memory_source.BackupMemorySource, "failed_generation", cleanup)
     try:
-        result = await timed(
+        result = await backup_result(
             execute(
                 runtime.home,
                 runtime.cid,
@@ -605,8 +636,7 @@ async def test_backup_plan_cancellation_still_releases_existing_generation(
                 clock=runtime.clock,
                 hosted=runtime,
             ),
-            SystemClock(),
-            15,
+            frames,
         )
         assert result["code"] == "cancelled"
         assert cancelled and len(cleaned) == 1
