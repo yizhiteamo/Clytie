@@ -12,8 +12,11 @@ from clytie.sdk import CancelToken
 from clytie.sdk.testing.samples import sample_request
 from clytie.sdk.types import ModelTurn
 
+from .manifest_reuse import reuse_repository_manifests  # noqa: F401
 from .test_agent import event, finish, make_agent
 from .test_agent_model_usage import direct
+
+pytestmark = pytest.mark.usefixtures("reuse_repository_manifests")
 
 
 def failure(code="transient"):

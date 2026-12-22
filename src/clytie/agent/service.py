@@ -94,7 +94,7 @@ from .prewrite import Prewrites
 from .proactive_pause import ProactivePause
 from .reply_notices import ReplyNotices
 from .reply_references import parse_reply
-from .routing import BackendStopped, Call, Cursor, ImageDispatch, Routing
+from .routing import BackendStopped, Call, Cursor, ImageDispatch, Routing, error
 from .safety_belt import SafetyBelt
 from .task_context import TaskHistory
 from .video import WATCH, VideoService
@@ -398,6 +398,19 @@ class _ImageTaskReadFailure(Exception):
     code = "storage_read_failed"
 
 
+def _check_image_reply(turn, request):
+    if not turn.reply_images:
+        return turn
+    try:
+        (turn.text or "").encode("utf-8")
+    except UnicodeEncodeError:
+        pass
+    else:
+        if set(turn.reply_images) <= {c.number for c in request.reply_image_candidates}:
+            return turn
+    return error("invalid_response").model_copy(update={"usage": turn.usage})
+
+
 class Agent:
     def __init__(
         self,
@@ -552,8 +565,6 @@ class Agent:
         from clytie.plugin_host.host import PluginFailure
         from clytie.sdk import PluginUnavailable
 
-        from .routing import error
-
         plugin_id, key = target.plugin, target.backend
         if target.dispatch:
             return await self._dispatch_images(*args, scene, conversation_id, target)
@@ -578,13 +589,8 @@ class Agent:
                         scene=scene,
                         conversation_id=conversation_id,
                     )
-                if (
-                    method == "generate"
-                    and answer.reply_images
-                    and not set(answer.reply_images)
-                    <= {c.number for c in args[0].reply_image_candidates}
-                ):
-                    return error("invalid_response").model_copy(update={"usage": answer.usage})
+                if method == "generate":
+                    return _check_image_reply(answer, args[0])
                 return answer
             except (PluginUnavailable, PluginFailure) as exc:
                 if method != "generate" or (
@@ -603,8 +609,6 @@ class Agent:
 
     async def _dispatch_images(self, request, child, scene, conversation_id, route):
         from clytie.assets.store import model_image_access
-
-        from .routing import error
 
         viewer, snapshot, dispatch = route.image_viewer, route.image_context, route.dispatch
         pid, key = route.plugin, route.backend
@@ -668,10 +672,7 @@ class Agent:
                     raise BackendStopped
 
             def observe(turn):
-                if turn.reply_images and not set(turn.reply_images) <= {
-                    c.number for c in submitted.reply_image_candidates
-                }:
-                    turn = error("invalid_response").model_copy(update={"usage": turn.usage})
+                turn = _check_image_reply(turn, submitted)
                 dispatch.returned(turn, child)
                 return turn
 

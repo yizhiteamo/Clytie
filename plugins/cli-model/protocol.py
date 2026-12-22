@@ -214,6 +214,7 @@ def answer(text, usage, names, truncated=False):
                     )
                 return ModelTurn(finish="tool_calls", tool_calls=calls, usage=usage or {})
             if obj["type"] == "image_reply":
+                obj["text"].encode("utf-8")
                 return ModelTurn(
                     text=obj["text"], reply_images=obj["images"], finish="stop", usage=usage or {}
                 )

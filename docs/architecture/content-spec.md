@@ -91,7 +91,7 @@
   - 多个来源（搜索）（实现时补充，2026-11-24）：`url` 为空，`sources` 列出各条来源，每条有 `title`、`url`，能核实时带 `published_at`，最多 10 条。`title` 写成"搜索：<查询>"。
   - `url` 和 `sources` 必须且只能有一个。
   - `web-tools` 的两个工具都填写它；搜索资料的 `text` 是各条结果的标题、链接、日期和摘要，所以取回全文时能看到每个来源。
-- 资料存在原来的调用结果中，跟所在记录一样按场景可见（kernel-spec §13.1），保留期同 `ledger.content_retention_days`。不新增存储表。
+- 资料存在原来的调用结果中，跟所在记录一样按场景可见（kernel-spec §13.1）。正文保留期同 `ledger.content_retention_days`。网页图另受 [B26 第 3.1.1 节](web-image-sharing-spec.md) 的期限约束，不能超过原资料有效期。不新增存储表。
 - 组装上下文时，加入本会话最近 24 小时的资料：
   - `context.material_full_minutes`（默认 15 分钟）以内的，附全文。总长度不超过 `context.material_budget_chars`，从新到旧放，超出的改为一行摘要；
   - 更早的，只附一行：单一来源写 `[资料N] 标题（域名，什么时候读的）`；多个来源写 `[资料N] 搜索：<查询>（N 个来源：前两个域名等，什么时候搜的）`；

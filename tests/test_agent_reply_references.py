@@ -12,10 +12,13 @@ from clytie.agent.policy import text_parts
 from clytie.sdk.types import Conversation, MessageRef, ModelTurn
 
 from .host_helpers import enable
+from .manifest_reuse import reuse_repository_manifests  # noqa: F401
 from .test_agent import event, finish, make_agent
 from .test_agent_acceptance import ECHO
 from .test_agent_judgment import ANSWER, group, history
 from .test_agent_prewrite import draft, timing_agent
+
+pytestmark = pytest.mark.usefixtures("reuse_repository_manifests")
 
 LABEL = re.compile(r"^\[#([0-9]{1,4})\] ")
 

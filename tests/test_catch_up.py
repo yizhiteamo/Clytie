@@ -13,6 +13,7 @@ from clytie.sdk.types import ChannelState, ImagePart, MediaContent
 from clytie.supervisor.catch_up import PlatformCatchUp
 from clytie.supervisor.companion import Companion
 
+from .manifest_reuse import reuse_repository_manifests  # noqa: F401
 from .test_agent import event, finish, make_agent
 from .test_agent_placeholders import with_parts
 from .test_prompt_prefix import (
@@ -24,6 +25,8 @@ from .test_prompt_prefix import (
     user_bodies,
 )
 from .test_vision_image import encoded_image
+
+pytestmark = pytest.mark.usefixtures("reuse_repository_manifests")
 
 
 class Harness:

@@ -363,6 +363,7 @@ async def test_unavailable_credential_does_not_send(setup):
         "safety_violation",
         "content_policy_violation",
         "moderation_blocked",
+        "caption",
         "boolean",
         "path",
         "multiple",
@@ -400,7 +401,7 @@ async def test_final_image_reply_protocol(setup, mode, case, tmp_path):
         "boolean": [True],
         "path": ["file"],
     }.get(case, [8])
-    args = json.dumps({"text": "", "images": images})
+    args = json.dumps({"text": "\ud800" if case == "caption" else "", "images": images})
     calls = [("core_final_image_reply", args)]
     if case == "multiple":
         calls *= 2

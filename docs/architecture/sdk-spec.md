@@ -680,7 +680,7 @@ backup.snapshot 的 capture 不得重入被捕获屏障暂停的本体存储队�
 
 - `ToolResult.material` 新增可选字段 `images: FrozenList[AssetRef]`：资料附带的图片，最多 20 张，只能用在单一来源的资料上，必须是本次调用中由这个插件写入资产库的（web-images-spec §3）。
 - 它不是发出去的产物，和 `assets` 分开；轻量能力的 `assets` 仍须为空，但可以带 `material.images`。
-- 都是新增，已有插件不用修改。用到 `material.images` 的插件，`requires.sdk` 下限为 0.31。决策记录见 ADR 0051。
+- SDK 0.31 的新增项兼容当时的旧插件。B26 的写入用途限制见 SDK 0.43 节。用到 `material.images` 的插件，`requires.sdk` 下限为 0.31。决策记录见 ADR 0051。
 
 ### SDK 0.32 她的动态（D1，2026-12-04）
 
@@ -740,4 +740,7 @@ backup.snapshot 的 capture 不得重入被捕获屏障暂停的本体存储队�
 - `ModelRequest.reply_image_candidates: FrozenList[ReplyImageCandidate]` 默认空。两个字段在列表中各自唯一，位置须对应实际图片段。模型插件按裁剪后的实际输入筛选，不重新映射图号。
 - `ModelTurn.reply_images: FrozenList[int]` 默认空。非空时只允许 `finish=stop` 且无工具调用。按发送次序选择 1 至 4 个不同的候选图号，元素为严格正整数。允许纯图回复。
 - `contributes.tools[]` 的 `web_image_source` 和 `supports_image_task` 均为可选布尔值，默认 `false`。后者要求轻量工具在参数 Schema 声明可选布尔值 `image_task`，缺省为 `false`。声明、授权、接单见 [B26 第 3、4 节](web-image-sharing-spec.md)。
-- 采用新契约的插件将 `requires.sdk` 下限设为 0.43。旧插件保留原行为。`Material.images`、`ToolResult.assets` 与 `DeliveryIntent` 的公共含义不变。账本关联只在本体内部保存。详见 [ADR 0067](../adr/0067-web-image-sharing.md)。
+- `contributes.tools[].asset_use` 为可选枚举。`material` 仅允许写入资料图，`product` 仅允许独立产物写入。声明须有 `assets.write`，调用时仍须获准。`web_image_source: true` 隐含 `material`。`product` 不得与网页来源或轻量工具并用。按清单错误报告未知值、冲突、缺权限或版本下限不符的字段位置，不得按普通写入继续。
+- 复用 `ctx.asset_writer.put` 和 `AssetRef`。在调用准备前绑定唯一用途。只有本次资料写入的图片才能用于本次 `Material.images`。旧轻量资料工具按原限制写入。旧非轻量工具同时具备公网和写入能力且用途不明确时，在相应写入前停止并提示适配，保留可独立运行的文字功能。无关创作工具沿用原契约。
+- 新增公开异常 `clytie.sdk.AssetQuotaExceeded`，继承 `Exception`。`AssetWriter.put` 的参数和成功返回的 `AssetRef` 不变。仅在[网页图缓存额度](web-image-sharing-spec.md)不足且按规定复核仍无法新增占用时抛出。按异常类型识别，不能依赖异常文字。资料工具跳过相应图片，保留可用文字和其余图片。纯图请求须说明无法保存。磁盘写满、登记失败及取消不得转换为该异常。独立作品不使用网页额度。
+- 采用新契约的插件将 `requires.sdk` 下限设为 0.43。旧声明不补授权限。`Material.images`、`ToolResult.assets` 与 `DeliveryIntent` 的公共含义不变。账本关联仅由本体保存。详见 [ADR 0067](../adr/0067-web-image-sharing.md) 和 [ADR 0069](../adr/0069-web-image-lifecycle.md)。

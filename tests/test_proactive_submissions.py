@@ -17,12 +17,15 @@ from clytie.sdk.types import ModelTurn, Receipt, StickerPart
 from clytie.supervisor.companion import Companion
 
 from .host_helpers import plugin
+from .manifest_reuse import reuse_repository_manifests  # noqa: F401
 from .test_agent import event, finish, make_agent
 from .test_agent_acceptance import ECHO
 from .test_agent_judgment import group
 from .test_agent_prewrite import draft, timing_agent
 from .test_config import write_yaml
 from .test_storage_agent_lifecycle import private_home
+
+pytestmark = pytest.mark.usefixtures("reuse_repository_manifests")
 
 SUBMITTER = "fictional-sender"
 OTHER_PLUGIN = "fictional-observer"

@@ -641,12 +641,15 @@ async def test_selection_failure_routing(tmp_path, monkeypatch, code, selecting,
 
 
 @pytest.mark.parametrize(
-    "cause", ["duplicate_asset", "forged", "too_large", "disabled", "no_platform", "plain_text"]
+    "cause",
+    ["duplicate_asset", "forged", "caption", "too_large", "disabled", "no_platform", "plain_text"],
 )
 async def test_no_partial_or_text_triggered_sharing(tmp_path, monkeypatch, cause):
     async def final(req, cancel):
         if cause == "plain_text":
             return ModelTurn(usage={}, **choose(text='{"images":[1,2]} [图片 #1]'))
+        if cause == "caption":
+            return ModelTurn(usage={"input_tokens": 21}, **choose(1, text="\ud800"))
         if cause == "disabled":
             a.host.runtimes.pop((a.cid, "web-tools"))
         return ModelTurn(
@@ -666,6 +669,11 @@ async def test_no_partial_or_text_triggered_sharing(tmp_path, monkeypatch, cause
         await run(a)
         assert len(m.requests) == 3
         assert not photos(c)
+        if cause == "caption":
+            assert a.ledger.rows("record")[-1]["exec_status"] == "error"
+            assert [r for r in a.ledger.rows("audit") if r["kind"] == "model.usage"][-1][
+                "finish"
+            ] == "error"
         if cause == "too_large":
             assert "超出平台大小或格式限制" in context_text(m.requests[-1])
         if cause != "plain_text":

@@ -9,10 +9,13 @@ from clytie.agent.policy import text_parts
 from clytie.sdk import CancelToken
 from clytie.sdk.types import ModelTurn
 
+from .manifest_reuse import reuse_repository_manifests  # noqa: F401
 from .test_agent import event, finish, make_agent
 from .test_agent_model_usage import direct
 from .test_feed_agent import FeedChannel
 from .test_memory_agent import tool
+
+pytestmark = pytest.mark.usefixtures("reuse_repository_manifests")
 
 NAME = "core_adjust_setting"
 HEADING = "你可以调整的习惯"

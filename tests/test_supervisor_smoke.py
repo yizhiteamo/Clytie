@@ -29,6 +29,9 @@ def retain_child_stacks(monkeypatch):
     monkeypatch.setattr(subprocess, "Popen", launch)
 
 
+# Keep at most two subprocess tests from this module active under loadgroup.
+# Frontend and supervisor restarts share one worker, child checks share another.
+@pytest.mark.xdist_group("supervisor_smoke_child")
 async def test_real_companion_ready_heartbeat_stop(tmp_path):
     home = tmp_path / "fictional-home"
     shutil.copytree(ROOT / "examples/home", home)
@@ -79,6 +82,7 @@ async def wait_until(predicate, clock, timeout=25):
         await clock.sleep(0.05)
 
 
+@pytest.mark.xdist_group("supervisor_smoke_lifecycle")
 async def test_real_frontend_disappears_daemon_stops(tmp_path):
     import subprocess
 
@@ -125,6 +129,7 @@ async def test_real_frontend_disappears_daemon_stops(tmp_path):
             await wait_until(lambda: not status(home)["running"], clock, 130)
 
 
+@pytest.mark.xdist_group("supervisor_smoke_lifecycle")
 async def test_real_supervisor_crash_restart_then_stop(tmp_path, monkeypatch):
     from clytie.supervisor.service import Supervisor
 
@@ -159,6 +164,7 @@ async def test_real_supervisor_crash_restart_then_stop(tmp_path, monkeypatch):
         launcher.close()
 
 
+@pytest.mark.xdist_group("supervisor_smoke_child")
 async def test_real_child_eof_exits_and_lock_released(tmp_path, monkeypatch):
     from clytie.plugin_host.locking import file_lock, process_identity
 
@@ -184,6 +190,7 @@ async def test_real_child_eof_exits_and_lock_released(tmp_path, monkeypatch):
         launcher.close()
 
 
+@pytest.mark.xdist_group("supervisor_smoke_lifecycle")
 async def test_real_supervisor_restart_does_not_replay_ledger(tmp_path):
     from clytie.kernel.ledger import Ledger
     from clytie.supervisor.service import Supervisor
@@ -236,6 +243,7 @@ async def test_real_supervisor_restart_does_not_replay_ledger(tmp_path):
         launcher.close()
 
 
+@pytest.mark.xdist_group("supervisor_smoke_child")
 async def test_real_job_close_terminates_windows_child(tmp_path):
     import sys
 
@@ -278,6 +286,7 @@ async def receive_ready(child, clock):
             return
 
 
+@pytest.mark.xdist_group("supervisor_smoke_child")
 @pytest.mark.parametrize(
     "eof_stage", ["memory_blocked", "before_memory", "memory_before_eof_observed"]
 )

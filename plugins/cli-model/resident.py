@@ -7,7 +7,7 @@ from clytie.sdk import PluginUnavailable
 
 from .app_server import Connection, Rejection, Turn, bounded, valid_path
 from .events import collect_events, parse_events
-from .protocol import decode, schema
+from .protocol import answer, decode, schema
 from .quota import snapshot
 from .runner import CheckFailed
 from .sessions import Sessions
@@ -290,6 +290,7 @@ class Resident:
                 isolation=isolation,
             )
         except Rejection as err:
+            turn.flush_notifications()
             turn.emit("turn.failed", error={"message": str(err) or "failed"})
         except CheckFailed:
             if not turn.failure:
@@ -299,6 +300,7 @@ class Resident:
             # interrupt or temporary deletion. Cancellation still needs health
             # classification, but must not decode or publish an answer.
             if turn.selecting and not turn.conflicting_start and rules["output"] == "jsonl":
+                turn.flush_notifications()
                 report = collect_events(turn.events, rules, stats, selecting=True)
                 turn.backend_failure = report.reported
 
@@ -311,7 +313,18 @@ class Resident:
             raise CheckFailed("invalid_response", backend_failure=failure or turn.backend_failure)
         if failure and not (turn.selecting and turn.completed):
             raise CheckFailed(failure)
-        result = turn.result()
+        try:
+            result = turn.result()
+        except (UnicodeEncodeError, RecursionError):
+            conn.fail("protocol_error")
+            if report is None:
+                raise CheckFailed("unavailable") from None
+            # The correlated events already contain the final and its usage.
+            # A failed JSONL conversion cannot turn an invalid choice into a retry.
+            return report.resolve(
+                failure=failure or "unavailable",
+                convert=lambda text, usage: answer(text, usage, names),
+            )
         stats["output_bytes"] = len(result.stdout)
         if bait is not None:
             if any(s.encode() in result.stdout for s in bait):

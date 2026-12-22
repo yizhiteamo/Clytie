@@ -5,7 +5,10 @@ import json
 
 import pytest
 
+from .manifest_reuse import reuse_repository_manifests  # noqa: F401
 from .test_agent import event, finish, make_agent
+
+pytestmark = pytest.mark.usefixtures("reuse_repository_manifests")
 
 
 @pytest.mark.parametrize("role,mentioned", [("owner", True), ("member", True), ("member", False)])

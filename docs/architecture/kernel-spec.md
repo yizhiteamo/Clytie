@@ -304,7 +304,8 @@ python -m clytie task <task_id> [--companion <cid>] [--json] [--full]
   - 参数、结果；
   - 审计中迟到结果的内容、收据的 `error.message`。
 - 清除后保留骨架：状态、耗时、收据状态与错误码、编号、`dedupe`。账本始终可查。
-- [B26 第 7.2 节](web-image-sharing-spec.md) 在现有 JSON 中增加可选的 `invocation.web_images_shareable` 与 `intent.web_image_sources`。条目缺失不授予权限。来源失效时将对应位置置为 `null`，不得移动其余位置。意图内容过期时一并清除关联。历史资料不回填，若需迁移则先重新确认并执行第 14 节。
+- [B26 第 7.2 节](web-image-sharing-spec.md) 在现有 JSON 中增加可选的 `invocation.web_images_shareable`、`invocation.web_images_acquired_at` 与 `intent.web_image_sources`。缺失不补授分享资格。图片获取时间和原资料的 `finished_at` 分别按 [B26 第 3.1.1 节](web-image-sharing-spec.md) 判定。期限变更不遍历或重写调用记录。旧资料的时间依据见该规格第 7.4 节。
+- 网页图失效立即停止新授权。后台在存储所有者的事务中解除到期资料的图片引用。对可清理的终态消息，在过期来源原位写 `null`，对应图片段解除资产依赖，保留序号、收据和防重。整条意图内容过期时清除关联。不得提前清除未决责任，不改变通用账本清理策略。存量变更和快照遵守第 14 节。
 - 日志仍然**不记录正文**（kernel.md §7 不变）。
 
 ### 13.3 任务单

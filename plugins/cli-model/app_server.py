@@ -83,7 +83,7 @@ class Turn:
         self.previous = previous
         self.reported_id = None
         self.refused = False
-        self.early_refusal = False
+        self.unconfirmed = []
         self.conflicting_start = False
         self.completed = False
         self.started = False
@@ -103,9 +103,13 @@ class Turn:
     def bind(self, tid):
         self.check_id(tid)
         self.id = tid
-        if self.early_refusal:
-            self.refused = True
-            self.early_refusal = False
+        self.flush_notifications()
+
+    def flush_notifications(self):
+        waiting, self.unconfirmed = self.unconfirmed, []
+        for numbered, method, params in waiting:
+            if not numbered or self.id:
+                self.accept(method, params)
 
     def acknowledge(self, reply):
         """A received start reply can establish identity even when the write fails."""
@@ -136,6 +140,14 @@ class Turn:
         elif self.selecting and isinstance(params.get("turn"), dict) and "id" in params["turn"]:
             tid = params["turn"]["id"]
             self.check_id(tid)
+        if self.selecting and not self.id and (tid is not None or self.unconfirmed):
+            # A numbered notification does not establish the current turn.
+            # Defer all of its effects, including warnings and error classification.
+            self.unconfirmed.append((tid is not None, method, params))
+            return
+        self.accept(method, params)
+
+    def accept(self, method, params):
         blocked = False
         if self.selecting and method in (
             "turn/completed",
@@ -148,11 +160,8 @@ class Turn:
             # error code. Never classify it by matching user or model text.
             blocked = refusal(params) or refusal(params.get("turn")) or refusal(params.get("item"))
             if blocked:
-                if self.previous and not self.id and tid is not None:
-                    self.early_refusal = True
-                else:
-                    self.refused = True
-                    self.emit("refusal")
+                self.refused = True
+                self.emit("refusal")
                 if method.startswith("item/"):
                     # A refusal item is benign. A blocked tool is still tool activity.
                     kind = (params.get("item") or {}).get("type")

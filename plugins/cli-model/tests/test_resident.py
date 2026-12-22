@@ -1754,6 +1754,13 @@ async def test_single_shot_image_reply_protocol(tmp_path):
     )
     assert len(images) == 2 and names.images == {8: 1, 3: 2}
     assert "image_reply" in (tmp_path / "schema.json").read_text(encoding="utf8")
+    for caption in ("中文🙂", r"\ud800", "\ud800"):
+        text = json.dumps(dict(result=dict(type="image_reply", images=[8], text=caption)))
+        if caption == "\ud800":
+            with pytest.raises(protocol.CheckFailed, match="invalid_response"):
+                protocol.answer(text, {}, names)
+        else:
+            assert protocol.answer(text, {}, names).text == caption
     for numbers in ([8, 3], [8, 2]):
         data = json.dumps(dict(result=dict(type="image_reply", images=numbers, text=""))).encode()
         result = ProcessResult(stdout=data, stderr=b"", returncode=0, truncated=False)
@@ -1869,6 +1876,8 @@ async def test_refusal_during_reused_start_write(tmp_path, monkeypatch, reply):
     [
         ("invalid", "invalid_response", None),
         ("invalid_exit", "invalid_response", "exit"),
+        ("wire", "invalid_response", "protocol_error"),
+        ("caption", "invalid_response", None),
         ("item", "invalid_response", "unexpected_error_item"),
         ("valid", "transient", None),
         ("valid_late_error", "transient", None),
@@ -1892,6 +1901,12 @@ async def test_selection_across_errors(tmp_path, retain, case, code, reason):
         elif case != "valid_late_error":
             srv.notify("t1", "error", willRetry=True, error=dict(message=ERRORS["transient"]))
         bad = SELECTED.replace("[8]", "[8,9]")
+        if case == "wire":
+            srv.notify("t1", "item/completed", item=dict(type="reasoning", text="\ud800"))
+        if case == "caption":
+            choice = json.loads(SELECTED)
+            choice["result"]["text"] = "\ud800"
+            bad = json.dumps(choice)
         if case == "failed":
             srv.notify("t1", "item/completed", item=dict(type="agentMessage", text=bad))
             srv.complete("t1", status="failed")
@@ -2518,5 +2533,74 @@ async def test_empty_completion_during_delete_failure(tmp_path, network):
         assert not result.reply_images and service.reason == "protocol_error"
         await spin(service.ready.is_set)
         assert srv.closed and not await service.connection.loaded()
+    finally:
+        await p.stop()
+
+
+@pytest.mark.parametrize(
+    "early", ["blocked", "error", "auth_invalid", "encoding", "warning", "matched"]
+)
+async def test_unconfirmed_items(tmp_path, monkeypatch, early):
+    ctx = await context(tmp_path, sessions=True)
+    p = await boot(ctx)
+    srv = ctx.subprocess.servers[0]
+    srv.mode = "select"
+    service = p.backend.resident
+    conn = service.connection
+    try:
+        req = await selection(ctx)
+        assert list((await generate(p, req)).reply_images) == [8]
+        key = srv.turns[0][0]
+        stale = srv.history[key][0]["id"]
+        assert list((await generate(p, req)).reply_images) == [8]
+        assert stale != srv.history[key][-1]["id"]
+        write = srv.write
+
+        async def issue(line):
+            rpc = json.loads(line)
+            if rpc["method"] != "turn/start":
+                return await write(line)
+            assert rpc["params"]["threadId"] == key
+            tid = "current" if early == "matched" else stale
+            if early in ("blocked", "matched"):
+                srv.notify(
+                    key,
+                    "item/completed",
+                    turnId=tid,
+                    item=dict(type="error"),
+                    code="content_filter",
+                )
+            elif early == "auth_invalid":
+                srv.notify(key, "error", turnId=tid, error=dict(message=ERRORS[early]))
+            elif early == "encoding":
+                srv.notify(
+                    key, "item/completed", turnId=tid, item=dict(type="reasoning", text="\ud800")
+                )
+            elif early == "warning":
+                srv.notify(
+                    key, "configWarning", turnId=tid, message=next(iter(codex.STARTUP_WARNINGS))
+                )
+            else:
+                srv.notify(
+                    key, "item/completed", turnId=tid, item=dict(type="error", message="fixture")
+                )
+            if early == "matched":
+                srv.notify(key, "turn/started", turn=dict(id=tid))
+            srv.emit(
+                id=rpc["id"],
+                error=dict(message=ERRORS["cli_failed" if early == "error" else "transient"]),
+            )
+
+        with monkeypatch.context() as patch:
+            patch.setattr(srv, "write", issue)
+            turn = await generate(p, req)
+        assert turn.error.code == {"matched": "invalid_response", "error": "cli_failed"}.get(
+            early, "transient"
+        )
+        assert logged(ctx)["startup_warnings"] == 0
+        assert service.connection is conn and not conn.dead
+        assert len(srv.turns) == 2 and not conn.turns
+        assert (await generate(p, req)).reply_images == (8,)
+        assert len(srv.turns) == 3
     finally:
         await p.stop()

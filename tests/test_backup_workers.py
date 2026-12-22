@@ -1,7 +1,10 @@
 import asyncio
 import json
+import queue
 import subprocess
 import sys
+import threading
+from contextlib import ExitStack, contextmanager
 
 import pytest
 from tests.test_backup_restore import configured_package
@@ -292,12 +295,8 @@ if len(sys.argv) > 5:
 """
 
 
+@contextmanager
 def started_worker(home, op, hook, target, *, exit_gate=None):
-    import queue
-    import threading
-
-    from clytie.backup.io_control import IoControl
-
     process = subprocess.Popen(
         [sys.executable, "-c", HOOK_WORKER, str(home), op, hook, str(target)]
         + ([str(exit_gate)] if exit_gate is not None else []),
@@ -305,64 +304,99 @@ def started_worker(home, op, hook, target, *, exit_gate=None):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
-    process.messages = queue.Queue()
+    try:
+        process.messages = queue.Queue()
+        process.controller_error = None
+        process.controller = threading.Thread(target=control_pipe, args=(process, op), daemon=True)
+        process.controller.start()
+        worker_message(process, "ready")
+        process.stdin.write(b"start\n")
+        process.stdin.flush()
+        worker_message(process, "started")
+        worker_message(process, "checkpoint")
+        yield process
+    except BaseException as failure:
+        try:
+            finish_child(process)
+        except Exception as cleanup:
+            raise failure from cleanup
+        raise
+    else:
+        finish_child(process)
 
-    def control_pipe():
-        async def serve():
-            clock = MockClock()
-            control = IoControl(clock)
-            session = control.register()
+
+def control_pipe(process, op):
+    from clytie.backup.io_control import IoControl
+
+    async def serve():
+        clock = MockClock()
+        control = IoControl(clock)
+        session = control.register()
+
+        async def send(value):
+            process.stdin.write(json.dumps(value).encode() + b"\n")
+            process.stdin.flush()
+
+        try:
             control.authorize(session, op)
+            while raw := await asyncio.to_thread(process.stdout.readline):
+                message = json.loads(raw)
+                if message["type"] != "backup_io":
+                    process.messages.put(message)
+                    continue
+                response = control.dispatch(session, message, send)
+                while not response.done():
+                    await SystemClock().sleep(0.01)
+                    clock.advance(0.01)
+                await response
+            process.messages.put(EOFError("worker closed stdout"))
+        except Exception as exc:
+            process.messages.put(exc)
+        finally:
+            await asyncio.to_thread(process.wait)
+            await control.ended(session, confirmed=True)
 
-            async def send(value):
-                process.stdin.write(json.dumps(value).encode() + b"\n")
-                process.stdin.flush()
-
-            try:
-                while raw := await asyncio.to_thread(process.stdout.readline):
-                    message = json.loads(raw)
-                    if message["type"] != "backup_io":
-                        process.messages.put(message)
-                        continue
-                    response = control.dispatch(session, message, send)
-                    while not response.done():
-                        await SystemClock().sleep(0.01)
-                        clock.advance(0.01)
-                    await response
-            except Exception as exc:
-                process.messages.put(exc)
-            finally:
-                await asyncio.to_thread(process.wait)
-                await control.ended(session, confirmed=True)
-
+    # Setup or shutdown can fail when nobody is reading the message queue.
+    try:
         asyncio.run(serve())
-
-    process.controller = threading.Thread(target=control_pipe, daemon=True)
-    process.controller.start()
-    assert worker_message(process)["type"] == "ready"
-    process.stdin.write(b"start\n")
-    process.stdin.flush()
-    assert worker_message(process)["type"] == "started"
-    assert worker_message(process)["type"] == "checkpoint"
-    return process
+    except BaseException as exc:
+        process.controller_error = exc
+        process.messages.put(exc)
 
 
-def worker_message(process):
-    value = process.messages.get(timeout=15)
+def worker_message(process, expected):
+    clock = SystemClock()
+    started = clock.monotonic()
+
+    def detail(reason):
+        waited = clock.monotonic() - started
+        return f"waiting for {expected}: {reason}, elapsed={waited:.3f}s, exit={process.poll()}"
+
+    try:
+        value = process.messages.get(timeout=15)
+    except queue.Empty:
+        raise AssertionError(detail("timeout")) from None
     if isinstance(value, Exception):
-        raise value
+        raise AssertionError(detail(type(value).__name__)) from value
+    assert value["type"] == expected, detail(f"received {value['type']}")
     return value
 
 
-def finish_child(process, *, kill=True):
-    if kill and process.poll() is None:
-        process.kill()
-    process.wait(timeout=15)
-    process.controller.join(timeout=15)
-    assert not process.controller.is_alive()
-    process.stdin.close()
-    process.stdout.close()
-    process.stderr.close()
+def finish_child(process):
+    def join_controller():
+        process.controller.join(timeout=15)
+        assert not process.controller.is_alive()
+        if process.controller_error is not None:
+            raise process.controller_error
+
+    with ExitStack() as cleanup:
+        for stream in (process.stdin, process.stdout, process.stderr):
+            cleanup.callback(stream.close)
+        if getattr(process, "controller", None) and process.controller.ident is not None:
+            cleanup.callback(join_controller)
+        cleanup.callback(process.wait, timeout=15)
+        if process.poll() is None:
+            process.kill()
 
 
 @pytest.mark.parametrize("hook", ["plan_published", "restore_copying", "restore_published"])
@@ -384,8 +418,8 @@ async def test_killed_worker_verifies_registered_artifacts_without_replay(
         plan = manager.plan(package, key, target, workspace)
         operation, args = "restore_apply", dict(plan_id=plan["id"])
     journal, _ = BackupJournal.accept(manager.home, MockClock(), op, operation, args)
-    process = started_worker(manager.home, op, hook, target)
-    finish_child(process)
+    with started_worker(manager.home, op, hook, target) as process:
+        process.kill()
     value = BackupJournal.load(journal.path, MockClock()).value
     assert value["delivery"] == "received"
     package.write_bytes(b"source must not be unpacked again")
@@ -419,11 +453,11 @@ def test_cancel_during_publishing_finishes_commit(tmp_path, monkeypatch):
     journal, _ = BackupJournal.accept(
         manager.home, MockClock(), op, "restore_apply", dict(plan_id=plan["id"])
     )
-    process = started_worker(manager.home, op, "cancel_published", target)
-    process.stdin.write(b"cancel\n")
-    process.stdin.flush()
-    result = worker_message(process)
-    finish_child(process, kill=False)
+    with started_worker(manager.home, op, "cancel_published", target) as process:
+        process.stdin.write(b"cancel\n")
+        process.stdin.flush()
+        result = worker_message(process, "result")
+        process.wait(timeout=15)
     assert result["result"]["phase"] == "committed"
     assert (
         BackupJournal.load(journal.path, MockClock()).value["result"]["restore_readiness"]
@@ -567,18 +601,14 @@ async def test_restarted_controller_tracks_and_cancels_live_executor(tmp_path, m
     plan = manager.plan(package, key, target, workspace)
     op = "5" * 32
     BackupJournal.accept(manager.home, MockClock(), op, "restore_apply", {"plan_id": plan["id"]})
-    process = started_worker(manager.home, op, "external_copying", target)
-    workers = BackupWorkers(manager.home, SystemClock(), startup_timeout=PROCESS_WAIT_TIMEOUT)
-    try:
+    with started_worker(manager.home, op, "external_copying", target) as process:
+        workers = BackupWorkers(manager.home, SystemClock(), startup_timeout=PROCESS_WAIT_TIMEOUT)
         await workers.recover_pending()
         assert op in workers.tasks
         await workers.stop("cancel")
         assert workers.query(op)["phase"] == "cancelled"
         assert not workers.tasks
-        finish_child(process, kill=False)
-    finally:
-        if process.poll() is None:
-            finish_child(process)
+        process.wait(timeout=15)
 
 
 async def test_startup_handshake_wait_is_bounded_and_queryable(tmp_path, monkeypatch):
@@ -625,62 +655,65 @@ async def test_stop_reminder_never_kills_publishing_executor(tmp_path, monkeypat
     op = "7" * 32
     BackupJournal.accept(manager.home, MockClock(), op, "restore_apply", {"plan_id": plan["id"]})
     exit_gate = tmp_path / "allow-fictional-worker-exit"
-    process = started_worker(manager.home, op, "cancel_published", target, exit_gate=exit_gate)
-    clock = MockClock()
-    workers = BackupWorkers(manager.home, clock, startup_timeout=PROCESS_WAIT_TIMEOUT)
-    stopping = None
+    workers = stopping = None
     try:
-        await workers.recover_pending()
-        stopping = asyncio.create_task(workers.stop("cancel"))
-        await clock.drain()
-        assert workers.cancel_since is not None
-        initial = workers.cancel_since
-        clock.advance(119)
-        assert not workers.still_finishing
-        workers.escalate()
-        assert workers.cancel_since == initial
-        clock.advance(2)
-        assert workers.still_finishing
-        assert process.poll() is None
-        assert not stopping.done()
-        process.stdin.write(b"cancel\n")
-        process.stdin.flush()
-        response = await timed(asyncio.to_thread(worker_message, process), SystemClock(), 15)
-        assert response["type"] == "result"
-        assert response["result"]["phase"] == "committed"
-        replacement = BackupWorkers(manager.home, clock, startup_timeout=PROCESS_WAIT_TIMEOUT)
-        with pytest.raises(IoBudgetError, match="backup_io_recheck_required"):
-            await replacement.io_control.ensure_ready()
-        with pytest.raises(IoBudgetError, match="backup_io_recheck_required"):
-            await replacement.execute("verify", {"backup_id": "b" * 32}, "c" * 32)
-        assert not BackupJournal.path_for(manager.home, "c" * 32).exists()
-        # 固定最后一次轮询先于真实退出；机器快慢不能改变此顺序。
-        await clock.advance_and_drain(1)
-        assert process.poll() is None
-        assert not stopping.done()
-        assert clock.pending_sleep_count == 1
-        exit_gate.write_text("release", encoding="utf-8")
-        assert await asyncio.to_thread(process.wait, timeout=15) == 0
-        value = BackupJournal.load(BackupJournal.path_for(manager.home, op), clock).value
-        assert executor_alive(value["executor"]) is False
-        assert not worker_locked(manager.home)
-        assert (await replacement.io_control.recheck())["state"] == "ready"
-        await clock.drain()
-        assert not stopping.done()
-        assert clock.pending_sleep_count == 1
-        # 外部执行者已退出，显式唤醒注入时钟上的观察者；不能停在裸 await。
-        await clock.advance_and_drain(0.05)
-        assert stopping.done()
-        await stopping
-        assert workers.query(op)["phase"] == "committed", process.stderr.read().decode(
-            errors="replace"
-        )
-        assert not workers.tasks
+        with started_worker(
+            manager.home, op, "cancel_published", target, exit_gate=exit_gate
+        ) as process:
+            clock = MockClock()
+            workers = BackupWorkers(manager.home, clock, startup_timeout=PROCESS_WAIT_TIMEOUT)
+            await workers.recover_pending()
+            stopping = asyncio.create_task(workers.stop("cancel"))
+            await clock.drain()
+            assert workers.cancel_since is not None
+            initial = workers.cancel_since
+            clock.advance(119)
+            assert not workers.still_finishing
+            workers.escalate()
+            assert workers.cancel_since == initial
+            clock.advance(2)
+            assert workers.still_finishing
+            assert process.poll() is None
+            assert not stopping.done()
+            process.stdin.write(b"cancel\n")
+            process.stdin.flush()
+            response = await timed(
+                asyncio.to_thread(worker_message, process, "result"), SystemClock(), 15
+            )
+            assert response["result"]["phase"] == "committed"
+            replacement = BackupWorkers(manager.home, clock, startup_timeout=PROCESS_WAIT_TIMEOUT)
+            with pytest.raises(IoBudgetError, match="backup_io_recheck_required"):
+                await replacement.io_control.ensure_ready()
+            with pytest.raises(IoBudgetError, match="backup_io_recheck_required"):
+                await replacement.execute("verify", {"backup_id": "b" * 32}, "c" * 32)
+            assert not BackupJournal.path_for(manager.home, "c" * 32).exists()
+            # 固定最后一次轮询先于真实退出；机器快慢不能改变此顺序。
+            await clock.advance_and_drain(1)
+            assert process.poll() is None
+            assert not stopping.done()
+            assert clock.pending_sleep_count == 1
+            exit_gate.write_text("release", encoding="utf-8")
+            assert await asyncio.to_thread(process.wait, timeout=15) == 0
+            value = BackupJournal.load(BackupJournal.path_for(manager.home, op), clock).value
+            assert executor_alive(value["executor"]) is False
+            assert not worker_locked(manager.home)
+            assert (await replacement.io_control.recheck())["state"] == "ready"
+            await clock.drain()
+            assert not stopping.done()
+            assert clock.pending_sleep_count == 1
+            # 外部执行者已退出，显式唤醒注入时钟上的观察者；不能停在裸 await。
+            await clock.advance_and_drain(0.05)
+            assert stopping.done()
+            await stopping
+            assert workers.query(op)["phase"] == "committed", process.stderr.read().decode(
+                errors="replace"
+            )
+            assert not workers.tasks
     finally:
-        finish_child(process)
-        for task in tuple(workers.tasks.values()):
-            task.cancel()
-        await asyncio.gather(*tuple(workers.tasks.values()), return_exceptions=True)
+        if workers is not None:
+            for task in tuple(workers.tasks.values()):
+                task.cancel()
+            await asyncio.gather(*tuple(workers.tasks.values()), return_exceptions=True)
         if stopping is not None:
             stopping.cancel()
             await asyncio.gather(stopping, return_exceptions=True)

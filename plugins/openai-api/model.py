@@ -54,6 +54,7 @@ def final_choice(turn, numbers):
         or not set(args["images"]) <= numbers
     ):
         raise ValueError
+    args["text"].encode("utf-8")
     return ModelTurn(
         text=args["text"], reply_images=args["images"], finish="stop", usage=turn.usage
     )
