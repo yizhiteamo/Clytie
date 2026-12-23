@@ -122,6 +122,23 @@ async def test_independent_sources_keep_positions_receipt_and_package(short_tmp_
     await roundtrip("after", refs[1:])
 
 
+async def interrupt_removal(store, job, monkeypatch):
+    before = store.snapshot()
+    paths = [store.home / r.path for r in before.registrations]
+
+    def fail(*args, **kwargs):
+        assert sum(not p.exists() for p in paths) == 1
+        raise OSError("registry full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_save", fail)
+        with pytest.raises(OSError, match="registry full"):
+            await job.step()
+    assert store.snapshot() == before
+    (journal,) = (store.root / "web-removals").glob("*.json")
+    return journal
+
+
 async def test_holds_recheck_and_interrupted_release(tmp_path, monkeypatch):
     from clytie.assets.maintenance import WebMaintenance, recover_removals
     from clytie.assets.store import web_writes
@@ -143,14 +160,7 @@ async def test_holds_recheck_and_interrupted_release(tmp_path, monkeypatch):
             await job.step()
             assert store.web_bytes() == 6
         resolved = store.resolve(store.snapshot(), CID, ref.asset_id)
-        with monkeypatch.context() as patch:
-
-            def fail(*args, **kwargs):
-                raise OSError("interrupted")
-
-            patch.setattr(store, "_save", fail)
-            with pytest.raises(OSError):
-                await job.step()
+        await interrupt_removal(store, job, monkeypatch)
         assert not resolved.path.exists() and store.web_bytes() == 6
         recover_removals(store)
         assert store.web_bytes() == 0
@@ -166,6 +176,71 @@ async def test_holds_recheck_and_interrupted_release(tmp_path, monkeypatch):
         assert not (store.root / "objects" / orphan.asset_id).exists()
         assert (store.root / "objects" / replacement.asset_id).exists()
         assert store.web_bytes() == 10
+    finally:
+        ledger.close()
+
+
+@pytest.mark.parametrize("later", ["maintenance", "product", "web"])
+async def test_interrupted_removal_before_next_registry_change(tmp_path, monkeypatch, later):
+    from clytie.assets.maintenance import WebMaintenance, recover_removals
+
+    ledger, _, _, clock, _ = fixture(tmp_path)
+    store = AssetStore(tmp_path, clock)
+    activate(store, {})
+    job = WebMaintenance(store, ledger, CID)
+    try:
+        await store.put_web(CID, b"first", "image/png", "fixture")
+        if later == "maintenance":
+            await store.put_web(CID, b"second", "image/png", "fixture")
+        paths = [tmp_path / r.path for r in store.snapshot().registrations]
+        await interrupt_removal(store, job, monkeypatch)
+
+        if later == "maintenance":
+            await job.step()
+        else:
+            put = store.put if later == "product" else store.put_web
+            other = await put(CID, b"later", "image/png", "fixture")
+
+        reopened = AssetStore(tmp_path, clock)
+        recover_removals(reopened)
+        snapshot = reopened.snapshot()
+        assert not any(p.exists() for p in paths)
+        assert not list((store.root / "web-removals").glob("*.json"))
+        assert reopened.web_bytes() == (5 if later == "web" else 0)
+        if later == "maintenance":
+            assert not snapshot.registrations
+        else:
+            (saved,) = snapshot.registrations
+            assert saved.asset_id == other.asset_id
+            assert (
+                reopened.read_resolved(reopened.resolve(snapshot, CID, other.asset_id)) == b"later"
+            )
+            if later == "product":
+                assert await reopened.bind(CID).read(other.asset_id) == b"later"
+    finally:
+        ledger.close()
+
+
+async def test_pending_removal_rejects_unexplained_revision(tmp_path, monkeypatch):
+    from clytie.assets import AssetError
+    from clytie.assets.maintenance import WebMaintenance, recover_removals
+
+    ledger, _, _, clock, _ = fixture(tmp_path)
+    store = AssetStore(tmp_path, clock)
+    activate(store, {})
+    try:
+        await store.put_web(CID, b"first", "image/png", "fixture")
+        journal = await interrupt_removal(store, WebMaintenance(store, ledger, CID), monkeypatch)
+        pending = journal.read_bytes()
+        # Simulate an out-of-band revision change even though the row looks identical.
+        store._save(store.snapshot().registrations)
+        changed = store.snapshot()
+        with pytest.raises(AssetError, match="web_removal_changed"):
+            await store.put_web(CID, b"other", "image/png", "fixture")
+        with pytest.raises(AssetError, match="web_removal_changed"):
+            recover_removals(store)
+        assert store.snapshot() == changed and journal.read_bytes() == pending
+        assert store.web_bytes() == 5
     finally:
         ledger.close()
 

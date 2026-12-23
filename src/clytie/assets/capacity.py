@@ -44,9 +44,8 @@ def usage(store, snapshot):
 def _register(store, cid, ref, active):
     with (
         companion_coordinator(store.home, cid, store.clock).commit(),
-        store._lock("registry").commit(),
+        store._registry_update() as snapshot,
     ):
-        snapshot = store.snapshot()
         rows = list(snapshot.registrations)
         old = next((r for r in rows if r.companion_id == cid and r.asset_id == ref.asset_id), None)
         if old is None:
@@ -88,10 +87,9 @@ def publish(store, cid, data, media_type, origin, active):
     with store._lock(f"web-{aid}").commit():
         name = uuid4().hex
         pending = store._safe(f"shared/assets/pending/{name}.pending")
-        with store._lock("registry").commit():
+        with store._registry_update() as snapshot:
             if active:
                 active()
-            snapshot = store.snapshot()
             if op.exists():
                 raise AssetError("web_recovery_required")
             existing = next(

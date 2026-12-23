@@ -265,6 +265,25 @@ def validate_registry(value):
         raise AssetError("asset_registry_invalid") from exc
 
 
+def recover_removals(store):
+    # During startup and maintenance, avoid the registry lock with no pending work.
+    # Registry writers already hold this reentrant lock through their own commit.
+    directory = store._safe("shared/assets/web-removals")
+    try:
+        paths = [p for p in directory.iterdir() if p.suffix == ".json"]
+    except FileNotFoundError:
+        return
+    for path in paths:
+        with store._lock("registry").commit():
+            # A concurrent writer may have finished this operation before us.
+            path = store._safe(path)
+            try:
+                _regular(path)
+            except FileNotFoundError:
+                continue
+            store._finish_removal(path)
+
+
 class AssetStore:
     def __init__(self, home, clock):
         self.home, self.clock = Path(home).absolute(), clock
@@ -418,6 +437,47 @@ class AssetStore:
         except OSError as exc:
             raise AssetError("asset_unavailable") from exc
 
+    def _removal(self, aid):
+        return self._safe(f"shared/assets/web-removals/{aid}.json")
+
+    @contextmanager
+    def _registry_update(self):
+        # A deletion is authorized against one registry revision. Finish it before
+        # taking the snapshot for any subsequent change, under the same lock.
+        with self._lock("registry").commit():
+            recover_removals(self)
+            yield self.snapshot()
+
+    def _finish_removal(self, path):
+        saved = validate_registry(json.loads(atomic_read(path)))
+        (row,) = saved.registrations
+        if row.web != "exclusive" or path != self._removal(row.asset_id):
+            raise AssetError("web_removal_invalid")
+        current = self.snapshot()
+        if current.format != 2:
+            raise AssetError("web_removal_changed")
+        target = self._safe(row.path)
+        try:
+            _regular(target)
+        except FileNotFoundError:
+            matches = [r for r in current.registrations if r.path == row.path]
+            if matches == [row] and saved.revision == current.revision:
+                self._save([r for r in current.registrations if r != row])
+            # An absent row at a later revision is the post-commit cleanup case.
+            elif matches or saved.revision == current.revision:
+                raise AssetError("web_removal_changed")
+        else:
+            # Failed unlink or a new use. Never delete a file during recovery.
+            try:
+                resolved = self.resolve(current, row.companion_id, row.asset_id)
+            except KeyError:
+                raise AssetError("web_removal_changed") from None
+            if resolved.path != target:
+                raise AssetError("web_removal_changed")
+            self.verify_resolved(resolved)
+            target.chmod(0o444)
+        path.unlink()
+
     def _save(self, rows, *, version=None):
         if version is None:
             version = self.snapshot().format
@@ -446,8 +506,7 @@ class AssetStore:
 
     def _register(self, resolved, expected, *, appearance=False):
         row = resolved.registration
-        with self._lock("registry").commit():
-            snapshot = self.snapshot()
+        with self._registry_update() as snapshot:
             previous = next(
                 (
                     old
@@ -471,8 +530,7 @@ class AssetStore:
 
     def release_appearance(self, cid, asset_id):
         # Independent inbound and product registrations survive removal from the list.
-        with self._lock("registry").commit():
-            snapshot = self.snapshot()
+        with self._registry_update() as snapshot:
             keep = []
             for row in snapshot.registrations:
                 if row.companion_id != cid or row.asset_id != asset_id or not row.appearance_only:
@@ -519,8 +577,7 @@ class AssetStore:
         with ExitStack() as stack:
             for cid in sorted(set((owner_id, *recipients))):
                 stack.enter_context(companion_coordinator(self.home, cid, self.clock).commit())
-            stack.enter_context(self._lock("registry").commit())
-            snapshot = self.snapshot()
+            snapshot = stack.enter_context(self._registry_update())
             current = next(
                 (
                     row
@@ -546,6 +603,9 @@ class AssetStore:
             path.relative_to(self.home).as_posix(),
         )
         with self._lock(f"object-{ref.asset_id}").commit():
+            # Do not republish over an interrupted removal of this same object.
+            if self._removal(ref.asset_id).exists():
+                recover_removals(self)
             if path.exists():
                 self.verify_resolved(
                     self.resolve(AssetSnapshot("0", (row,)), "owner", ref.asset_id)
@@ -618,8 +678,7 @@ class AssetStore:
             ):
                 # A trusted tool writer supplied the actual bytes, independently
                 # establishing a product source. A hash alone cannot do this.
-                with self._lock("registry").commit():
-                    snapshot = self.snapshot()
+                with self._registry_update() as snapshot:
                     if expected not in snapshot.registrations:
                         raise AssetError("asset_registration_changed")
                     self.check_identity(resolved)
