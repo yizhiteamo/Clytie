@@ -21,6 +21,12 @@ def _verify_sources(ledger, selected):
             invocation = ledger.get("invocation", record)
             refs = ((invocation or {}).get("result") or {}).get("assets") or []
             asset = refs[index] if index < len(refs) else {}
+        elif slot.web_host and slot.cache:
+            invocation = ledger.get("invocation", record)
+            refs = (invocation or {}).get("web_images") or []
+            if index >= len(refs) or refs[index]["cache"] != slot.cache.asset_id:
+                raise InvalidImageInput(f"图片 #{number} 没能加载")
+            continue
         elif slot.web_host:
             invocation = ledger.get("invocation", record)
             material = ((invocation or {}).get("result") or {}).get("material") or {}
@@ -39,6 +45,13 @@ def _verify_sources(ledger, selected):
 
 def _pin_asset(store, snapshot, cid, slot):
     ref = slot.asset
+    if slot.cache:
+        raw = store.web_cache.read(slot.cache)
+
+        async def temporary():
+            return raw
+
+        return GrantedAsset(ref.model_copy(update={"origin": "chat"}), temporary, False)
     resolved = store.resolve(snapshot, cid, ref.asset_id)
     if resolved.registration.appearance_only or ref.size != resolved.registration.size:
         raise ValueError("unavailable")
@@ -69,7 +82,7 @@ async def resolve_image_inputs(images, numbers, ledger, store, cid, fetcher, can
     for number, slot in selected:
         cancel.raise_if_cancelled()
         try:
-            if snapshot is None:
+            if snapshot is None and not slot.cache:
                 snapshot = await asyncio.to_thread(store.snapshot)
             inspect = partial(_pin_asset, store, snapshot, cid, slot)
             if slot.outgoing:

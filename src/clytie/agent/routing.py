@@ -22,6 +22,8 @@ class Call:
     retry_delay: int | None = None
     should_retry: bool = False
     network_failed: bool = False
+    web: dict = field(default_factory=dict)
+    reads: set = field(default_factory=set)
 
     def fields(self):
         return dict(backend=self.backend, fallback_from=list(self.skipped))

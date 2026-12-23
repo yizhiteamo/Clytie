@@ -111,8 +111,8 @@ async def test_retained_web_images_are_scoped_placeholders_and_viewable(tmp_path
         await finish(agent)
 
 
-async def start_web_reader(agent, monkeypatch):
-    picture = encoded_image("PNG")
+async def start_web_reader(agent, monkeypatch, picture=None):
+    picture = picture or encoded_image("PNG")
 
     async def fetch(self, method, url, **kwargs):
         assert self._public_only and method == "GET"
@@ -120,7 +120,7 @@ async def start_web_reader(agent, monkeypatch):
             return HttpResponse(
                 status=302, headers={"Location": "https://page.example/report"}, body=b""
             )
-        if url == "https://page.example/report":
+        if url in {"https://page.example/report", "https://other.example/photo?token=private"}:
             return HttpResponse(
                 status=200,
                 headers={"Content-Type": "text/html"},
@@ -229,7 +229,10 @@ async def test_image_input_receives_retained_web_image_as_temporary_grant(tmp_pa
         return await prepare(call, inv)
 
     async def execute(plan, inv, cancel):
-        return ToolResult(call_id=plan.data["call_id"], status="ok", content="ok", data={})
+        product = await caller.ctx.asset_writer.put(seen[-1][1], "image/png", "tool")
+        return ToolResult(
+            call_id=plan.data["call_id"], status="ok", content="ok", data={}, assets=[product]
+        )
 
     try:
         picture = await start_web_reader(agent, monkeypatch)
@@ -244,5 +247,256 @@ async def test_image_input_receives_retained_web_image_as_temporary_grant(tmp_pa
         assert actual == picture and ref.origin == "chat"
         with pytest.raises(KeyError):
             await caller.ctx.assets.read(ref.asset_id)
+        store = agent.host.asset_store
+        source = next(r for r in agent.ledger.rows("invocation") if r["tool"] == "read_url")
+        assert not source["web_shareable"]
+        (store.web_cache.root / source["web_images"][0]["cache"]).unlink()
+        (product,) = store.snapshot().registrations
+        assert await store.bind(agent.cid).read(product.asset_id) == picture
     finally:
+        await finish(agent)
+
+
+async def test_cache_share_requires_successful_read_and_real_delivery(tmp_path, monkeypatch):
+    from clytie.backup.asset_references import ledger_references
+    from clytie.sdk.types import ModelTurn
+
+    agent, channel, model = await make_agent(
+        tmp_path,
+        changes={
+            "web_image_sharing": {
+                "sources": [{"plugin": "web-tools", "tool": "read_url"}],
+                "scope": {"private": ["owner"]},
+            }
+        },
+    )
+    platform = agent.host.asset_store.bind(agent.cid, "fake-channel")
+    reader = agent.host.asset_store.bind(agent.cid, "fake-model")
+    sent = channel.send
+    received = []
+    seen = []
+
+    async def send(intent, token):
+        for part in intent.parts:
+            if part.type == "image":
+                assert await platform.info(part.asset.asset_id) == part.asset
+                received.append(await platform.read(part.asset.asset_id))
+        return await sent(intent, token)
+
+    async def choose_without_permission(req, token):
+        assert "core_share_web_images" not in req.callable_tools
+        photo = next(p.asset for m in req.messages for p in m.parts if p.type == "image")
+        assert await reader.read(photo.asset_id) == picture
+        seen.append(photo)
+        return ModelTurn(usage={}, **tool_round("core_share_web_images", {"numbers": [1]}))
+
+    async def choose(req, token):
+        assert "core_share_web_images" in req.callable_tools
+        assert any(s.name == "core_share_web_images" for s in req.tools)
+        photos = [p.asset for m in req.messages for p in m.parts if p.type == "image"]
+        assert len(photos) == 1
+        ref = photos[0]
+        seen.append(ref)
+        assert await reader.info(ref.asset_id) == ref
+        if len(seen) > 1:
+            assert await reader.read(ref.asset_id) == picture
+        return ModelTurn(usage={}, **tool_round("core_share_web_images", {"numbers": [1]}))
+
+    try:
+        picture = await start_web_reader(agent, monkeypatch)
+        agent.features = agent.features.model_copy(update={"supports_images": True})
+        channel.send = send
+        model.turns.extend(
+            [
+                tool_round("read_url", {"url": ARTICLE["url"]}),
+                choose,
+                {"text": "text only", "finish": "stop"},
+            ]
+        )
+        await agent.receive(event(agent))
+        await agent.drain()
+        assert len(seen) == 1 and not received
+        assert "还未读到" in context_text(model.requests[-1])
+        # A bad replacement must also clear an earlier accepted selection.
+        model.turns.extend(
+            [
+                tool_round("core_view_image", {"numbers": [1]}),
+                choose,
+                tool_round("core_share_web_images", {"numbers": [1, 1]}),
+                {"text": "text only", "finish": "stop"},
+            ]
+        )
+        await agent.receive(event(agent))
+        await agent.drain()
+        assert "已选择" in context_text(model.requests[-1])
+        assert "重新选择" in context_text(model.requests[-1]) and not received
+        # A cancellation after selection cannot leave a delivery or a cache pin.
+        model.turns.extend(
+            [tool_round("core_view_image", {"numbers": [1]}), choose, {"finish": "cancelled"}]
+        )
+        await agent.receive(event(agent))
+        await agent.drain()
+        assert "已选择" in context_text(model.requests[-1])
+        assert not received and not agent.host.asset_store.web_cache.pins
+        assert not any(r.get("web_images") for r in agent.ledger.rows("intent"))
+        model.turns.extend(
+            [
+                tool_round("core_view_image", {"numbers": [1]}),
+                choose,
+                {"text": "", "finish": "stop"},
+            ]
+        )
+        await agent.receive(event(agent))
+        await agent.drain()
+        assert received == [picture]
+        assert not agent.host.asset_store.registry_path.exists()
+        inv = next(r for r in agent.ledger.rows("invocation") if r["tool"] == "read_url")
+        (row,) = [r for r in agent.ledger.rows("intent") if r.get("web_images")]
+        assert (
+            row["status"] == "sent" and row["web_images"][0]["url"] == "https://page.example/report"
+        )
+        assert not ledger_references("intent", row) and not ledger_references("invocation", inv)
+        assert not agent.host.asset_store.web_cache.pins
+        for bound, asset in ((reader, seen[-1]), (platform, channel.sent[-1].parts[0].asset)):
+            with pytest.raises(KeyError):
+                await bound.read(asset.asset_id)
+        assert await agent.kernel.delivery.send_one(row["intent_id"]) == "sent"
+        assert received == [picture]
+        # A previous successful read is not inherited by the next reply.
+        model.turns.append(tool_round("core_share_web_images", {"numbers": [1]}))
+        await agent.receive(event(agent))
+        await agent.drain()
+        assert "还未读到" in context_text(model.requests[-1])
+        agent.config["web_image_sharing"]["scope"]["private"] = []
+        model.turns.extend(
+            [tool_round("core_view_image", {"numbers": [1]}), choose_without_permission]
+        )
+        await agent.receive(event(agent))
+        await agent.drain()
+        assert len(seen) == 5 and received == [picture]
+        key = row["web_images"][0]["cache"]
+        (agent.host.asset_store.web_cache.root / key).unlink()
+        await agent.receive(event(agent, "Where did that image come from?"))
+        await agent.drain()
+        history = context_text(model.requests[-1])
+        assert "已送达第1张" in history and "https://page.example/report" in history
+        assert "清理" in history and received == [picture]
+    finally:
+        await finish(agent)
+
+
+async def test_two_pages_same_bytes_split_receipts_and_stable_sources(tmp_path, monkeypatch):
+    from clytie.sdk.types import ModelTurn
+
+    settings = {"sources": [{"plugin": "web-tools", "tool": "read_url"}]}
+    agent, channel, model = await make_agent(tmp_path, changes={"web_image_sharing": settings})
+    reader = agent.host.asset_store.bind(agent.cid, "fake-model")
+    seen = []
+
+    async def read(req, token):
+        ref = next(p.asset for m in reversed(req.messages) for p in m.parts if p.type == "image")
+        seen.append(ref.asset_id)
+        assert await reader.read(ref.asset_id) == picture
+        action = (
+            tool_round("read_url", {"url": "https://other.example/photo?token=private"})
+            if len(seen) == 1
+            else tool_round("core_share_web_images", {"numbers": [2, 1]})
+        )
+        action["tool_calls"][0]["call_id"] = f"step-{len(seen)}"
+        return ModelTurn(usage={}, **action)
+
+    try:
+        from clytie.agent.vision import normalize_image
+
+        from .test_material_image_host import image_bytes
+
+        animation = image_bytes("GIF", animated=True)
+        await start_web_reader(agent, monkeypatch, animation)
+        picture = normalize_image(animation, 1024).data
+        assert picture != animation
+        agent.features = agent.features.model_copy(update={"supports_images": True})
+        model.turns.extend(
+            [
+                tool_round("read_url", {"url": ARTICLE["url"]}),
+                read,
+                read,
+                {"text": "https://other.example/photo?token=private", "finish": "stop"},
+            ]
+        )
+        await agent.receive(event(agent))
+        await agent.drain()
+        assert len(set(seen)) == 2
+        assert all("private" not in text_parts(i.parts) for i in channel.sent)
+        photos = [i for i in channel.sent if any(p.type == "image" for p in i.parts)]
+        assert all("静态首帧" in text_parts(i.parts) for i in photos)
+        first, second = [agent.ledger.get("intent", i.intent_id) for i in photos]
+        assert first["status"] == second["status"] == "sent"
+        assert first["web_images"][0]["url"] == "https://other.example/photo"
+        assert second["web_images"][0]["url"] == "https://page.example/report"
+        cache = agent.host.asset_store.web_cache
+        (cache.root / first["web_images"][0]["cache"]).unlink()
+        agent.clock.advance(25 * 3600)
+        await agent.receive(event(agent, "Which page had the second one?"))
+        await agent.drain()
+        history = context_text(model.requests[-1])
+        assert "已送达第1张，出处 https://other.example/photo" in history
+        assert "已送达第2张，出处 https://page.example/report" in history
+        prefix, marker, _ = history.partition("[网页图片 #1")
+        assert marker and prefix.rstrip().endswith("已送达第2张")
+        assert "Fictional test article" not in history and "清理" in history
+        await agent.receive(event(agent, scene="public_group", mention=True))
+        await agent.drain()
+        assert "已送达第" not in context_text(model.requests[-1])
+    finally:
+        await finish(agent)
+
+
+async def test_find_images_uses_one_background_slot_and_returns_only_pages(tmp_path, monkeypatch):
+    from clytie.sdk.types import Material
+
+    from .test_background_task_slots import settled
+    from .test_task_ack import ack_audit
+
+    find = tool_round("find_web_images", {"query": "fictional"})
+    find["text"] = "Looking."
+    agent, channel, model = await make_agent(
+        tmp_path,
+        find,
+        {"finish": "stop", "text": "Another reply."},
+        {"finish": "stop", "text": "Search complete."},
+        changes={"task_reactions": {"enabled": False, "min_interval_seconds": 0}},
+    )
+    searching, release = asyncio.Event(), asyncio.Event()
+
+    async def search(query, recent, limit):
+        searching.set()
+        await release.wait()
+        return Material(
+            text="Candidate page",
+            title="Results",
+            sources=[dict(title="Result", url=ARTICLE["url"])],
+        )
+
+    try:
+        await start_web_reader(agent, monkeypatch)
+        find_tool = next(
+            r.implementation
+            for r in agent.host.registrations(agent.cid, "tool")
+            if r.key == "find_web_images"
+        )
+        monkeypatch.setattr(find_tool.plugin.backend, "search", search)
+        trace = await agent.receive(event(agent, scene="public_group", mention=True))
+        await settled(agent)
+        assert searching.is_set() and ack_audit(agent, trace) == ["sent"]
+        await agent.receive(event(agent, scene="public_group", mention=True))
+        await settled(agent)
+        assert "Another reply." in [text_parts(i.parts) for i in channel.sent]
+        release.set()
+        await agent.drain()
+        assert "Candidate page" in context_text(model.requests[-1])
+        assert ack_audit(agent, trace) == ["sent"]
+        assert [i["tool"] for i in agent.ledger.rows("invocation")] == ["find_web_images"]
+        assert not agent.host.asset_store.web_cache.root.exists()
+    finally:
+        release.set()
         await finish(agent)

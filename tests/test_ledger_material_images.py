@@ -156,6 +156,51 @@ async def test_material_image_sources_retention_and_encrypted_restore(short_tmp_
             row = ledger.get("invocation", inv["invocation_id"])
             assert row["result"] is None and row["material_first_frames"] == []
             assert ledger_references("invocation", row) == set()
+        else:
+            from clytie.agent.web_sharing import WebIntent
+            from clytie.assets.web_cache import encode
+            from clytie.sdk.types import Receipt
+
+            from .test_kernel_ledger import intent
+
+            cached = await store.web_cache.put(first_bytes, "image/png", "page")
+            cached_inv, _ = ledger.claim_invocation(
+                trace, "reader", call, "cache", timeout=30, schema={}, light=True
+            )
+            key = cached_inv["invocation_id"]
+            assert ledger.finish_invocation(
+                key,
+                HostedToolResult(
+                    **web_result([cached]).model_dump(),
+                    cached=True,
+                    shareable=True,
+                    first_frames=(False,),
+                    rejected_images=0,
+                    source_image_bytes=len(first_bytes),
+                ),
+            )
+            metadata = dict(
+                **encode(cached),
+                part_index=0,
+                invocation_id=key,
+                offset=0,
+                url="https://example.test/",
+                first_frame=False,
+            )
+            item = WebIntent(
+                **{
+                    **intent(ledger, trace).model_dump(),
+                    "parts": [dict(type="image", asset=first)],
+                },
+                web_images=(metadata,),
+                payloads=(first_bytes,),
+            )
+            ledger.register_intents(trace, [item])
+            n = ledger.begin_attempt(item.intent_id)
+            ledger.record_receipt(
+                item.intent_id, n, Receipt(intent_id=item.intent_id, status="sent", at=clock.now())
+            )
+            (store.web_cache.root / cached.asset_id).unlink()
         stage = tmp_path / "stage"
         capture = await capture_instance(
             home,
@@ -184,6 +229,10 @@ async def test_material_image_sources_retention_and_encrypted_restore(short_tmp_
     try:
         assert restored.get("invocation", inv["invocation_id"]) == row
         if not expired:
+            assert restored.get("invocation", key)["web_images"] == [encode(cached)]
+            delivered = restored.get("intent", item.intent_id)
+            assert delivered["status"] == "sent" and delivered["web_images"] == [metadata]
+            assert not AssetStore(target, clock).web_cache.available(cached)
             assert row["result"]["material"]["images"] == [r.model_dump() for r in images]
             from clytie.assets.store import model_image_access
 

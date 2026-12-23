@@ -8,7 +8,7 @@ from pydantic import Field
 from clytie.sdk import Cancelled
 from clytie.sdk.types import ToolResult
 
-from .invocations import current_writes
+from .invocations import current_cache, current_writes
 from .support import timed
 
 # The kernel may cap a tool or reuse an earlier task deadline.
@@ -18,6 +18,8 @@ RESULT_RESERVE_S = 1
 
 class HostedToolResult(ToolResult):
     # Only the ledger persists these observations, separately from the SDK result.
+    shareable: bool = Field(default=False, exclude=True)
+    cached: bool = Field(default=False, exclude=True)
     first_frames: tuple[bool, ...] = Field(default=(), exclude=True)
     rejected_images: int = Field(default=0, exclude=True)
     source_image_bytes: int = Field(default=0, exclude=True)
@@ -32,9 +34,11 @@ class HostedToolResult(ToolResult):
         return super().model_copy(update={**observations, **(update or {})}, deep=deep)
 
 
-def inspect_image(store, cid, ref, limit):
+def inspect_image(store, cid, ref, limit, cache):
     from clytie.agent.vision import normalize_image
 
+    if cache:
+        return normalize_image(cache.read(ref), limit, flatten_apng=True)
     resolved = store.resolve(store.snapshot(), cid, ref.asset_id)
     if ref.size > limit or ref.size != resolved.registration.size:
         raise ValueError("too_large")
@@ -52,6 +56,7 @@ async def verify_material(host, runtime, frame, result, deadline):
     deadline -= RESULT_RESERVE_S
     fetcher = host.material_image_fetcher(frame.cid)
     store = host.asset_store
+    cache = current_cache(frame.cid, runtime.manifest.id)
     refs, first_frames = [], []
     for ref in sources:
         try:
@@ -59,14 +64,16 @@ async def verify_material(host, runtime, frame, result, deadline):
             remaining = deadline - host.clock.monotonic()
             if remaining <= 0:
                 break
-            inspect = partial(inspect_image, store, frame.cid, ref, fetcher.max_bytes)
+            inspect = partial(inspect_image, store, frame.cid, ref, fetcher.max_bytes, cache)
             image = await fetcher.inspect_outgoing(inspect, frame.call.cancel, timeout_s=remaining)
             if image.first_frame:
                 remaining = deadline - host.clock.monotonic()
                 if remaining <= 0:
                     break
                 ref = await timed(
-                    store.put(
+                    cache.put(image.data, image.media_type, "web_cache", source=ref)
+                    if cache
+                    else store.put(
                         frame.cid, image.data, image.media_type, "material_image", inbound_only=True
                     ),
                     host.clock,
@@ -97,6 +104,7 @@ async def verify_material(host, runtime, frame, result, deadline):
             "content": content,
             "material": result.material.model_copy(update={"images": refs}),
         },
+        cached=cache is not None,
         first_frames=tuple(first_frames),
         rejected_images=rejected,
         source_image_bytes=sum(ref.size for ref in sources),

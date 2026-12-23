@@ -327,6 +327,11 @@ async def test_image_reads_authorized_asset_and_never_fetches_raw_ref(setup):
                 }
             ]
         },
+        {
+            "choices": [
+                {"message": {"content": None, "refusal": "declined"}, "finish_reason": "stop"}
+            ]
+        },
     ],
 )
 async def test_malformed_or_incomplete_result_is_not_success(setup, data):

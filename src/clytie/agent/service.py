@@ -54,6 +54,7 @@ from clytie.sdk.types import (
 from clytie.storage.owner import StorageBusy, StorageCancelled, StorageFailed
 
 from . import link_video, self_config
+from . import web_sharing as web
 from .addressed import ConversationMessages
 from .appearance import VIEW, Appearance, load_appearance, reference_message, self_check
 from .audio import VoiceIntake
@@ -163,11 +164,13 @@ class ReplyContext:
     media_reminded: bool = False
     web_reminder_key: tuple | None = None
 
-    def add_web_images(self, tool_message, invocation_id, host, assets, first_frames):
+    def add_web_images(
+        self, tool_message, invocation_id, host, assets, first_frames, *, cached=False
+    ):
         fresh = invocation_id not in self.images.web_reads
         if fresh:
             self.images.web_reads[invocation_id] = web_slots(
-                invocation_id, host, assets, first_frames
+                invocation_id, host, assets, first_frames, cached=cached
             )
         self.pending_web[id(tool_message)] = (self.images.web_reads[invocation_id], fresh)
 
@@ -280,6 +283,7 @@ class Capability:
     ):
         self.host, self.cid, self.reg = host, cid, reg
         self.material_budget = material_budget
+        self.web_allowed = None
         self.image_reader, self.image_frame = image_reader, image_frame
         self.images = FrozenList()
         self.prepared_assets = {}
@@ -325,6 +329,8 @@ class Capability:
             scene=inv.conversation.scene,
             conversation_id=inv.conversation.conversation_id,
         )
+        if isinstance(result, HostedToolResult) and result.cached and self.web_allowed:
+            result = result.model_copy(update={"shareable": self.web_allowed()})
         material = result.material
         if (
             material
@@ -385,6 +391,9 @@ class Agent:
             config, instance, channels=kernel.delivery.channels, clock=kernel.clock
         )
         kernel.delivery.admission = self.admission
+        kernel.delivery.web_platforms = {
+            c["account"]: c["plugin"] for c in config.get("channels", ())
+        }
         kernel.delivery.feed_config = config.get("feed")
         if kernel.delivery.feed_config:
             kernel.delivery.feed_platform_plugin = next(
@@ -515,6 +524,7 @@ class Agent:
 
     async def _invoke_model(self, method, *args, scene, conversation_id, target):
         from clytie.assets.store import model_image_access
+        from clytie.assets.web_cache import access
         from clytie.plugin_host.host import PluginFailure
         from clytie.sdk import PluginUnavailable
 
@@ -526,11 +536,15 @@ class Agent:
             else []
         )
         plugin_id, key = target.plugin, target.backend
-        with model_image_access(
-            self.cid,
-            plugin_id,
-            selected,
-            appearance={r.asset.asset_id: r.resolved for r in self.appearance.references},
+        grants = web.model_grants(self, target, selected) if method == "generate" else {}
+        with (
+            access(self.cid, plugin_id, grants, args[1] if grants else None),
+            model_image_access(
+                self.cid,
+                plugin_id,
+                selected,
+                appearance={r.asset.asset_id: r.resolved for r in self.appearance.references},
+            ),
         ):
             try:
                 if key == "model" and self.model_registration is None:
@@ -688,6 +702,8 @@ class Agent:
     def core_tools(self, *, dialogue=True):
         limit = self.config.get("vision", {}).get("max_images", 30)
         specs = [*MEMORY_TOOLS, CANCEL_TASK, RECALL, VIEW, view_tool(limit)]
+        if dialogue and self.config.get("web_image_sharing", {}).get("sources"):
+            specs.append(web.SHARE)
         if boundary := self.boundary_tool():
             specs.append(boundary)
         specs.extend(self.feed_tools())
@@ -1744,7 +1760,19 @@ class Agent:
                 start=cursor.index,
                 retry_delay=next(delays, None),
             )
+            if snapshot is not None:
+                route.web = {s.asset.asset_id: s for s in snapshot.images.slots.values() if s.cache}
             turn = await attempt(route, retry)
+            if route.web and any(r["code"] == "incomplete_response" for r in route.skipped):
+                # A fallback text answer cannot confirm a pending image selection.
+                snapshot.images.selection.clear()
+            if (
+                route.web
+                and turn.finish in {"stop", "tool_calls"}
+                and not turn.error
+                and not token.cancelled
+            ):
+                snapshot.images.seen.update(route.reads)
             cursor.index = route.index
             if (
                 not can_retry
@@ -1967,8 +1995,9 @@ class Agent:
             yield
 
     async def run(self, trace, conversation, actor, events, **options):
-        async with self._presence(trace, conversation, actor, events):
-            return await self._run(trace, conversation, actor, events, **options)
+        with self.host.asset_store.web_cache.reply(self.kernel.finalizations.get(trace)):
+            async with self._presence(trace, conversation, actor, events):
+                return await self._run(trace, conversation, actor, events, **options)
 
     async def _wait_for_images(self, events):
         ids = {e.event_id for e in events}
@@ -2101,6 +2130,17 @@ class Agent:
             and self.scope_allows(scope_actor, view.name, conversation)
         ):
             specs.append(view)
+        if (
+            not isinstance(conversation, FeedScene)
+            and (not proactive or proactive_tools)
+            and self.features.supports_images
+            and self.features.supports_tools
+            and any(
+                web.allowed(self, scope_actor, conversation, s["plugin"], s["tool"], proactive)
+                for s in self.config.get("web_image_sharing", {}).get("sources", ())
+            )
+        ):
+            specs.append(web.SHARE)
         if exhausted:
             snapshot.messages.append(message("system", "工具轮数已用完，请直接回复"))
         snapshot.prompt_task_ack = False
@@ -2279,7 +2319,19 @@ class Agent:
                 next_links = set()
                 for call in turn.tool_calls:
                     token.raise_if_cancelled()
-                    if call.tool == RECALL.name and RECALL in specs:
+                    if call.tool == web.SHARE.name:
+                        result, images.selection = await web.choose(
+                            self,
+                            trace,
+                            conversation,
+                            self.proactive_actor(conversation) if proactive else actor,
+                            proactive,
+                            images,
+                            call,
+                            web.SHARE in specs,
+                            token,
+                        )
+                    elif call.tool == RECALL.name and RECALL in specs:
                         result = await self.kernel.persist(
                             trace, self._recall_material, trace, materials.ids, call
                         )
@@ -2387,6 +2439,7 @@ class Agent:
                             source_host(result.material.url),
                             photos,
                             result.first_frames,
+                            cached=result.cached,
                         )
                 # Only the next model request has seen this round's tool results.
                 if images.video_links is not None:
@@ -2423,6 +2476,8 @@ class Agent:
                 since=since,
                 judged=judged,
                 reply_refs=snapshot.reply_refs,
+                web_sources=any(s.cache for s in images.slots.values()),
+                selection=images.selection if turn.finish == "stop" and not turn.error else (),
             )
             token.raise_if_cancelled()
             await self.finish(trace, "ok", intents)
@@ -2789,6 +2844,17 @@ class Agent:
             image_frame=image_frame,
         )
 
+        if not isinstance(conversation, FeedScene):
+            capability.web_allowed = partial(
+                web.allowed,
+                self,
+                permission_actor,
+                conversation,
+                reg.plugin_id,
+                call.tool,
+                proactive,
+            )
+
         def recheck():
             reason = self.reason(permission_actor, call.tool, conversation)
             if reason is None and not any(
@@ -2845,6 +2911,7 @@ class Agent:
                         **{**result["result"], "call_id": call.call_id},
                         invocation_id=result["invocation_id"],
                         first_frames=tuple(result["material_first_frames"]),
+                        cached=result.get("cached", False),
                     )
                 return ToolResult.model_validate(result["result"]).model_copy(
                     update={"call_id": call.call_id}
@@ -2953,11 +3020,15 @@ class Agent:
         judged=False,
         reply_refs=None,
         task_ack=False,
+        selection=(),
+        web_sources=False,
     ):
         record = await self.kernel.persist(trace, self.ledger.get, "record", trace)
         focus = respond.focus if respond else None
 
         async def shape(text, refs):
+            if selection or web_sources:
+                text = web.clean_links(text)
             selected = focus
             if conversation.kind == "group" and not proactive and refs is not None:
                 text, selected = parse_reply(text, focus, refs)
@@ -2992,12 +3063,15 @@ class Agent:
             return await self.host.behavior(self.cid, "after_generation", draft), control
 
         draft, control = await shape(text, reply_refs)
+        if control:
+            selection = ()
         hits = await self.outbound.check(
             text_parts(draft.parts), conversation.scene, spoken_names=spoken_names
         )
         if hits and task_ack:
             return None
         if hits and not fallback:
+            selection = ()
             specs, states = await self.tools(conversation, actor, proactive)
             images = ImageContext(self.config.get("vision", {}).get("max_images", 30))
             rewrite_refs = {}
@@ -3055,6 +3129,7 @@ class Agent:
         if (
             not text_parts(draft.parts).strip()
             and not result_assets
+            and not selection
             and not fallback
             and not task_ack
         ):
@@ -3116,6 +3191,11 @@ class Agent:
             for assets in result_assets:
                 for parts in asset_part_groups(assets, features):
                     intents.append(self.intent(record, parts, kind=kind))
+        attached = {}
+        if selection:
+            animated = any(source["first_frame"] for _, source, _ in selection)
+            if not animated or not await self.outbound.check(web.FRAME_NOTICE, conversation.scene):
+                attached = web.append_images(self, record, intents, kind, selection)
         # record.tool 只记下首次升级为任务的工具；看视频后还可能调用其他能力。
         if (
             record["task_id"]
@@ -3150,7 +3230,10 @@ class Agent:
                 )
             else:
                 intents.append(self.intent(record, [TextPart(text=card)], kind=kind))
-        return await self.host.behavior(self.cid, "before_send", intents, scene=conversation.scene)
+        intents = await self.host.behavior(
+            self.cid, "before_send", intents, scene=conversation.scene
+        )
+        return web.bind_sources(intents, attached) if attached else intents
 
     async def finish(self, trace, status, intents, error=None):
         return await self.kernel.delivery.deliver(

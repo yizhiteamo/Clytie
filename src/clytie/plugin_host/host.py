@@ -300,6 +300,7 @@ class PluginHost(MigrationMixin):
         self.accounts = thaw(report.instance.get("accounts", {}))
         for cid, result in report.plugin_configs.items():
             config = result["config"]
+            self.asset_store.web_cache.configure(config.get("web_image_cache", {}))
             self.memory_config[cid] = (thaw(config), thaw(report.instance))
             self.configure(
                 cid,

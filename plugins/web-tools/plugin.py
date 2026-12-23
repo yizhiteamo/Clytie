@@ -8,7 +8,8 @@ from .search import OpenAISearch
 
 
 class WebTool:
-    def __init__(self, plugin, search):
+    def __init__(self, plugin, search, *, heavy=False):
+        self.heavy = heavy
         self.plugin, self.search = plugin, search
 
     def idempotency_key(self, call, inv):
@@ -16,8 +17,8 @@ class WebTool:
 
     async def prepare(self, call, inv):
         return Plan(
-            summary="搜索资料" if self.search else "阅读网页",
-            heavy=False,
+            summary="搜索网页图片" if self.heavy else "搜索资料" if self.search else "阅读网页",
+            heavy=self.heavy,
             data={"call_id": call.call_id, **call.arguments},
         )
 
@@ -63,6 +64,9 @@ class Plugin:
 
     def create_read(self):
         return WebTool(self, False)
+
+    def create_find(self):
+        return WebTool(self, True, heavy=True)
 
     def create_search(self):
         return WebTool(self, True)

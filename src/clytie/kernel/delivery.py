@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import nullcontext
 from datetime import datetime
+from functools import partial
 from weakref import WeakValueDictionary
 
 from clytie.assets.store import model_image_access
@@ -28,6 +29,8 @@ class OwnedFinalization:
         self.leases = 1
         self.released = False
         self._completion_callbacks = []
+        self.web_intents = {}
+        self.on_complete(self.web_intents.clear)
 
     def on_complete(self, callback):
         if self.released:
@@ -157,6 +160,7 @@ class Delivery:
         self.feed_config = None
         self.share_guard = None
         self.feed_platform_plugin = None
+        self.web_platforms = {}
         self.safety_belt = None
 
     @property
@@ -234,6 +238,22 @@ class Delivery:
     async def _call(self, intent, channel, token, cutoff, n, finalization, receipt_recorded):
         admission_pending = self.admission is not None
 
+        def web_access():
+            from clytie.assets.web_cache import Grant, access
+
+            item = finalization.web_intents.get(intent.intent_id)
+            if not item:
+                return nullcontext()
+
+            async def read(raw):
+                return raw
+
+            grants = {}
+            for source, body in zip(item.web_images, item.payloads, strict=True):
+                ref = intent.parts[source["part_index"]].asset
+                grants[ref.asset_id] = Grant(ref, partial(read, body))
+            return access(intent.companion_id, self.web_platforms[intent.channel_id], grants, token)
+
         async def invoke():
             nonlocal admission_pending
             blocked = self._blocked(intent.channel_id)
@@ -258,7 +278,7 @@ class Delivery:
                     if plugin
                     else nullcontext()
                 )
-                with grant:
+                with grant, web_access():
                     receipt = await channel.post_feed(
                         intent.intent_id, text, images, intent.visibility, token
                     )
@@ -282,7 +302,8 @@ class Delivery:
             if blocked := self._blocked(intent.channel_id):
                 return self._receipt(intent, "failed", blocked)
             function = channel.react if intent.kind == "react" else channel.send
-            return await function(intent, token)
+            with web_access():
+                return await function(intent, token)
 
         task = asyncio.create_task(invoke())
         timer = asyncio.create_task(self.clock.sleep(max(0, cutoff - self.clock.monotonic())))
@@ -349,7 +370,14 @@ class Delivery:
         row = await finalization.persist(self.ledger.get, "intent", intent_id)
         if row["status"] in INTENT_TERMINAL:
             return row["status"]
-        intent = intent_value(row)
+        if row.get("web_images"):
+            prepared = finalization.web_intents.get(intent_id)
+            if not prepared:
+                await finalization.persist(self.ledger.fail_intent, intent_id, "asset_rejected")
+                return "failed"
+            intent = intent_value(prepared.model_dump())
+        else:
+            intent = intent_value(row)
         if intent.kind == "feed" and not self.feed_allowed(intent.channel_id, intent.visibility):
             await finalization.persist(self.ledger.fail_intent, intent_id, "not_admitted")
             return "failed"
@@ -479,6 +507,9 @@ class Delivery:
     async def _owned_deliver(self, trace, finalization, task_ack, intents, register):
         task = asyncio.current_task()
         self.workers.add(task)
+        for item in intents:
+            if getattr(item, "web_images", None):
+                finalization.web_intents[item.intent_id] = item
         try:
             if intents:
                 route = (intents[0].channel_id, intents[0].conversation_id)

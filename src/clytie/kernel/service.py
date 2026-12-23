@@ -593,7 +593,19 @@ class Kernel:
             task_id=r["task_id"],
             result=inv["result"],
         )
-        if ((inv["result"] or {}).get("material") or {}).get("images"):
+        if inv.get("web_images"):
+            from clytie.assets.web_cache import decode
+
+            material = dict(
+                inv["result"]["material"], images=[decode(item) for item in inv["web_images"]]
+            )
+            existing.update(
+                result=dict(inv["result"], material=material),
+                invocation_id=inv["invocation_id"],
+                material_first_frames=inv["material_first_frames"],
+                cached=True,
+            )
+        elif ((inv["result"] or {}).get("material") or {}).get("images"):
             existing.update(
                 invocation_id=inv["invocation_id"],
                 material_first_frames=inv["material_first_frames"],

@@ -208,7 +208,10 @@ def validate_registry(value):
 
 class AssetStore:
     def __init__(self, home, clock):
+        from .web_cache import WebCache
+
         self.home, self.clock = Path(home).absolute(), clock
+        self.web_cache = WebCache(self.home, clock)
         self.root = self._safe("shared/assets")
         self.registry_path = self._safe("shared/assets/registry.json")
 
@@ -533,7 +536,14 @@ class BoundAssets:
                 raise KeyError(asset_id)
         return resolved
 
+    def _temporary(self, asset_id):
+        from .web_cache import granted
+
+        return granted(self._companion_id, self._plugin_id, asset_id)
+
     async def info(self, asset_id):
+        if grant := self._temporary(asset_id):
+            return grant.ref
         resolved = self._resolve(asset_id)
         await asyncio.to_thread(self._store.verify_resolved, resolved)
         grant = _model_grant.get()
@@ -542,9 +552,18 @@ class BoundAssets:
         return resolved.registration.ref()
 
     async def read(self, asset_id):
+        if grant := self._temporary(asset_id):
+            content = await grant.read()
+            if self._temporary(asset_id) is not grant:
+                raise KeyError(asset_id)
+            if grant.observed:
+                grant.observed()
+            return content
         return await asyncio.to_thread(self._store.read_resolved, self._resolve(asset_id))
 
     async def path(self, asset_id):
+        if self._temporary(asset_id):
+            raise PermissionError("temporary_asset_has_no_path")
         resolved = self._resolve(asset_id)
         grant = _model_grant.get()
         if resolved.registration.restricted or (

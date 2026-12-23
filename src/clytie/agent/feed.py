@@ -6,12 +6,16 @@ from dataclasses import dataclass
 from functools import partial
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+from pydantic import Field
+
+from clytie.assets.web_cache import encode
 from clytie.kernel.feed import FeedIntent
 from clytie.sdk.types import ToolResult, ToolSpec
 
 from .context import message
 from .image_inputs import InvalidImageInput, resolve_image_inputs
 from .policy import PRIVATE_MEMORY_HIT
+from .web_sharing import wire_ref
 
 POST_ERRORS = {
     "not_admitted",
@@ -178,6 +182,11 @@ async def prepare_post(agent, trace, text, assets, token, *, writing_context=Non
     )
 
 
+class CachedFeedIntent(FeedIntent):
+    web_images: tuple = Field(exclude=True)
+    payloads: tuple = Field(exclude=True)
+
+
 async def owner_tool(agent, trace, actor, call, images, token):
     config = agent.config.get("feed")
     delivery = agent.kernel.delivery
@@ -242,8 +251,9 @@ async def owner_tool(agent, trace, actor, call, images, token):
         try:
             numbers = call.arguments.get("images", ())
             assets = []
+            cached = []
             if numbers:
-                await resolve_image_inputs(
+                inputs = await resolve_image_inputs(
                     images,
                     numbers,
                     agent.ledger,
@@ -252,13 +262,30 @@ async def owner_tool(agent, trace, actor, call, images, token):
                     agent.image_fetcher,
                     token,
                 )
-                by_number = {images.numbers[key]: slot.asset for key, slot in images.slots.items()}
-                assets = [by_number[n] for n in numbers]
+                by_number = {images.numbers[key]: slot for key, slot in images.slots.items()}
+                for n, grant in zip(numbers, inputs, strict=True):
+                    slot = by_number[n]
+                    if slot.cache:
+                        body = await grant.read()
+                        # A post has one leading text part, followed by its photos.
+                        cached.append(
+                            (dict(**encode(slot.cache), part_index=len(assets) + 1), body)
+                        )
+                        assets.append(wire_ref(slot.cache, body))
+                    else:
+                        assets.append(slot.asset)
             text, _ = await agent.clean_outbound_text(trace, call.arguments["text"], "feed")
             intent = await prepare_post(agent, trace, text, assets, token)
             intent = intent.model_copy(
                 update={"context_images": bool(numbers), "intent_id": intent_id}
             )
+            kept = [(meta, body) for meta, body in cached if meta["part_index"] < len(intent.parts)]
+            if kept:
+                metadata, payloads = zip(*kept)
+                intent = CachedFeedIntent(
+                    **intent.model_dump(), web_images=metadata, payloads=payloads
+                )
+                agent.kernel.finalizations[trace].web_intents[intent_id] = intent
         except InvalidImageInput:
             return result("error", "invalid_image_number")
         except ValueError as exc:

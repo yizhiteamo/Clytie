@@ -358,6 +358,8 @@ class OpenAIModel:
         try:
             choice = data["choices"][0]
             message = choice["message"]
+            if message.get("refusal"):
+                return self._error("incomplete_response", usage=usage)
             text = message.get("content") or ""
             if not isinstance(text, str):
                 raise ValueError

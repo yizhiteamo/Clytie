@@ -147,7 +147,8 @@ async def test_decode_applies_header_pixels_and_budget_and_preserves_valid_order
         assert [ref.media_type for ref in result.material.images] == ["image/png", "image/png"]
         store = h.asset_store
         first = result.material.images[0]
-        raw = store.read_resolved(store.resolve(store.snapshot(), "companion_a", first.asset_id))
+        assert not store.registry_path.exists()
+        raw = store.web_cache.read(first)
         with Image.open(BytesIO(raw)) as decoded:
             assert decoded.n_frames == 1
             red, green, blue = decoded.convert("RGB").getpixel((0, 0))
@@ -351,7 +352,8 @@ async def test_other_calls_cannot_reuse_prepare_writes(tmp_path, outcome):
     async def execute(plan, inv, cancel):
         if outcome == "late":
             release.set()
-            await ready.wait()
+            # The prepare frame has closed. A late write can itself be denied.
+            await writer
         return page(plan, saved)
 
     reader.prepare, reader.run_tool = prepare, execute
@@ -359,6 +361,7 @@ async def test_other_calls_cannot_reuse_prepare_writes(tmp_path, outcome):
         pending = asyncio.create_task(invoke(h, call_id="source"))
         if outcome == "late":
             assert (await pending).status == "error"
+            assert not saved and isinstance(writer.exception(), PermissionError)
         else:
             await ready.wait()
             if outcome == "cancelled":
@@ -372,3 +375,29 @@ async def test_other_calls_cannot_reuse_prepare_writes(tmp_path, outcome):
         release.set()
         await asyncio.gather(*(task for task in (pending, writer) if task), return_exceptions=True)
         await h.close()
+
+
+async def test_cache_retention_and_pinned_capacity(tmp_path):
+    from clytie.assets import AssetStore
+    from clytie.sdk.context import ServiceUnavailable
+
+    clock = MockClock()
+    cache = AssetStore(tmp_path, clock).web_cache
+    cache.configure({"max_bytes": 6, "retention_days": 1})
+    first = await cache.put(b"abc", "image/png", "test")
+    with cache.reply():
+        second = await cache.put(b"abc", "image/png", "test")
+        assert first.asset_id != second.asset_id
+        with pytest.raises(ServiceUnavailable):
+            await cache.put(b"too big", "image/png", "test")
+        assert cache.available(first)
+        clock.advance(24 * 60 * 60)
+        assert not cache.available(second)
+        third = await cache.put(b"def", "image/png", "test")
+        with pytest.raises(ServiceUnavailable):
+            await cache.put(b"g", "image/png", "test")
+        cache.configure({"max_bytes": 6, "retention_days": 2})
+        assert cache.read(second) == b"abc" and not cache.available(first)
+    await cache.put(b"xyz", "image/png", "test")
+    assert not cache.available(second)
+    assert AssetStore(tmp_path, clock).web_cache.read(third) == b"def"

@@ -52,13 +52,21 @@ class Materials:
             and r["conversation_id"] == conversation.conversation_id
             and context.visible(r, conversation)
         }
-        by_id = {
+        visible = {
             r["invocation_id"]: r
             for r in ledger.rows("invocation")
             if r["trace_id"] in proactive_by_trace
+            and (
+                not r.get("web_images")
+                or ledger.get("record", r["trace_id"])["channel_id"] == conversation.channel_id
+            )
             and r["status"] == "ok"
             and (r.get("result") or {}).get("material")
-            and datetime.fromisoformat(r["finished_at"]) >= since
+        }
+        by_id = {
+            key: r
+            for key, r in visible.items()
+            if datetime.fromisoformat(r["finished_at"]) >= since
         }
         if self.ids is None:
             self.ids = sorted(
@@ -70,6 +78,27 @@ class Materials:
         offset = len(RETAINED_NOTICE)
         self.links = set()
         self.has_summary = False
+
+        def cached_slots(key, row, origin, *, delivered_only=False):
+            nonlocal offset
+            from clytie.assets.web_cache import decode
+
+            cache = context.agent.host.asset_store.web_cache
+            refs = [decode(ref) for ref in row["web_images"]]
+            for slot in web_slots(key, origin, refs, material_image_first_frames(row), cached=True):
+                position = ledger.delivered_images[1].get(slot.key)
+                if delivered_only and not position:
+                    continue
+                if position:
+                    entries.append(f"{origin} 上次分享已送达第{position}张")
+                    offset += 1 + len(entries[-1])
+                if cache.available(slot.cache):
+                    entries.append("[图片]")
+                    image_offsets.append((offset + 1, slot))
+                else:
+                    entries.append("[网页缓存已清理或过期，需要时可重读原链接]")
+                offset += 1 + len(entries[-1])
+
         for n, key in enumerate(self.ids, 1):
             if key not in by_id:
                 continue
@@ -125,12 +154,27 @@ class Materials:
                 self.has_summary = True
                 entries.append(label + " " + " ".join(text[:100].split()))
             offset += 1 + len(entries[-1])
-            if image_offsets is not None and item.get("images"):
+            if image_offsets is not None and row.get("web_images"):
+                cached_slots(key, row, origin)
+            elif image_offsets is not None and item.get("images"):
                 assets = [AssetRef.model_validate(ref) for ref in item["images"]]
                 for slot in web_slots(key, origin, assets, material_image_first_frames(row)):
                     entries.append("[图片]")
                     image_offsets.append((offset + 1, slot))
                     offset += 1 + len(entries[-1])
+        # Delivered photos can outlive the 24-hour reading window. Project
+        # receipt-backed references only, without restoring the old page text.
+        if image_offsets is not None:
+            recent = dict.fromkeys(
+                key
+                for key, _ in reversed(ledger.delivered_images[1])
+                if key in visible and key not in self.ids and visible[key].get("web_images")
+            )
+            for key in list(recent)[:10]:
+                row = visible[key]
+                cached_slots(
+                    key, row, source_host(row["result"]["material"]["url"]), delivered_only=True
+                )
         return RETAINED_NOTICE + "\n" + "\n".join(entries) if entries else ""
 
 

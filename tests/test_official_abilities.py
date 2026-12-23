@@ -20,7 +20,7 @@ def test_official_tool_and_behavior_abilities():
     expected = {
         "image-gen": {"draw_image": "画图", "edit_image": "改图"},
         "comic-maker": {"draw_comic": "画漫画"},
-        "web-tools": {"search_web": "搜索", "read_url": "读网页"},
+        "web-tools": {"search_web": "搜索", "read_url": "读网页", "find_web_images": "搜图"},
         "news-feeds": {"recent_news": "看新闻"},
     }
     for plugin_id, names in expected.items():

@@ -846,6 +846,15 @@ async def test_owner_publishes_current_image_by_number(tmp_path, monkeypatch, so
     try:
         if source == "web":
             expected = await start_web_reader(agent, monkeypatch)
+            from clytie.backup.asset_references import ledger_references
+
+            assets = agent.host.asset_store.bind(agent.cid, "fake-channel")
+
+            async def post_with_cache(key, text, images, visibility, token):
+                assert await assets.read(images[0].asset_id) == expected
+                return await feed.post_feed(key, text, images, visibility, token)
+
+            monkeypatch.setattr(channel, "post_feed", post_with_cache)
             model.turns.append(tool_round("read_url", {"url": ARTICLE["url"]}))
         else:
             expected = encoded_image("PNG", color="red")
@@ -868,6 +877,11 @@ async def test_owner_publishes_current_image_by_number(tmp_path, monkeypatch, so
 
         assert image.asset_id == hashlib.sha256(expected).hexdigest()
         assert (body, visibility) == ("paper", "public")
+        if source == "web":
+            (row,) = [r for r in agent.ledger.rows("intent") if r["kind"] == "feed"]
+            assert row["status"] == "sent" and not ledger_references("intent", row)
+            with pytest.raises(KeyError):
+                await assets.read(image.asset_id)
         if source == "generated":
             assert any(
                 "本次生成的图片：#1" in text_parts(m.parts)

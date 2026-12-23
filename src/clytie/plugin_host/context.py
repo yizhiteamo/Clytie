@@ -17,7 +17,7 @@ from clytie.sdk.types import (
     ProcessResult,
 )
 
-from .invocations import AppearanceReader, current_frame, current_writes
+from .invocations import AppearanceReader, current_cache, current_frame, current_writes
 from .memory import memory_view
 from .support import json_copy, timed
 from .surface import surface
@@ -35,7 +35,8 @@ class AssetWriter:
         self._cid, self._pid = cid, pid
 
     async def put(self, data, media_type, origin):
-        ref = AssetRef.model_validate(await self._backend.put(bytes(data), media_type, origin))
+        backend = current_cache(self._cid, self._pid) or self._backend
+        ref = AssetRef.model_validate(await backend.put(bytes(data), media_type, origin))
         writes = current_writes(self._cid, self._pid)
         if writes is not None:
             writes[ref.asset_id] = ref

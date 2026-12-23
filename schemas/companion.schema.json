@@ -1150,6 +1150,34 @@
       },
       "additionalProperties": false
     },
+    "web_image_cache": {
+      "type": "object",
+      "properties": {
+        "retention_days": {"type": "integer", "minimum": 1},
+        "max_bytes": {"type": "integer", "minimum": 1}
+      },
+      "additionalProperties": false
+    },
+    "web_image_sharing": {
+      "type": "object",
+      "properties": {
+        "sources": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "required": ["plugin", "tool"],
+            "properties": {
+              "plugin": {"type": "string", "minLength": 1},
+              "tool": {"type": "string", "minLength": 1}
+            },
+            "additionalProperties": false
+          }
+        },
+        "scope": {"$ref": "#/properties/tool_scopes/additionalProperties"}
+      },
+      "additionalProperties": false
+    },
     "tool_scopes": {
       "type": "object",
       "additionalProperties": {

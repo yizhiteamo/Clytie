@@ -4,7 +4,7 @@
   "name": "web-tools",
   "summary": "搜索公开来源并阅读网页图文",
   "category": "tool",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "requires": {"sdk": ">=0.37,<1.0"},
   "entry": "plugin:Plugin",
   "priority": 100,
@@ -20,6 +20,23 @@
       "when_not_to_use": "对方要求不搜索、只是在转述，或已有链接可直接阅读时不用。",
       "examples": [
         {"input": "帮我查一下最近的天文发现。", "call": true},
+        {"input": "不要上网查。", "call": false},
+        {"input": "有人让我查资料。", "call": false}
+      ],
+      "parameters": {"type": "object", "properties": {
+        "query": {"type": "string", "minLength": 1, "maxLength": 200},
+        "recent_days": {"type": "integer", "minimum": 1, "maximum": 365},
+        "max_results": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5}
+      }, "required": ["query"], "additionalProperties": false}
+    },
+    {
+      "name": "find_web_images", "factory": "create_find", "light": false, "heavy": true,
+      "ability": {"name": "搜图", "text": "按委托搜索公开网页图片"},
+      "risk": "low", "delivery": "text", "audience": ["owner", "peer", "member", "stranger"],
+      "description": "明确委托搜图时使用，返回候选网页。按需用 read_url 读页，看图后再用 core_share_web_images 选择。",
+      "when_not_to_use": "普通资料查询、已有链接或只是在转述时不用。",
+      "examples": [
+        {"input": "帮我找几张星空照片。", "call": true},
         {"input": "不要上网查。", "call": false},
         {"input": "有人让我查资料。", "call": false}
       ],
