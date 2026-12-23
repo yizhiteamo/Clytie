@@ -6,7 +6,7 @@
 
 ## 当前状态
 
-- **当前优先项**　[B26 网页图片搜索与分享](architecture/web-image-sharing-spec.md) 于 2026-12-16 确认设计，待实现。下文各项保留原记录日期。
+- **当前优先项**　[B26 网页图片搜索与分享](architecture/web-image-sharing-spec.md) 的兼容与恢复设计已确认，实施中。下文各项保留原记录日期。
 
 - 阶段一（A1 至 A4.3）已全部合入 `main`。A4.3 经 [PR #71](https://github.com/yizhiteamo/Clytie/pull/71) 合并，tag `a4-3`。
 - A4.3 的已知限制：备份结束后约 699 ms 的尾部停顿、loop_delay 观测不足，以及延期的其余三场性能测量，见 [Issue #77](https://github.com/yizhiteamo/Clytie/issues/77)。不宣称 Linux 或大资产场景的性能已通过。2026-11-21 用户决定不再执行这些延期测量和完整比较，以后出现真实性能问题再单独立项；测量工具按 [Issue #81](https://github.com/yizhiteamo/Clytie/issues/81) 退役。
@@ -896,14 +896,14 @@ B20 上线后，配置表单中每个可开放的项下面都有一个"让她自
 - 不做：自动看每个视频、上传方式、其他模型的适配、合并转发里的视频、直播。
 - 验收：video-spec 第 10 节；B25a 见第 12 节（SDK 0.40，ADR 0063），实现 PR #364，2026-12-13 合并；B25b 见第 13 节（SDK 0.42，ADR 0065），实现 PR #378，2026-12-15 合并并上线；端口修正 PR #379、#380。
 
-### B26 网页图片搜索与分享（设计已确认，待实现）
+### B26 网页图片搜索与分享（修订已确认，实施中）
 
-[设计规格](architecture/web-image-sharing-spec.md) · [ADR 0067](adr/0067-web-image-sharing.md) · [ADR 0068](adr/0068-web-image-read-access.md) · [ADR 0069](adr/0069-web-image-lifecycle.md) · SDK 0.43（目标版本）
+[设计规格](architecture/web-image-sharing-spec.md) · [ADR 0067](adr/0067-web-image-sharing.md) · [ADR 0068](adr/0068-web-image-read-access.md) · [ADR 0069](adr/0069-web-image-lifecycle.md) · [ADR 0070](adr/0070-web-image-dependencies-and-recovery.md) · SDK 0.43（目标版本）
 
 - 目标是在当前会话中找到、看过并分享网页图片。支持网页和公开图片直链、按需提供出处、在资料和图片均有效时重新查看与再次分享。
 - 扩展联网插件，分享默认关闭。明确委托在首次检索时按 B18 接单。最终回复可选择最多 4 张网页图，不增加一次分享工具调用。动图只分享标明的静态首帧。
 - 本体从首次写入区分资料和作品。网页图片默认自获取起保留 7 天，原资料先失效时从早。调整天数不逐图处理，不恢复已失效的图片。网页独占内容默认上限 2 GB，到期后安全回收，保留独立作品、历史图序和收据。
-- 依赖 B6、B8、B9、B14、B15、B17、B18 及现有模型、平台、存储和恢复机制。剩余工作预计七笔提交，开发、自检及独立验收共 83–135 人时，见规格第 9 节。
+- 依赖 B6、B8、B9、B14、B15、B17、B18 及现有模型、平台、存储和恢复机制。剩余工作按[规格第 9 节](architecture/web-image-sharing-spec.md)分八笔提交。开发、自检和独立验收预计 127–204 人时。通用备份重构另行安排。
 - 不做新的搜图服务、浏览器、登录、原创溯源、图库、完整动图或跨会话分享。
 - 按规格第 8 节的 A01 至 A16、表后要求和补充检查验收。核对实际读取权、后台接单、选图与配文、模型请求次数、交付收据、过期回收和恢复。
 
