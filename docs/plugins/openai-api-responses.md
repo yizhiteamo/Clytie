@@ -49,8 +49,7 @@
 ## 5. 响应转换
 
 - `output` 中 `message` 项的 `output_text` 拼接为回复文字；`function_call` 项转换为 `ToolCall`，`arguments` 必须是 JSON 对象。
-- 有普通工具调用时 `finish` 为 `tool_calls`，否则为 `stop`。
-- [B26 第 6 节](../architecture/web-image-sharing-spec.md) 允许两种 API 模式在适配器内部以专用函数形式表达最终选图。只接受单个独立的最终回复，核对实际图片输入与选择编号，返回 `finish=stop` 和 `reply_images`。它不进入普通工具列表或后续工具循环，不改变可调用工具范围。拒绝或安全终止时不得保留选择。
+- 有工具调用时 `finish` 为 `tool_calls`，否则为 `stop`。
 - `status` 不是 `completed`（例如 `incomplete`），或者出现拒绝内容（`refusal`）时，返回 `incomplete_response`，不冒充完整成功。
 - 用量：`usage.input_tokens`、`usage.output_tokens` 映射到 `TokenUsage`；缺失时保持未知，不填 0（agent-spec §11.1）。
 - 缓存命中（SDK 0.17）：`usage.input_tokens_details.cached_tokens` 映射到 `cached_input_tokens`；Chat Completions 模式取 `usage.prompt_tokens_details.cached_tokens`。缺失或不是非负整数时为未知，不填 0。

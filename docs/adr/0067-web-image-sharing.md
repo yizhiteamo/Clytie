@@ -1,5 +1,7 @@
 # ADR 0067 在最终回复中选择获准分享的网页图片
 
+> **已由 [ADR 0071](0071-web-image-cache-and-sharing.md) 替代。** 下文保留原决定及当时的规格指引，仅供追溯。实施与验收以[现行 B26 规格](../architecture/web-image-sharing-spec.md)为准。
+
 设计于 2026-12-16 确认，待实现。适用范围见 [B26 规格](../architecture/web-image-sharing-spec.md)。
 
 ## 问题

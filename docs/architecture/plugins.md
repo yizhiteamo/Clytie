@@ -84,9 +84,7 @@ plugins/<id>/
 能力插件的工具描述包括：何时使用、**何时不用**、正反例（含否定、转述、讨论三类）、参数 Schema、适用对象、是否重任务、风险、交付方式。
 
 - 工具清单新增可选字段 `timeout_s`（正整数，秒）；截止时间计算与实例上限见 `kernel-spec.md` 第 8 节。
-- B26 的 `contributes.tools[]` 新增两个可选布尔声明，均默认关闭。`web_image_source` 需要 `network.public` 和 `assets.write`，取得来源授权后可提供网页图候选。`supports_image_task` 只允许轻量工具按 [B26 第 4 节](web-image-sharing-spec.md) 接受可选参数 `image_task`。两项声明互不代替。
-- B26 的工具可用 `asset_use` 声明写入资料图（`material`）或独立产物（`product`）。`web_image_source: true` 已隐含资料用途。清单声明不授予权限，宿主在准备前绑定本次调用的写入用途。旧插件及冲突处理见 [SDK 0.43](sdk-spec.md) 和 [B26 第 3.1.2 节](web-image-sharing-spec.md)。
-- 插件可以按 [SDK 0.43](sdk-spec.md) 的 `backup.web_images` 声明网页缓存依赖。声明适用于对应的持久状态，不能从工具权限、插件名称或当前是否运行推断。停用和卸载时保留的数据仍按 [B26 第 7.3.1 节](web-image-sharing-spec.md) 处理。
+- [B26](web-image-sharing-spec.md) 复用现有工具清单。轻量读页工具按 B17 提供单页图片。独立的搜图委托工具声明 `heavy: true`，只返回候选页面。来源许可由伴侣配置指定，工具声明本身不授予分享权。
 - 工具参数 Schema 支持 `"x-clytie-sensitive": true` 注解。任意层级的敏感属性写入账本前替换为 `"[redacted]"`；`oneOf` / `anyOf` / `allOf` 任一分支标为敏感就按敏感处理，详见 `kernel-spec.md` 第 13.2 节。
 - 插件不把凭据写进 `ToolResult.data` 和收据的 `error.message`；这两处没有 Schema，不自动脱敏。
 

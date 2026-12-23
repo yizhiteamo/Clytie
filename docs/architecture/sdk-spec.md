@@ -112,7 +112,7 @@
 
 **ToolCall**：`call_id: str`、`tool: str`、`arguments: dict`。
 
-**ModelRequest**：`messages: list[ChatMessage]`、`tools: list[ToolSpec]`、`budget: Budget`、`trace_id`。 B26 的可选图片候选见本文 SDK 0.43 节。
+**ModelRequest**：`messages: list[ChatMessage]`、`tools: list[ToolSpec]`、`budget: Budget`、`trace_id`。
 
 **Budget**：`deadline: datetime`（必填）、`max_output_tokens: int?`、`max_tool_rounds: int`（默认 4）。
 
@@ -121,7 +121,6 @@
 |---|---|
 | `text` | str? |
 | `tool_calls` | list[ToolCall] |
-| `reply_images` | `FrozenList[int]`，默认空，仅用于最终回复（B26，见 SDK 0.43 节） |
 | `finish` | `stop` \| `tool_calls` \| `cancelled` \| `error` \| `deadline` |
 | `usage` | `{input_tokens: int?, output_tokens: int?, cached_input_tokens: int?}`（`cached_input_tokens` 为 SDK 0.17 新增） |
 | `quota` | QuotaSnapshot? | 本次调用顺带得到的额度信息 |
@@ -566,6 +565,7 @@ async release(ticket: BackupTicket) -> None
 ## A4.3 最小资产后端（Issue #69，用户已确认）
 
 assets.info/read/path 不增加写权限要求，但始终核验当前可信调用上下文的资产归属/共享授权；asset_id 是内容哈希，不是访问凭证。asset_writer.put 的 origin 不能设置归属或提升权限，新产物默认归当前伴侣，发布内容和登记成功后才返回 AssetRef。生产后端、捕获与完整恢复遵守 backup-spec §2.2a；不增加看图、转换、自动共享或单独记忆包资产导入。
+- [B26](web-image-sharing-spec.md) 的网页缓存只通过当次调用的临时引用读写。工具、模型和平台沿用原接口，网页缓存不会据此取得正式作品的持久登记或读取权限。
 
 ## A4.3 BackupView 资产依赖（Issue #70，用户已确认，方案 1）
 
@@ -678,9 +678,10 @@ backup.snapshot 的 capture 不得重入被捕获屏障暂停的本体存储队�
 
 ### SDK 0.31 资料可以带图（B17，2026-12-03）
 
-- `ToolResult.material` 新增可选字段 `images: FrozenList[AssetRef]`：资料附带的图片，最多 20 张，只能用在单一来源的资料上，必须是本次调用中由这个插件写入资产库的（web-images-spec §3）。
+- `ToolResult.material` 新增可选字段 `images: FrozenList[AssetRef]`：资料附带的图片，最多 20 张，只能用在单一来源的资料上，必须是本次调用中由这个插件经宿主写入的（web-images-spec §3）。
 - 它不是发出去的产物，和 `assets` 分开；轻量能力的 `assets` 仍须为空，但可以带 `material.images`。
-- SDK 0.31 的新增项兼容当时的旧插件。B26 的写入用途限制见 SDK 0.43 节。用到 `material.images` 的插件，`requires.sdk` 下限为 0.31。决策记录见 ADR 0051。
+- 都是新增，已有插件不用修改。用到 `material.images` 的插件，`requires.sdk` 下限为 0.31。决策记录见 ADR 0051。
+- [B26 第 5、6 节](web-image-sharing-spec.md) 明确网页图片的临时存放与宿主读取依据。插件调用中沿用原有引用类型。账本另存缓存引用。分享使用普通工具，无模型协议或清单字段扩展。
 
 ### SDK 0.32 她的动态（D1，2026-12-04）
 
@@ -732,27 +733,3 @@ backup.snapshot 的 capture 不得重入被捕获屏障暂停的本体存储队�
 - 新扩展点 `video_fetcher`：`inspect(url, *, cancel) -> LinkVideoInfo`、`fetch(url, *, directory, max_seconds, max_bytes, cancel) -> FetchedVideo`。新类型 `LinkVideoInfo`、`FetchedVideo`。实现它的插件必须声明 `network.public`，不能声明 `network`。
 - 新服务 `ctx.public_proxy`：`url() -> str`，返回本体提供的只访问公网的本机代理地址（带随机的用户名和口令）。只提供给同时声明了 `network.public` 和 `subprocess` 的插件，用于让子进程的网络请求也遵守 content-spec §6 的规则。
 - 都是新增，已有插件不用修改。规格见 video-spec 第 13 节，决策记录见 ADR 0065。
-
-### SDK 0.43 网页图片搜索与分享（B26，修订已确认）
-
-- `ModelFeatures.supports_image_reply: bool = False`。严格布尔值，要求 `supports_images` 为真，且模型插件能按实际呈现范围验证最终选择。
-- `ReplyImageCandidate` 包含 `number: int`（本轮网页图号）和 `image_index: int`（按请求中的消息顺序和段顺序对所有图片段统一编号）。两者均为从 1 开始的严格正整数。
-- `ModelRequest.reply_image_candidates: FrozenList[ReplyImageCandidate]` 默认空。两个字段在列表中各自唯一，位置须对应实际图片段。模型插件按裁剪后的实际输入筛选，不重新映射图号。
-- `ModelTurn.reply_images: FrozenList[int]` 默认空。非空时只允许 `finish=stop` 且无工具调用。按发送次序选择 1 至 4 个不同的候选图号，元素为严格正整数。允许纯图回复。
-- `contributes.tools[]` 的 `web_image_source` 和 `supports_image_task` 均为可选布尔值，默认 `false`。后者要求轻量工具在参数 Schema 声明可选布尔值 `image_task`，缺省为 `false`。声明、授权、接单见 [B26 第 3、4 节](web-image-sharing-spec.md)。
-- `contributes.tools[].asset_use` 为可选枚举。`material` 仅允许写入资料图，`product` 仅允许独立产物写入。声明须有 `assets.write`，调用时仍须获准。`web_image_source: true` 隐含 `material`。`product` 不得与网页来源或轻量工具并用。按清单错误报告未知值、冲突、缺权限或版本下限不符的字段位置，不得按普通写入继续。
-- 复用 `ctx.asset_writer.put` 和 `AssetRef`。在调用准备前绑定唯一用途。只有本次资料写入的图片才能用于本次 `Material.images`。旧轻量资料工具按原限制写入。旧非轻量工具同时具备公网和写入能力且用途不明确时，在相应写入前停止并提示适配，保留可独立运行的文字功能。无关创作工具沿用原契约。
-- 新增公开异常 `clytie.sdk.AssetQuotaExceeded`，继承 `Exception`。`AssetWriter.put` 的参数和成功返回的 `AssetRef` 不变。仅在[网页图缓存额度](web-image-sharing-spec.md)不足且按规定复核仍无法新增占用时抛出。按异常类型识别，不能依赖异常文字。资料工具跳过相应图片，保留可用文字和其余图片。纯图请求须说明无法保存。磁盘写满、登记失败及取消不得转换为该异常。独立作品不使用网页额度。
-- 网页图片功能暂停时，资料图写入 `ctx.asset_writer.put` 抛出已有的 `clytie.sdk.context.ServiceUnavailable`。仅在本次资料图写入处按异常类型识别暂停，不解析异常文字，不捕获同一工具内其他服务的异常。作品写入沿用原规则。额度不足、权限拒绝、取消、超时和真实存储故障保持各自语义。页面与直链的处理见 [B26 第 3.1.3 节](web-image-sharing-spec.md)。
-- 采用新契约的插件将 `requires.sdk` 下限设为 0.43。旧声明不补授权限。`Material.images`、`ToolResult.assets` 与 `DeliveryIntent` 的公共含义不变。账本关联仅由本体保存。详见 [ADR 0067](../adr/0067-web-image-sharing.md) 和 [ADR 0069](../adr/0069-web-image-lifecycle.md)。
-
-#### 网页缓存文件的持久依赖
-
-插件清单增加可选枚举 `backup.web_images`，使用它的插件须符合 SDK 0.43 下限。它只回答插件在重启或恢复后是否仍需要本体保存的网页图片文件。临时查看、返回网页资料或在聊天中发送图片不自动构成插件持久依赖。配置中声明的资产字段仍由本体独立处理。
-
-- `none` 表示插件的全部适用持久状态都不依赖网页缓存文件。可与任一合法 `backup.mode` 搭配，不改变该模式。填写 `backup` 对象时仍须指定合法的 `mode`。声明须覆盖当前保留的数据版本，不能靠新装一个无依赖版本消除旧状态的不确定性。
-- `snapshot` 仅适用于 `backup.mode: snapshot` 且已有合法提供者的插件。按现有 `BackupView.assets` 声明依赖，并承诺可按 [B26 第 7.3.1 节](web-image-sharing-spec.md)协调回收。允许本体在后台复用 `prepare`、`capture`、`release` 而不调用 `materialize`。不能满足协调条件的提供者不作此声明。缺失的依赖不能用声明补足。
-- 省略不影响旧插件启用。若已按原规则验证无持久状态，可排除插件私有状态的依赖。否则以现有可信证据为限。旧提供者的有效快照仍可证明该次备份所需的资产。`unsupported`、停用或缺少声明本身均不能证明无依赖。
-- 字段值非法、与模式冲突或 SDK 下限不符时报告清单错误。声明与事实冲突时，保留文件并报告缺项。例如，声明 `none` 的插件却在快照中依赖网页独占文件。依赖有独立证据的作品，即使其内容也被网页使用，仍按原作品规则处理。两种声明均不改变普通备份完整性要求，不授予读取、写入或分享权限。官方和第三方插件使用同一契约。
-
-随库插件保留现有备份模式。逐项核实其适用数据没有网页缓存依赖后，原来省略 `backup` 的插件显式写入 `mode: unsupported` 和 `web_images: none`。不得仅为允许回收就改为 `stateless`。版本下限变化不得自动授予能力或权限。对来源或版本不符的保留数据，未取得证明前沿用未知处理。新字段不要求旧插件立即升级。
