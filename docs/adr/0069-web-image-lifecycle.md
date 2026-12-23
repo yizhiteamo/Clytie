@@ -1,5 +1,7 @@
 # ADR 0069 按用途管理网页图片的读取、保留和回收
 
+> **已由 [ADR 0071](0071-web-image-cache-and-sharing.md) 替代。** 下文保留原决定及当时的规格指引，仅供追溯。实施与验收以[现行 B26 规格](../architecture/web-image-sharing-spec.md)为准。
+
 2026-12-22 确认设计，待实现。补充 [ADR 0023](0023-core-asset-store.md)、[ADR 0051](0051-material-images.md)、[ADR 0067](0067-web-image-sharing.md) 和 [ADR 0068](0068-web-image-read-access.md)。
 
 ## 背景

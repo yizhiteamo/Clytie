@@ -1,5 +1,7 @@
 # ADR 0070 网页图片的插件依赖、升级保护和恢复
 
+> **已由 [ADR 0071](0071-web-image-cache-and-sharing.md) 替代。** 下文保留原决定及当时的规格指引，仅供追溯。实施与验收以[现行 B26 规格](../architecture/web-image-sharing-spec.md)为准。
+
 已确认，待实现与验收。补充 [ADR 0069](0069-web-image-lifecycle.md)，调整其中的期限策略内容及升级条件。沿用 [ADR 0067](0067-web-image-sharing.md) 和 [ADR 0068](0068-web-image-read-access.md) 的分享、读取边界。具体行为和验收以 [B26 规格](../architecture/web-image-sharing-spec.md) 为准。
 
 ## 背景
