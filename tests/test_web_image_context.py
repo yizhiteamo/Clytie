@@ -141,10 +141,13 @@ async def start_web_reader(agent, monkeypatch, picture=None):
 async def test_read_result_appends_images_once_or_reports_model_limit(
     tmp_path, monkeypatch, vision
 ):
+    image = "https://cdn.example/fixture.png"
+    other = image + "?topic=sea%20shore&sort=new"
     agent, channel, model = await make_agent(
         tmp_path,
         tool_round("read_url", {"url": ARTICLE["url"]}),
         tool_round("echo", {"text": "fictional"}),
+        {"finish": "stop", "text": f"{image}?token=fake {other}"},
         changes={"permissions": {"owner": ["*"]}},
     )
     try:
@@ -169,6 +172,12 @@ async def test_read_result_appends_images_once_or_reports_model_limit(
             else:
                 assert "网页里有 1 张图，当前模型看不到图片" in context_text(request)
         assert not any(p.type == "image" for i in channel.sent for p in i.parts)
+        reply = text_parts(channel.sent[-1].parts)
+        assert reply.partition("\n\n【任务")[0] == f"{image} {other}"
+        assert "token=fake" not in reply
+        sent_id = channel.sent[-1].intent_id
+        (attempt,) = [row for row in agent.ledger.rows("attempt") if row["intent_id"] == sent_id]
+        assert attempt["receipt"]["intent_id"] == sent_id and attempt["receipt"]["status"] == "sent"
         agent.clock.advance(16 * 60)
         regular = "https://search.example/find?q=stars&lang=en https://page.example/report?topic=sky%20map&sort=new"
         original = ARTICLE["url"]
@@ -195,6 +204,14 @@ async def test_read_result_appends_images_once_or_reports_model_limit(
         assert material["url"] == "https://page.example/report"
     finally:
         await finish(agent)
+
+
+def test_expired_request_arguments_keep_the_result_page():
+    from clytie.agent.materials import Materials
+
+    materials = Materials()
+    materials.add_source("https://page.example/report", None)
+    assert materials.sources == {"https://page.example/report"}
 
 
 def test_source_credentials_do_not_define_the_query():

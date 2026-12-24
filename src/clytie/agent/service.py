@@ -3044,11 +3044,10 @@ class Agent:
         focus = respond.focus if respond else None
 
         async def shape(text, refs):
-            if web_materials and web_materials.sources:
-                sources = web_materials.sources
-                if refused:
-                    sources = sources | web_materials.downloads
-                text = web.clean_links(text, sources, refused)
+            if web_materials:
+                sources = web_materials.sources | web_materials.downloads
+                if sources:
+                    text = web.clean_links(text, sources, refused)
             selected = focus
             if conversation.kind == "group" and not proactive and refs is not None:
                 text, selected = parse_reply(text, focus, refs)

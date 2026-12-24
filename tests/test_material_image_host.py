@@ -191,6 +191,33 @@ async def test_frame_write_timeout_does_not_consume_the_remaining_page(tmp_path,
         await h.close()
 
 
+async def test_equal_image_downloads_keep_their_own_request_urls(tmp_path):
+    h, reader, http = await setup_host(tmp_path, limit=301)
+    http.response = http.response.model_copy(update={"body": image_bytes()})
+    first, second = "https://example.invalid/first", "https://example.invalid/second"
+
+    async def other_download():
+        response = await reader.ctx.http.request("GET", second, headers={"Accept": "image/*"})
+        return await reader.ctx.asset_writer.put(response.body, "image/png", "tool")
+
+    async def execute(plan, inv, cancel):
+        response = await reader.ctx.http.request("GET", first, max_bytes=6000)
+        other = await asyncio.create_task(other_download())
+        copy = memoryview(response.body).tobytes()
+        assert copy is not response.body
+        own = await reader.ctx.asset_writer.put(copy, "image/png", "tool")
+        return page(plan, [own, other])
+
+    reader.run_tool = execute
+    try:
+        result = await invoke(h)
+        assert [(r[1], r[-1]) for r in http.requests] == [(first, 6000), (second, 20 * 1024 * 1024)]
+        assert result.image_urls == (first, second)
+        assert "image_urls" not in result.model_dump()
+    finally:
+        await h.close()
+
+
 async def test_only_public_image_get_uses_vision_download_limit(tmp_path):
     h, reader, http = await setup_host(tmp_path, limit=301)
 

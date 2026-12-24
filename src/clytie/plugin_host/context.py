@@ -49,7 +49,7 @@ class AssetWriter:
         writes = current_writes(self._cid, self._pid)
         if writes is not None:
             writes[ref.asset_id] = ref
-            if download and download[0] is data:
+            if download and download[0] == raw:
                 frame.image_urls[ref.asset_id] = download[1]
         return ref
 
@@ -337,10 +337,11 @@ class Http:
         frame = None
         media_limit = media_download_limit.get()
         if self._image_limit is not None and method.upper() == "GET":
+            # Accept controls the byte budget, not which downloads can supply a material image.
+            limit, frame = self._image_limit()
             accept = next((v for k, v in (headers or {}).items() if k.lower() == "accept"), "")
             types = {item.strip().lower() for item in accept.split(",")}
             if types <= {"image/png", "image/jpeg", "image/webp", "image/gif"}:
-                limit, frame = self._image_limit()
                 if limit is not None:
                     media_limit = min(limit, media_limit) if media_limit is not None else limit
         if max_bytes is None:

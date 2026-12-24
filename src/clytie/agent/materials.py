@@ -45,7 +45,7 @@ class Materials:
 
     def add_source(self, url, args):
         self.sources.add(url)
-        if isinstance(args.get("url"), str):
+        if args is not None and isinstance(args.get("url"), str):
             self.sources.add(args["url"])
 
     def render(
