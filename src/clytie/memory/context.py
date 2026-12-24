@@ -3,6 +3,7 @@
 import json
 import re
 import unicodedata
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -79,14 +80,30 @@ class Session:
     recalls: int = 0
 
 
-def normalize_leak(text):
-    return "".join(
-        c
-        for c in unicodedata.normalize("NFKC", text).lower()
-        if not c.isspace()
-        and unicodedata.category(c) != "Cf"
-        and not unicodedata.category(c).startswith("P")
-    )
+def leak_tokens(text):
+    value = unicodedata.normalize("NFKC", text).lower()
+    value = "".join(c for c in value if unicodedata.category(c) != "Cf")
+    for part in re.findall(
+        r"[a-z\d_]+(?:\.[a-z\d_]+)*@[a-z\d_]+(?:\.[a-z\d_]+)*|[a-z\d_@]+|.", value
+    ):
+        if re.fullmatch("[a-z]{1,19}", part):
+            yield part, 2
+        else:
+            for char in part:
+                if not char.isspace() and not unicodedata.category(char).startswith("P"):
+                    yield char, 1
+
+
+def leak_windows(text, minimum):
+    # 每个起点只需比较首次达到阈值的前缀。最后一个词元可能让总权重超过阈值。
+    window = deque()
+    weight = 0
+    for token in leak_tokens(text):
+        window.append(token)
+        weight += token[1]
+        while weight >= minimum:
+            yield tuple(window)
+            weight -= window.popleft()[1]
 
 
 class MemoryContext:
@@ -243,19 +260,14 @@ class MemoryContext:
     def _guard(self, text, scene):
         if scene in self.store.config.get("memory", {}).get("private_scenes", ["owner_private"]):
             return False
-        value = normalize_leak(text)
         minimum = self.store.config.get("memory", {}).get("leak_min_chars", 8)
-        segments = {value[i : i + minimum] for i in range(max(0, len(value) - minimum + 1))}
+        segments = set(leak_windows(text, minimum))
         if not segments:
             return False
         for record in self.store.all_records():
             if record.visibility != "private" or record.retracted:
                 continue
-            private_text = normalize_leak(record.content)
-            if any(
-                private_text[i : i + minimum] in segments
-                for i in range(max(0, len(private_text) - minimum + 1))
-            ):
+            if any(window in segments for window in leak_windows(record.content, minimum)):
                 return True
         return False
 

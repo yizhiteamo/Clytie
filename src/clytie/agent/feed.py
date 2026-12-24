@@ -11,7 +11,7 @@ from clytie.sdk.types import ToolResult, ToolSpec
 
 from .context import message
 from .image_inputs import InvalidImageInput, resolve_image_inputs
-from .policy import PRIVATE_MEMORY_HIT
+from .policy import PRIVATE_MEMORY_HIT, reanswer_instruction
 
 POST_ERRORS = {
     "not_admitted",
@@ -114,8 +114,13 @@ async def prepare_post(agent, trace, text, assets, token, *, writing_context=Non
             raise ValueError("feed_rewrite_failed")
         return cleaned.strip()
 
-    async def check(body):
-        hits = await agent.outbound.check(body, target.scene)
+    initial = []
+
+    async def check(body, *, rewritten=False):
+        categories = []
+        hits = await agent.outbound.check(
+            body, target.scene, rewrite=rewritten, categories=categories
+        )
         accounts = [
             entry.get("account")
             for key, person in agent.instance.get("people", {}).items()
@@ -125,21 +130,37 @@ async def prepare_post(agent, trace, text, assets, token, *, writing_context=Non
         ]
         for word in ("@", "＠", *(str(a) for a in accounts if a)):
             if word in body and word not in hits.get("privacy", ()):
-                hits.setdefault("privacy", []).append(word)
+                if "private_memory" not in categories:
+                    hits.setdefault("privacy", []).append(word)
+                if "account" not in categories:
+                    categories.append("account")
+        if hits or initial:
+            if not initial:
+                initial.extend(categories)
+            await agent.kernel.persist(
+                trace,
+                partial(audit, agent.ledger),
+                trace,
+                "feed.outbound",
+                initial_outbound_categories=initial,
+                outbound_categories=list(hits),
+            )
+        if "prompt_echo" in categories:
+            raise ValueError("outbound_blocked")
         return hits
 
     async def correct(body, hits):
         if PRIVATE_MEMORY_HIT in hits.get("privacy", ()):
             if writing_context is None:
                 raise ValueError("outbound_blocked")
-            body = await rewrite("围绕原话题重新写一条动态，避开私密内容。只返回正文。")
+            body = await rewrite(reanswer_instruction(hits, "围绕原话题重写动态"))
         else:
             body = await rewrite(
                 "仅改掉以下内容，保持原意和语气；只返回动态正文："
                 + json.dumps(hits, ensure_ascii=False),
                 body,
             )
-        if "privacy" in await check(body):
+        if "privacy" in await check(body, rewritten=True):
             raise ValueError("outbound_blocked")
         return body
 
@@ -151,7 +172,7 @@ async def prepare_post(agent, trace, text, assets, token, *, writing_context=Non
         text = await rewrite(f"保持原意，将动态正文缩短到 {limit} 字以内。只返回正文。", text)
         if len(text) > limit:
             raise ValueError("feed_too_long")
-        shortened_hits = await check(text)
+        shortened_hits = await check(text, rewritten=True)
         if shortened_hits and not hits:
             text = await correct(text, shortened_hits)
         elif "privacy" in shortened_hits:
