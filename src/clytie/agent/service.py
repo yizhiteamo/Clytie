@@ -2358,9 +2358,18 @@ class Agent:
                         )
                     elif call.tool == view.name and view in specs:
                         numbers = call.arguments.get("numbers")
+                        previous = images.next_picks
                         ok = set(call.arguments) == {"numbers"} and images.choose(
                             numbers, reserved=len(selected_refs)
                         )
+                        if ok:
+                            slots = (images.slots[k] for k in images.next_picks[len(previous) :])
+                            refs = [s.cache for s in slots if s.cache]
+                            if refs:
+                                cache = self.host.asset_store.web_cache
+                                ok = await asyncio.to_thread(cache.reserve, refs)
+                                if not ok:
+                                    images.next_picks = previous
                         await self.kernel.persist(
                             trace, self._audit_image_numbers, trace, numbers if ok else []
                         )

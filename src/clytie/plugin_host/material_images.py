@@ -6,6 +6,7 @@ from functools import partial
 from pydantic import Field
 
 from clytie.sdk import Cancelled
+from clytie.sdk.context import ServiceUnavailable
 from clytie.sdk.types import ToolResult
 
 from .invocations import current_cache, current_writes
@@ -58,7 +59,9 @@ async def verify_material(host, runtime, frame, result, deadline):
     store = host.asset_store
     cache = current_cache(frame.cid, runtime.manifest.id)
     refs, first_frames = [], []
+    failures = set()
     for ref in sources:
+        stage = "读取或解码失败"
         try:
             frame.check()
             remaining = deadline - host.clock.monotonic()
@@ -70,6 +73,7 @@ async def verify_material(host, runtime, frame, result, deadline):
                 remaining = deadline - host.clock.monotonic()
                 if remaining <= 0:
                     break
+                stage = "首帧写入失败"
                 ref = await timed(
                     cache.put(image.data, image.media_type, "web_cache", source=ref)
                     if cache
@@ -88,14 +92,20 @@ async def verify_material(host, runtime, frame, result, deadline):
             break
         except TimeoutError:
             break
+        except ServiceUnavailable as exc:
+            failures.add("缓存空间不足" if exc.args == ("web_cache_full",) else stage)
         except Exception:
             # A corrupt or unavailable image does not invalidate the page's text.
-            continue
+            failures.add(stage)
 
     if frame.call.cancel.reason != "deadline":
         frame.check()
     rejected = len(sources) - len(refs)
     content = result.content
+    if cache:
+        content += f"\n随资料附上 {len(refs)} 张"
+        if failures:
+            content += "（" + "、".join(sorted(failures)) + "）"
     if rejected:
         content += f"\n有 {rejected} 张图没能加载"
     return HostedToolResult(

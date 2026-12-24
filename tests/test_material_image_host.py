@@ -144,6 +144,7 @@ async def test_decode_applies_header_pixels_and_budget_and_preserves_valid_order
         assert result.first_frames == (True, False)
         assert result.source_image_bytes == sum(map(len, source)) and result.rejected_images == 3
         assert "有 3 张图没能加载" in result.content and not result.assets
+        assert "随资料附上 2 张" in result.content and "解码" in result.content
         assert [ref.media_type for ref in result.material.images] == ["image/png", "image/png"]
         store = h.asset_store
         first = result.material.images[0]

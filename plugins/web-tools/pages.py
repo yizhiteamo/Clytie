@@ -359,7 +359,9 @@ async def get_page(ctx, url, maximum, timeout):
         url = target
 
 
-async def fetch(ctx, url, *, metadata=False):
+async def fetch(ctx, url, *, metadata=False, skips=None):
+    if skips is None:
+        skips = []
     read_deadline = ctx.clock.monotonic() + 30
     if not valid_url(url):
         raise WebError("blocked_address")
@@ -395,7 +397,7 @@ async def fetch(ctx, url, *, metadata=False):
         raise WebError("too_large")
     if not metadata and media_type(response.body):
         allowed = ctx.config.get("read_url", {}).get("max_images", 4) > 0
-        ref = await save_image(ctx, response.body) if allowed else None
+        ref = await save_image(ctx, response.body, skips) if allowed else None
         text = "公开图片直链。" if ref else ("图片无法缓存。" if allowed else "未开启取图。")
         return (
             Material(
@@ -432,7 +434,7 @@ async def fetch(ctx, url, *, metadata=False):
         raise WebError("empty")
     maximum = ctx.config.get("read_url", {}).get("max_images", 4)
     candidates = urls[:maximum]
-    images = await download_images(ctx, candidates, read_deadline)
+    images = await download_images(ctx, candidates, read_deadline, skips)
     return (
         Material(
             title=title,

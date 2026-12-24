@@ -77,17 +77,23 @@ class WebCache:
             if not self.pins[key]:
                 del self.pins[key]
 
-    def pin(self, ref):
-        if not self.available(ref):
+    def reserve(self, refs):
+        # Keep the availability check and the entire view request atomic with eviction.
+        with self.io:
+            return self._pin(*refs)
+
+    def _pin(self, *refs):
+        if not all(self.available(ref) for ref in refs):
             return False
         with self.lock:
             held = _active.get()
             if held is not None:
                 if None in held:
                     return False
-                if ref.asset_id not in held:
-                    held.add(ref.asset_id)
-                    self.pins[ref.asset_id] += 1
+                for ref in refs:
+                    if ref.asset_id not in held:
+                        held.add(ref.asset_id)
+                        self.pins[ref.asset_id] += 1
             return True
 
     def available(self, ref):
@@ -103,7 +109,7 @@ class WebCache:
 
     def read(self, ref):
         with self.io:
-            if not self.pin(ref):
+            if not self._pin(ref):
                 raise KeyError(ref.asset_id)
             raw = (self.root / ref.asset_id).read_bytes()
             if len(raw) != ref.size or hashlib.sha256(raw).hexdigest()[:32] != ref.asset_id[32:]:
@@ -147,7 +153,7 @@ class WebCache:
             key = stamp + uuid4().hex[:16] + hashlib.sha256(raw).hexdigest()[:32]
             ref = AssetRef(asset_id=key, media_type=mime, size=len(raw), origin=origin)
             atomic_write(contained(self.home, root / key), raw)
-            self.pin(ref)
+            self._pin(ref)
             return ref
 
 

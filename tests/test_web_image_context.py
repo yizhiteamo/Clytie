@@ -222,6 +222,7 @@ async def test_queued_web_image_returns_page_before_kernel_deadline(tmp_path, mo
         assert not row["result"]["material"]["images"]
         tool = next(m for m in model.requests[-1].messages if m.role == "tool")
         assert "有 1 张图没能加载" in text_parts(tool.parts)
+        assert "随资料附上 0 张" in row["result"]["content"]
     finally:
         await finish(agent)
 
@@ -515,4 +516,106 @@ async def test_find_images_uses_one_background_slot_and_returns_only_pages(tmp_p
         assert not agent.host.asset_store.web_cache.root.exists()
     finally:
         release.set()
+        await finish(agent)
+
+
+async def test_view_protects_history_before_reading_another_page(tmp_path, monkeypatch):
+    from clytie.sdk.types import ModelTurn
+
+    agent, _, model = await make_agent(tmp_path)
+    try:
+        picture = await start_web_reader(agent, monkeypatch)
+        agent.features = agent.features.model_copy(update={"supports_images": True})
+        cache = agent.host.asset_store.web_cache
+        cache.maximum = len(picture)
+        model.turns.append(tool_round("read_url", {"url": ARTICLE["url"]}))
+        await agent.receive(event(agent))
+        await agent.drain()
+        old = agent.ledger.rows("invocation")[0]["web_images"][0]["cache"]
+        batch = tool_round("core_view_image", {"numbers": [1]})
+        batch["tool_calls"].append(
+            dict(
+                call_id="new",
+                tool="read_url",
+                arguments={"url": "https://other.example/photo?token=private"},
+            )
+        )
+        observed = []
+
+        async def read(request, token):
+            assets = [p.asset for m in request.messages for p in m.parts if p.type == "image"]
+            reader = agent.host.asset_store.bind(agent.cid, "fake-model")
+            for asset in assets:
+                observed.append(await reader.read(asset.asset_id))
+            return ModelTurn(usage={}, finish="stop", text="done")
+
+        model.turns.extend([batch, read])
+        await agent.receive(event(agent))
+        await agent.drain()
+        assert (cache.root / old).read_bytes() == picture
+        assert observed == [picture] and not cache.pins
+        tool = text_parts(
+            [p for m in model.requests[-1].messages if m.role == "tool" for p in m.parts]
+        )
+        assert "Fictional test article." in tool and "缓存空间不足" in tool
+        assert "附上 0 张" in tool
+    finally:
+        await finish(agent)
+
+
+async def test_direct_image_limit_before_eviction(tmp_path, monkeypatch):
+    url = "https://cdn.example/fixture.png"
+    agent, _, model = await make_agent(tmp_path)
+    try:
+        picture = await start_web_reader(agent, monkeypatch)
+        cache = agent.host.asset_store.web_cache
+        cache.maximum = len(picture)
+        old = await cache.put(picture, "image/png", "fixture")
+        for allowed in (False, True):
+            agent.image_fetcher.max_bytes = len(picture) if allowed else len(picture) - 1
+            model.turns.append(tool_round("read_url", {"url": url}))
+            await agent.receive(event(agent))
+            await agent.drain()
+            row = agent.ledger.rows("invocation")[-1]
+            assert row["status"] == "ok" and len(row.get("web_images", [])) == int(allowed)
+            assert cache.available(old) != allowed
+            assert f"随资料附上 {int(allowed)} 张" in row["result"]["content"]
+            assert sum(p.stat().st_size for p in cache.root.iterdir()) == len(picture)
+            if not allowed:
+                assert "单图上限" in row["result"]["content"]
+    finally:
+        await finish(agent)
+
+
+@pytest.mark.parametrize("failure", ["full", "io"])
+async def test_first_frame_failure_reports_verified_count(tmp_path, monkeypatch, failure):
+    from .test_material_image_host import image_bytes
+
+    agent, _, model = await make_agent(
+        tmp_path, tool_round("read_url", {"url": "https://cdn.example/fixture.png"})
+    )
+    try:
+        raw = await start_web_reader(agent, monkeypatch, image_bytes("GIF", animated=True))
+        cache = agent.host.asset_store.web_cache
+        put = cache.put
+
+        async def fail_frame(*args, source=None):
+            if source:
+                raise OSError("synthetic write error")
+            return await put(*args)
+
+        if failure == "full":
+            cache.maximum = len(raw)
+        else:
+            monkeypatch.setattr(cache, "put", fail_frame)
+        await agent.receive(event(agent))
+        await agent.drain()
+        (row,) = agent.ledger.rows("invocation")
+        assert row["status"] == "ok" and not row["result"]["material"]["images"]
+        content = row["result"]["content"]
+        assert "公开图片直链。" in content and "有 1 张图没能加载" in content
+        assert "附上 0 张" in content and "附上 1 张" not in content
+        assert ("缓存空间不足" if failure == "full" else "写入失败") in content
+        assert "synthetic" not in context_text(model.requests[-1])
+    finally:
         await finish(agent)

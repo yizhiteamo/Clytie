@@ -30,13 +30,19 @@ class BackendUnavailable(ValueError):
 
 
 class AssetWriter:
-    def __init__(self, backend, cid, pid):
+    def __init__(self, backend, cid, pid, host):
         self._backend = backend
+        self._host = host
         self._cid, self._pid = cid, pid
 
     async def put(self, data, media_type, origin):
-        backend = current_cache(self._cid, self._pid) or self._backend
-        ref = AssetRef.model_validate(await backend.put(bytes(data), media_type, origin))
+        cache = current_cache(self._cid, self._pid)
+        raw = bytes(data)
+        # A page GET can turn out to be a direct image. Check before any eviction.
+        if cache and media_type.startswith("image/"):
+            if len(raw) > self._host.material_image_fetcher(self._cid).max_bytes:
+                raise ServiceUnavailable("web_image_too_large")
+        ref = AssetRef.model_validate(await (cache or self._backend).put(raw, media_type, origin))
         writes = current_writes(self._cid, self._pid)
         if writes is not None:
             writes[ref.asset_id] = ref
@@ -474,7 +480,7 @@ def build_context(host, runtime, config, backends, *, permissions=None, migratio
         elif name == "model":
             backend = Model(backend, host.log)
         elif name == "asset_writer":
-            backend = AssetWriter(backend, runtime.companion_id, manifest.id)
+            backend = AssetWriter(backend, runtime.companion_id, manifest.id, host)
         elif name == "peer":
             backend = Peer(backend)
         elif name == "proactive":
