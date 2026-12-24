@@ -159,6 +159,38 @@ async def test_decode_applies_header_pixels_and_budget_and_preserves_valid_order
         await h.close()
 
 
+async def test_frame_write_timeout_does_not_consume_the_remaining_page(tmp_path, monkeypatch):
+    h, reader, _ = await setup_host(tmp_path)
+    cache = h.asset_store.web_cache
+    put = cache.put
+    good = image_bytes()
+
+    async def fail_frame(*args, source=None):
+        if source:
+            raise TimeoutError("synthetic write timeout")
+        return await put(*args)
+
+    async def execute(plan, inv, cancel):
+        gif = await reader.ctx.asset_writer.put(
+            image_bytes("GIF", animated=True), "image/gif", "tool"
+        )
+        png = await reader.ctx.asset_writer.put(good, "image/png", "tool")
+        return page(plan, [gif, png])
+
+    monkeypatch.setattr(cache, "put", fail_frame)
+    reader.run_tool = execute
+    try:
+        start = h.clock.monotonic()
+        result = await invoke(h)
+        assert h.clock.monotonic() == start and result.status == "ok"
+        assert "首帧写入失败" in result.content and "随资料附上 1 张" in result.content
+        assert result.material.text == "page text" and result.rejected_images == 1
+        (ref,) = result.material.images
+        assert cache.read(ref) == good and result.first_frames == (False,)
+    finally:
+        await h.close()
+
+
 async def test_only_public_image_get_uses_vision_download_limit(tmp_path):
     h, reader, http = await setup_host(tmp_path, limit=301)
 

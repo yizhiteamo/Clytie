@@ -95,7 +95,9 @@ async def verify_material(host, runtime, frame, result, deadline):
                 raise
             break
         except TimeoutError:
-            break
+            if host.clock.monotonic() >= deadline or frame.call.cancel.reason == "deadline":
+                break
+            failures.add(stage)
         except ServiceUnavailable as exc:
             failures.add("缓存空间不足" if exc.args == ("web_cache_full",) else stage)
         except Exception:
