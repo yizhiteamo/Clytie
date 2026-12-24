@@ -1763,8 +1763,8 @@ class Agent:
             if snapshot is not None:
                 route.web = {s.asset.asset_id: s for s in snapshot.images.slots.values() if s.cache}
             turn = await attempt(route, retry)
-            if route.web and any(r["code"] == "incomplete_response" for r in route.skipped):
-                # A fallback text answer cannot confirm a pending image selection.
+            if snapshot is not None and route.refused:
+                snapshot.images.refused = True
                 snapshot.images.selection.clear()
             if (
                 route.web
@@ -2193,6 +2193,8 @@ class Agent:
                     respond=respond,
                     reply_refs=snapshot.reply_refs,
                     task_ack=True,
+                    web_sources=materials.sources,
+                    refused=snapshot.images.refused,
                 )
                 if intents:
                     ack_reason = "sent"
@@ -2414,6 +2416,9 @@ class Agent:
                     if clipped:
                         content = content[:budget] + "[已截断]"
                     if result.material and (call.tool != WATCH.name or "url" in call.arguments):
+                        materials.sources.update(link_video.material_urls(result.material))
+                        if isinstance(call.arguments.get("url"), str):
+                            materials.sources.add(call.arguments["url"])
                         content = NOTICE + "\n" + content
                     if isinstance(result, HostedToolResult) and result.rejected_images:
                         warning = f"有 {result.rejected_images} 张图没能加载"
@@ -2476,7 +2481,8 @@ class Agent:
                 since=since,
                 judged=judged,
                 reply_refs=snapshot.reply_refs,
-                web_sources=any(s.cache for s in images.slots.values()),
+                web_sources=materials.sources,
+                refused=images.refused,
                 selection=images.selection if turn.finish == "stop" and not turn.error else (),
             )
             token.raise_if_cancelled()
@@ -3021,14 +3027,15 @@ class Agent:
         reply_refs=None,
         task_ack=False,
         selection=(),
-        web_sources=False,
+        web_sources=(),
+        refused=False,
     ):
         record = await self.kernel.persist(trace, self.ledger.get, "record", trace)
         focus = respond.focus if respond else None
 
         async def shape(text, refs):
-            if selection or web_sources:
-                text = web.clean_links(text)
+            if web_sources:
+                text = web.clean_links(text, web_sources, refused)
             selected = focus
             if conversation.kind == "group" and not proactive and refs is not None:
                 text, selected = parse_reply(text, focus, refs)

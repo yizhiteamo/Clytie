@@ -170,9 +170,17 @@ async def test_read_result_appends_images_once_or_reports_model_limit(
                 assert "网页里有 1 张图，当前模型看不到图片" in context_text(request)
         assert not any(p.type == "image" for i in channel.sent for p in i.parts)
         agent.clock.advance(16 * 60)
+        regular = "https://search.example/find?q=stars&lang=en"
+        model.turns.append(
+            {"finish": "stop", "text": f"https://page.example/report?token=fake {regular}"}
+        )
         await agent.receive(event(agent))
         await agent.drain()
         assert "（page.example，" in context_text(model.requests[-1])
+        assert text_parts(channel.sent[-1].parts) == f"https://page.example/report {regular}"
+        assert (
+            agent.ledger.rows("attempt")[-1]["receipt"]["intent_id"] == channel.sent[-1].intent_id
+        )
         material = next(
             r["result"]["material"]
             for r in agent.kernel.ledger.rows("invocation")
@@ -376,11 +384,15 @@ async def test_cache_share_requires_successful_read_and_real_delivery(tmp_path, 
         assert len(seen) == 5 and received == [picture]
         key = row["web_images"][0]["cache"]
         (agent.host.asset_store.web_cache.root / key).unlink()
+        model.turns.append({"finish": "stop", "text": "https://page.example/report?token=fake"})
         await agent.receive(event(agent, "Where did that image come from?"))
         await agent.drain()
         history = context_text(model.requests[-1])
         assert "已送达第1张" in history and "https://page.example/report" in history
         assert "清理" in history and received == [picture]
+        assert text_parts(channel.sent[-1].parts) == "https://page.example/report"
+        receipt = agent.ledger.rows("attempt")[-1]["receipt"]
+        assert receipt["intent_id"] == channel.sent[-1].intent_id and receipt["status"] == "sent"
     finally:
         await finish(agent)
 
@@ -436,10 +448,14 @@ async def test_two_pages_same_bytes_split_receipts_and_stable_sources(tmp_path, 
         cache = agent.host.asset_store.web_cache
         (cache.root / first["web_images"][0]["cache"]).unlink()
         agent.clock.advance(25 * 3600)
+        model.turns.append({"finish": "stop", "text": "https://other.example/photo?token=private"})
         await agent.receive(event(agent, "Which page had the second one?"))
         await agent.drain()
         history = context_text(model.requests[-1])
         assert "已送达第1张，出处 https://other.example/photo" in history
+        assert text_parts(channel.sent[-1].parts) == "https://other.example/photo"
+        receipt = agent.ledger.rows("attempt")[-1]["receipt"]
+        assert receipt["intent_id"] == channel.sent[-1].intent_id and receipt["status"] == "sent"
         assert "已送达第2张，出处 https://page.example/report" in history
         prefix, marker, _ = history.partition("[网页图片 #1")
         assert marker and prefix.rstrip().endswith("已送达第2张")

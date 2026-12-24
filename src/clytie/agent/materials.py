@@ -38,6 +38,7 @@ def source_host(url):
 class Materials:
     def __init__(self):
         self.ids = None
+        self.sources = set()
         self.links = set()
         self.has_summary = False
 
@@ -63,6 +64,10 @@ class Materials:
             and r["status"] == "ok"
             and (r.get("result") or {}).get("material")
         }
+        # Receipt-backed sources remain visible without a cache file or visual slots.
+        for key, _ in ledger.delivered_images[1]:
+            if key in visible and visible[key].get("web_images"):
+                self.sources.add(visible[key]["result"]["material"]["url"])
         by_id = {
             key: r
             for key, r in visible.items()
@@ -105,6 +110,7 @@ class Materials:
             row = by_id[key]
             item = row["result"]["material"]
             addresses = [item["url"]] if item.get("url") else [s["url"] for s in item["sources"]]
+            self.sources.update(addresses)
             self.links.update(
                 url for address in addresses if (url := link_video.normalize(address))
             )

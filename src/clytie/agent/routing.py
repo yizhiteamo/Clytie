@@ -24,6 +24,7 @@ class Call:
     network_failed: bool = False
     web: dict = field(default_factory=dict)
     reads: set = field(default_factory=set)
+    refused: bool = False
 
     def fields(self):
         return dict(backend=self.backend, fallback_from=list(self.skipped))
@@ -275,6 +276,12 @@ class Routing:
             turn = await attempt()
             if turn.finish == "cancelled" or token.cancelled:
                 return turn
+            if (
+                turn.error
+                and turn.error.code == "incomplete_response"
+                and turn.error.message == "explicit_refusal"
+            ):
+                call.refused = True
             self._observe(call, turn)
             if turn.finish in ("stop", "tool_calls"):
                 if not preferred:

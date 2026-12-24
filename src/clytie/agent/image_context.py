@@ -92,6 +92,7 @@ class ImageContext:
         self.attached = set()
         self.seen = set()
         self.selection = []
+        self.refused = False
         self.picked = []
         self.next_picks = []
         self.web_reads = {}

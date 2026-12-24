@@ -82,12 +82,21 @@ def source_url(url):
         return None
 
 
-def clean_links(text):
+def clean_links(text, sources, refused):
+    def location(url):
+        parsed = urlsplit(url)
+        return parsed.hostname, parsed.path or "/"
+
+    known = {location(url) for raw in sources if (url := link_video.normalize(raw))}
+
     def replace(match):
         address = link_video.normalize(match[0])
         if not address:
             return "[网页]"
-        return (source_url(address) or "[网页]") + match[0][len(address) :]
+        if location(address) not in known:
+            return match[0]
+        safe = None if refused else source_url(address)
+        return (safe or "[网页]") + match[0][len(address) :]
 
     return link_video.URL.sub(replace, text)
 
@@ -155,6 +164,8 @@ async def choose(agent, trace, conversation, actor, proactive, images, call, ava
             selected or [],
         )
 
+    if images.refused:
+        return result("本次回复不能再分享网页图片或直链。")
     numbers = call.arguments.get("numbers")
     if not (
         available
