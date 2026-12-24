@@ -4,9 +4,9 @@ import json
 
 import pytest
 
-from clytie.agent.policy import text_parts
+from clytie.agent.policy import PRIVATE_MEMORY_HIT, Outbound, text_parts
 from clytie.sdk import CancelToken
-from clytie.sdk.types import ToolCall
+from clytie.sdk.types import ToolCall, ToolResult
 
 from .test_agent import event, finish, make_agent
 
@@ -203,9 +203,12 @@ async def test_private_guard_redacts_rewrite_prompt_and_blocks_second_copy(tmp_p
     assert len(model.requests) == 2
     for request in model.requests:
         assert private_text not in request.model_dump_json()
-    assert "包含了不能在这里说的私密内容" in model.requests[-1].model_dump_json()
+    instruction = text_parts(model.requests[-1].messages[-1].parts)
+    assert all(word not in instruction for word in (PRIVATE_MEMORY_HIT, "privacy", "私密", "隐私"))
     record = agent.ledger.get("record", trace)
     assert record["exec_status"] == "error" and record["error"]["code"] == "outbound_blocked"
+    assert record["initial_outbound_categories"] == ["private_memory"]
+    assert record["outbound_categories"] == ["privacy"]
     assert not channel.sent
     assert private_text not in json.dumps(agent.log.entries, ensure_ascii=False)
     assert private_text not in json.dumps(agent.ledger.rows("audit"), ensure_ascii=False)
@@ -639,5 +642,147 @@ async def test_owner_replaces_fact_omitted_visibility_stays_private_through_agen
             await agent.memory.build("unrelated", event(agent).conversation, "晴天雨滴")
         )
         assert not store.visible(updated, "public_group", "test_group")
+    finally:
+        await finish(agent)
+
+
+async def test_weighted_private_windows(tmp_path):
+    agent, _, _ = await make_agent(tmp_path)
+    try:
+        for note in (
+            "虚构的 BlueComet 与 Blue Comet",
+            "start quiet fox hides here end",
+            "小岛纸船蓝灯 BlueComet",
+            "小岛纸船蓝灯飞鸟",
+            "1000000001",
+            "a7Bcd9Ef",
+            "blue_moon",
+            "sky@cloud.test",
+            "abcdefghijklmnopqrst",
+        ):
+            write(agent, note, visibility="private", explicit=True)
+        for text in (
+            "BlueComet",
+            "BlueCome",
+            "Blue Comet",
+            "quiet fox hides",
+            "quiet fox hides her",
+            "小岛纸船蓝灯 BlueCome",
+            "abcdefghijklmnopqrs",
+        ):
+            assert not await agent.memory.guard(text, "public_group"), text
+        for text in (
+            "a quiet-FOX, hi\u200bdes here!",
+            "小岛纸船蓝灯BlueComet",
+            "小岛纸，船蓝 灯飞\u200b鸟",
+            "1000-000 001",
+            "Ａ7bc\u200bd9ef",
+            "BLUE_moon",
+            "sky@cloud.test",
+            "abcdefghijklmnopqrst",
+            "小岛纸船蓝灯飞鸟飞",
+        ):
+            assert await agent.memory.guard(text, "public_group"), text
+        agent.memory.store.config["memory"] = {"leak_min_chars": 7}
+        assert await agent.memory.guard("小岛纸船蓝灯 BlueComet", "public_group")
+        assert not await agent.memory.guard("小岛纸船蓝灯", "public_group")
+        assert not await agent.memory.guard("灯飞鸟1000", "public_group")
+    finally:
+        await finish(agent)
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+async def test_private_reanswer_checks_and_reuses_search(tmp_path, monkeypatch, blocked):
+    note = "虚构的纸船在山中漂浮"
+    draft = f"草稿标记 {note} fictional_internal 空岛 工具调用"
+    result = note if blocked else "虚构天文台展览在周末开放"
+    agent, channel, model = await make_agent(
+        tmp_path,
+        tool("search_web", query="天文台"),
+        {"finish": "stop", "text": draft},
+        {"finish": "stop", "text": "周末开放。"},
+        changes={"boundary": {"never_publish": ["空岛"]}},
+    )
+    calls = []
+
+    async def search(trace, conversation, actor, call, *args, **kwargs):
+        calls.append(call.tool)
+        return ToolResult(call_id=call.call_id, content=result, data={}, status="ok")
+
+    monkeypatch.setattr(agent, "execute", search)
+    try:
+        private = write(agent, note, visibility="private", explicit=True)
+        trace = await agent.receive(
+            event(agent, "展览哪天开？", scene="public_group", mention=True)
+        )
+        await agent.drain()
+        assert calls == ["search_web"]
+        row = agent.ledger.get("record", trace)
+        assert set(row["initial_outbound_categories"]) == {
+            "private_memory",
+            "forbidden_name",
+            "never_publish",
+            "style",
+        }
+        evidence = str((row, agent.ledger.rows("audit"), agent.log.entries))
+        assert all(s not in evidence for s in (note, private.record_id, "草稿标记", "空岛"))
+        if blocked:
+            assert len(model.requests) == 2 and not channel.sent
+            assert row["error"]["code"] == "outbound_blocked"
+            assert set(row["outbound_categories"]) == {"privacy", "style"}
+        else:
+            _, original, rewrite = model.requests
+            assert rewrite.messages[:-1] == original.messages
+            assert not rewrite.tools and any(
+                m.role == "tool" and result in text_parts(m.parts) for m in rewrite.messages
+            )
+            assert all(
+                s not in rewrite.model_dump_json() for s in (note, "草稿标记", PRIVATE_MEMORY_HIT)
+            )
+            instruction = text_parts(rewrite.messages[-1].parts)
+            assert all(s in instruction for s in ("fictional_internal", "空岛", "工具调用"))
+            assert all(s not in instruction for s in ("privacy", "私密", "隐私"))
+            assert [text_parts(i.parts) for i in channel.sent] == ["周末开放。"]
+            assert row["outbound_categories"] == []
+    finally:
+        await finish(agent)
+
+
+async def test_outbound_prompt_echo_scope():
+    outbound = Outbound({})
+    for body in (
+        PRIVATE_MEMORY_HIT,
+        "包含了不便在这里说的私密内容。",
+        "仅改掉以下内容，保持原意和语气",
+        '{"privacy":["虚构词"]}',
+        '{"style":["虚构用语"],"privacy":["示例"]}',
+    ):
+        assert "privacy" in await outbound.check(body, "public_group")
+    refusal = "有一些私密的事情，不方便在这里说呢。"
+    assert not await outbound.check(refusal, "public_group")
+    assert "privacy" in await outbound.check(refusal, "public_group", rewrite=True)
+    for body in (
+        '{"privacy":true}',
+        '{"style":"light"}',
+        '{"style":["light"],"version":2}',
+        "这件事我想留给自己。",
+        "私密的事不方便在这里说，展览周日结束。",
+    ):
+        assert not await outbound.check(body, "public_group", rewrite=True)
+
+
+@pytest.mark.parametrize("first", [False, True])
+async def test_prompt_echo_never_delivered(tmp_path, first):
+    echo = {"finish": "stop", "text": '{"style":["示例词"]}'}
+    turns = [echo] if first else [{"finish": "stop", "text": "tool_call"}, echo]
+    agent, channel, model = await make_agent(tmp_path, *turns)
+    try:
+        trace = await agent.receive(event(agent, scene="public_group", mention=True))
+        await agent.drain()
+        row = agent.ledger.get("record", trace)
+        assert row["initial_outbound_categories"] == (["prompt_echo"] if first else ["style"])
+        assert row["outbound_categories"] == ["privacy"]
+        assert row["error"]["code"] == "outbound_blocked"
+        assert len(model.requests) == len(turns) and not channel.sent
     finally:
         await finish(agent)

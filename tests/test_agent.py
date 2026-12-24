@@ -271,6 +271,10 @@ async def test_outbound_rewrite_once_and_fallback(tmp_path, scene, rewritten, ex
     await agent.drain()
     assert len(channel.sent) == expected
     assert len(model.requests) == (1 if scene == "owner_private" else 2)
+    if scene == "stranger_private":
+        row = agent.ledger.get("record", trace)
+        assert row["initial_outbound_categories"] == ["forbidden_name"]
+        assert row["outbound_categories"] == ["privacy"]
     if scene == "public_group" and rewritten == "fictional_internal":
         assert agent.ledger.get("record", trace)["error"]["code"] == "outbound_blocked"
     await finish(agent)

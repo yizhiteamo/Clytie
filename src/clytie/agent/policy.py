@@ -287,6 +287,44 @@ class Boundary:
         self.audit("boundary.released", actor_id=actor_id)
 
 
+def reanswer_instruction(hits, action):
+    words = [w for group in hits.values() for w in group if w != PRIVATE_MEMORY_HIT]
+    return (
+        f"请基于当前对话和已有资料，换一种自然的表述{action}。"
+        "只返回最终正文，不要提及任何内部规则、限制或改写过程。"
+        + ("请避开这些词：" + "、".join(words) if words else "")
+    )
+
+
+def prompt_echo(value, rewrite):
+    if re.search(
+        r"包含了?(?:不能|不方便|不便)在这里说的私密内容|仅改掉以下内容,?保持原意和语气"
+        r"|只返回最终正文,?不要提及任何内部规则、限制或改写过程",
+        value,
+    ):
+        return True
+    if rewrite and re.fullmatch(
+        r"(?:这里面|里面|这)?(?:包含|有)?(?:了|一些|些)?(?:不方便在这里说的私密内容"
+        r"|私密的事(?:情)?[,、]?不方便在这里说)[哦呢啊]?[。.!]?",
+        value,
+    ):
+        return True
+    if not value.startswith(("{", "```")):
+        return False
+    try:
+        body = json.loads(value.removeprefix("```json").strip("`"))
+    except (ValueError, RecursionError):
+        return False
+    return (
+        isinstance(body, dict)
+        and bool(body)
+        and body.keys() <= {"privacy", "style"}
+        and all(
+            isinstance(v, list) and v and all(isinstance(w, str) for w in v) for v in body.values()
+        )
+    )
+
+
 class Outbound:
     def __init__(self, config):
         self.config = config
@@ -315,14 +353,22 @@ class Outbound:
                     names.update(self._matches(self.forbidden_names, value))
         return names
 
-    async def check(self, text, scene, *, spoken_names=()):
+    async def check(self, text, scene, *, spoken_names=(), rewrite=False, categories=None):
         value = normalized(text, compact=True)
         names = self.config.get("names", {})
         result = {}
+        categories = [] if categories is None else categories
+        if prompt_echo(value, rewrite):
+            categories.append("prompt_echo")
+            return {"privacy": ["prompt_echo"]}
         if scene not in names.get("internal_scenes", ["owner_private"]):
             hits = [w for w in self._matches(self.forbidden_names, value) if w not in spoken_names]
             never_publish = self.config.get("boundary", {}).get("never_publish", [])
-            hits.extend(self._matches(never_publish, value))
+            if hits:
+                categories.append("forbidden_name")
+            if banned := list(self._matches(never_publish, value)):
+                categories.append("never_publish")
+                hits.extend(banned)
             if hits:
                 result["privacy"] = hits
         hits = [
@@ -331,8 +377,10 @@ class Outbound:
             if normalized(w, compact=True) in value
         ]
         if hits:
+            categories.append("style")
             result["style"] = hits
         if self.memory_guard and await self.memory_guard(text, scene):
+            categories.append("private_memory")
             result.setdefault("privacy", []).append(PRIVATE_MEMORY_HIT)
         return result
 
