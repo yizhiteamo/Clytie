@@ -171,13 +171,20 @@ async def test_read_result_appends_images_once_or_reports_model_limit(
         assert not any(p.type == "image" for i in channel.sent for p in i.parts)
         agent.clock.advance(16 * 60)
         regular = "https://search.example/find?q=stars&lang=en https://page.example/report?topic=sky%20map&sort=new"
+        original = ARTICLE["url"]
         model.turns.append(
-            {"finish": "stop", "text": f"https://page.example/report?token=fake {regular}"}
+            {
+                "finish": "stop",
+                "text": f"https://page.example/report?token=fake {regular} {original}?token=fake",
+            }
         )
         await agent.receive(event(agent))
         await agent.drain()
         assert "（page.example，" in context_text(model.requests[-1])
-        assert text_parts(channel.sent[-1].parts) == f"https://page.example/report {regular}"
+        assert (
+            text_parts(channel.sent[-1].parts)
+            == f"https://page.example/report {regular} {original}"
+        )
         receipt = agent.ledger.rows("attempt")[-1]["receipt"]
         assert receipt["intent_id"] == channel.sent[-1].intent_id and receipt["status"] == "sent"
         material = next(
@@ -197,6 +204,22 @@ def test_source_credentials_do_not_define_the_query():
     signed = source + "&X-Amz-Signature=fake&access_token=fake-token"
     signed += "&password=placeholder"
     other = "https://page.example/find?topic=other&sort=recent"
+    benign = "&design=icon&keyboard=us&author=me&compass=west&tokenizer=one"
+    names = (
+        "clientSecret",
+        "refreshToken",
+        "AuthToken",
+        "apiKeyId",
+        "jwt.value",
+        "accessSID",
+        "user_session",
+        "Bearer-Id",
+        "credentialName",
+        "passwd",
+        "pwd",
+    )
+    sensitive = "".join(f"&{name}=placeholder" for name in names)
+    assert clean_links(source + benign + sensitive, {source + benign}, False) == source + benign
     assert clean_links(f"{signed} {other}", {signed}, False) == f"{source} {other}"
     assert clean_links(f"{source} {other}", {signed}, True) == f"[网页] {other}"
 
@@ -459,12 +482,18 @@ async def test_two_pages_same_bytes_split_receipts_and_stable_sources(tmp_path, 
         cache = agent.host.asset_store.web_cache
         (cache.root / first["web_images"][0]["cache"]).unlink()
         agent.clock.advance(25 * 3600)
-        model.turns.append({"finish": "stop", "text": "https://other.example/photo?token=private"})
+        original = ARTICLE["url"]
+        model.turns.append(
+            {
+                "finish": "stop",
+                "text": f"https://other.example/photo?token=private {original}?token=fake",
+            }
+        )
         await agent.receive(event(agent, "Which page had the second one?"))
         await agent.drain()
         history = context_text(model.requests[-1])
         assert "已送达第1张，出处 https://other.example/photo" in history
-        assert text_parts(channel.sent[-1].parts) == "https://other.example/photo"
+        assert text_parts(channel.sent[-1].parts) == f"https://other.example/photo {original}"
         receipt = agent.ledger.rows("attempt")[-1]["receipt"]
         assert receipt["intent_id"] == channel.sent[-1].intent_id and receipt["status"] == "sent"
         assert "已送达第2张，出处 https://page.example/report" in history

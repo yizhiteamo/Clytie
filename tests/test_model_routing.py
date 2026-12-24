@@ -645,11 +645,19 @@ async def test_fallback_cannot_select_using_failed_backends_read(runtime, monkey
     assert not any(row.get("web_images") for row in agent.ledger.rows("intent"))
 
 
-@pytest.mark.parametrize("reason", ["explicit_refusal", "incomplete_response", "transient"])
-async def test_web_selection_and_source_after_fallback(runtime, monkeypatch, reason):
+@pytest.mark.parametrize(
+    ("reason", "embedded"),
+    [
+        ("explicit_refusal", False),
+        ("explicit_refusal", True),
+        ("incomplete_response", False),
+        ("transient", False),
+    ],
+)
+async def test_web_selection_and_source_after_fallback(runtime, monkeypatch, reason, embedded):
     from clytie.agent.policy import text_parts
 
-    from .test_agent_materials import context_text, tool_round
+    from .test_agent_materials import ARTICLE, context_text, tool_round
     from .test_web_image_context import start_web_reader
 
     agent, channel, primary = runtime
@@ -670,7 +678,7 @@ async def test_web_selection_and_source_after_fallback(runtime, monkeypatch, rea
     code = "transient" if reason == "transient" else "incomplete_response"
     primary.turns.extend(
         [
-            tool_round("read_url", {"url": url}),
+            tool_round("read_url", {"url": ARTICLE["url"] if embedded else url}),
             choose,
             {"finish": "error", "error": {"code": code, "message": reason}},
         ]
@@ -687,6 +695,8 @@ async def test_web_selection_and_source_after_fallback(runtime, monkeypatch, rea
     assert "explanation" in sent and "fake" not in sent
     photos = sum(p.type == "image" for m in channel.sent for p in m.parts)
     assert (url in sent, photos) == (not refused, int(not refused))
+    if embedded:
+        assert url not in repr(agent.ledger.rows("invocation"))
     assert {
         a["receipt"]["intent_id"]
         for a in agent.ledger.rows("attempt")

@@ -39,8 +39,14 @@ class Materials:
     def __init__(self):
         self.ids = None
         self.sources = set()
+        self.downloads = set()
         self.links = set()
         self.has_summary = False
+
+    def add_source(self, url, args):
+        self.sources.add(url)
+        if isinstance(args.get("url"), str):
+            self.sources.add(args["url"])
 
     def render(
         self, ledger, conversation, context, now, limits, trace, *, image_offsets=None, videos=None
@@ -67,7 +73,8 @@ class Materials:
         # Receipt-backed sources remain visible without a cache file or visual slots.
         for key, _ in ledger.delivered_images[1]:
             if key in visible and visible[key].get("web_images"):
-                self.sources.add(visible[key]["result"]["material"]["url"])
+                row = visible[key]
+                self.add_source(row["result"]["material"]["url"], row.get("args", {}))
         by_id = {
             key: r
             for key, r in visible.items()
@@ -111,7 +118,7 @@ class Materials:
             item = row["result"]["material"]
             addresses = [item["url"]] if item.get("url") else [s["url"] for s in item["sources"]]
             if row.get("web_images") or item.get("images"):
-                self.sources.add(item["url"])
+                self.add_source(item["url"], row.get("args", {}))
             self.links.update(
                 url for address in addresses if (url := link_video.normalize(address))
             )

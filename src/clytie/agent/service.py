@@ -2193,7 +2193,7 @@ class Agent:
                     respond=respond,
                     reply_refs=snapshot.reply_refs,
                     task_ack=True,
-                    web_sources=materials.sources,
+                    web_materials=materials,
                     refused=snapshot.images.refused,
                 )
                 if intents:
@@ -2425,9 +2425,9 @@ class Agent:
                     if clipped:
                         content = content[:budget] + "[已截断]"
                     if result.material and result.material.images:
-                        materials.sources.update(link_video.material_urls(result.material))
-                        if isinstance(call.arguments.get("url"), str):
-                            materials.sources.add(call.arguments["url"])
+                        materials.add_source(result.material.url, call.arguments)
+                        if isinstance(result, HostedToolResult):
+                            materials.downloads.update(result.image_urls)
                     if result.material and (call.tool != WATCH.name or "url" in call.arguments):
                         content = NOTICE + "\n" + content
                     if isinstance(result, HostedToolResult) and result.rejected_images:
@@ -2491,7 +2491,7 @@ class Agent:
                 since=since,
                 judged=judged,
                 reply_refs=snapshot.reply_refs,
-                web_sources=materials.sources,
+                web_materials=materials,
                 refused=images.refused,
                 selection=images.selection if turn.finish == "stop" and not turn.error else (),
             )
@@ -3037,15 +3037,18 @@ class Agent:
         reply_refs=None,
         task_ack=False,
         selection=(),
-        web_sources=(),
+        web_materials=None,
         refused=False,
     ):
         record = await self.kernel.persist(trace, self.ledger.get, "record", trace)
         focus = respond.focus if respond else None
 
         async def shape(text, refs):
-            if web_sources:
-                text = web.clean_links(text, web_sources, refused)
+            if web_materials and web_materials.sources:
+                sources = web_materials.sources
+                if refused:
+                    sources = sources | web_materials.downloads
+                text = web.clean_links(text, sources, refused)
             selected = focus
             if conversation.kind == "group" and not proactive and refs is not None:
                 text, selected = parse_reply(text, focus, refs)

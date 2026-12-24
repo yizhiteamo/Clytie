@@ -18,7 +18,8 @@ RESULT_RESERVE_S = 1
 
 
 class HostedToolResult(ToolResult):
-    # Only the ledger persists these observations, separately from the SDK result.
+    # Download addresses are reply-local, never part of the SDK or ledger result.
+    image_urls: tuple[str, ...] = Field(default=(), exclude=True, repr=False)
     shareable: bool = Field(default=False, exclude=True)
     cached: bool = Field(default=False, exclude=True)
     first_frames: tuple[bool, ...] = Field(default=(), exclude=True)
@@ -58,9 +59,10 @@ async def verify_material(host, runtime, frame, result, deadline):
     fetcher = host.material_image_fetcher(frame.cid)
     store = host.asset_store
     cache = current_cache(frame.cid, runtime.manifest.id)
-    refs, first_frames = [], []
+    refs, first_frames, image_urls = [], [], []
     failures = set()
     for ref in sources:
+        address = frame.image_urls.get(ref.asset_id)
         stage = "读取或解码失败"
         try:
             frame.check()
@@ -86,6 +88,8 @@ async def verify_material(host, runtime, frame, result, deadline):
             frame.check()
             refs.append(ref.model_copy(update={"media_type": image.media_type}))
             first_frames.append(image.first_frame)
+            if address and cache:
+                image_urls.append(address)
         except Cancelled:
             if frame.call.cancel.reason != "deadline":
                 raise
@@ -114,6 +118,7 @@ async def verify_material(host, runtime, frame, result, deadline):
             "content": content,
             "material": result.material.model_copy(update={"images": refs}),
         },
+        image_urls=tuple(image_urls),
         cached=cache is not None,
         first_frames=tuple(first_frames),
         rejected_images=rejected,

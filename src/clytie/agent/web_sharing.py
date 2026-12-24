@@ -83,18 +83,19 @@ def source_url(url):
 
 
 def clean_links(text, sources, refused):
-    sensitive = re.compile(
-        r"(?i)(?:^|[-_])(?:pass(?:word|wd)?|pwd|(?:access|auth)?token|sig|sign|signature|"
-        r"secret|credential|auth|authorization|(?:api)?key)$"
+    sensitive = set(
+        "token secret pass password passwd pwd sig sign signature auth authorization "
+        "credential key bearer jwt session sid accesstoken authtoken apikey".split()
     )
+
+    def private_parameter(pair):
+        name = unquote_plus(pair.partition("=")[0])
+        words = re.split(r"[-_.]|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", name)
+        return any(word.lower() in sensitive for word in words)
 
     def location(url):
         parsed = urlsplit(url)
-        query = "&".join(
-            pair
-            for pair in parsed.query.split("&")
-            if not sensitive.search(unquote_plus(pair.partition("=")[0]))
-        )
+        query = "&".join(pair for pair in parsed.query.split("&") if not private_parameter(pair))
         return parsed.netloc.lower(), parsed.path or "/", query
 
     known = {location(url) for raw in sources if (url := link_video.normalize(raw))}

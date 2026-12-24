@@ -58,10 +58,14 @@ class Frame:
     assets: dict[str, GrantedAsset] = field(default_factory=dict)
     active: bool = True
     tool_registration: object | None = None
+    downloads: dict[asyncio.Task, tuple[bytes, str]] = field(default_factory=dict, repr=False)
+    image_urls: dict[str, str] = field(default_factory=dict, repr=False)
 
     def close(self):
         self.active = False
         self.assets.clear()
+        self.downloads.clear()
+        self.image_urls.clear()
 
     def check(self):
         self.call.cancel.raise_if_cancelled()

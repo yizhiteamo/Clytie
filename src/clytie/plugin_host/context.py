@@ -1,5 +1,6 @@
 """仅暴露声明且授权的方法；外部能力由本体注入。"""
 
+import asyncio
 import re
 from functools import partial
 from random import Random
@@ -38,6 +39,8 @@ class AssetWriter:
     async def put(self, data, media_type, origin):
         cache = current_cache(self._cid, self._pid)
         raw = bytes(data)
+        frame = current_frame(self._cid, self._pid) if cache else None
+        download = frame.downloads.pop(asyncio.current_task(), None) if frame else None
         # A page GET can turn out to be a direct image. Check before any eviction.
         if cache and media_type.startswith("image/"):
             if len(raw) > self._host.material_image_fetcher(self._cid).max_bytes:
@@ -46,6 +49,8 @@ class AssetWriter:
         writes = current_writes(self._cid, self._pid)
         if writes is not None:
             writes[ref.asset_id] = ref
+            if download and download[0] is data:
+                frame.image_urls[ref.asset_id] = download[1]
         return ref
 
 
@@ -306,8 +311,9 @@ class Subprocess:
 def tool_image_limit(host, cid, pid):
     frame = current_frame(cid, pid)
     if frame is not None and frame.active and frame.parent is None:
-        return host.material_image_fetcher(cid).max_bytes
-    return None
+        limit = host.material_image_fetcher(cid).max_bytes
+        return limit, frame if current_cache(cid, pid) else None
+    return None, None
 
 
 class Http:
@@ -328,12 +334,13 @@ class Http:
     ):
         from .http import ResponseTooLarge, media_download_limit
 
+        frame = None
         media_limit = media_download_limit.get()
         if self._image_limit is not None and method.upper() == "GET":
             accept = next((v for k, v in (headers or {}).items() if k.lower() == "accept"), "")
             types = {item.strip().lower() for item in accept.split(",")}
             if types <= {"image/png", "image/jpeg", "image/webp", "image/gif"}:
-                limit = self._image_limit()
+                limit, frame = self._image_limit()
                 if limit is not None:
                     media_limit = min(limit, media_limit) if media_limit is not None else limit
         if max_bytes is None:
@@ -359,6 +366,9 @@ class Http:
         )
         if len(result.body) > max_bytes:
             raise ResponseTooLarge("HTTP response exceeds max_bytes")
+        if frame and frame.active and 200 <= result.status < 300:
+            # Parallel downloads may have identical bytes. Bind only this task's actual body.
+            frame.downloads[asyncio.current_task()] = (result.body, url)
         return result
 
 
