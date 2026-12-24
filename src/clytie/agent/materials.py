@@ -110,7 +110,8 @@ class Materials:
             row = by_id[key]
             item = row["result"]["material"]
             addresses = [item["url"]] if item.get("url") else [s["url"] for s in item["sources"]]
-            self.sources.update(addresses)
+            if row.get("web_images") or item.get("images"):
+                self.sources.add(item["url"])
             self.links.update(
                 url for address in addresses if (url := link_video.normalize(address))
             )

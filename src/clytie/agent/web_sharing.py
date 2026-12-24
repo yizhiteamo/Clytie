@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 import re
 from functools import partial
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote_plus, urlencode, urlsplit, urlunsplit
 
 from pydantic import Field
 
@@ -83,9 +83,19 @@ def source_url(url):
 
 
 def clean_links(text, sources, refused):
+    sensitive = re.compile(
+        r"(?i)(?:^|[-_])(?:pass(?:word|wd)?|pwd|(?:access|auth)?token|sig|sign|signature|"
+        r"secret|credential|auth|authorization|(?:api)?key)$"
+    )
+
     def location(url):
         parsed = urlsplit(url)
-        return parsed.hostname, parsed.path or "/"
+        query = "&".join(
+            pair
+            for pair in parsed.query.split("&")
+            if not sensitive.search(unquote_plus(pair.partition("=")[0]))
+        )
+        return parsed.netloc.lower(), parsed.path or "/", query
 
     known = {location(url) for raw in sources if (url := link_video.normalize(raw))}
 
@@ -93,9 +103,10 @@ def clean_links(text, sources, refused):
         address = link_video.normalize(match[0])
         if not address:
             return "[网页]"
-        if location(address) not in known:
+        key = location(address)
+        if key not in known:
             return match[0]
-        safe = None if refused else source_url(address)
+        safe = None if refused else urlsplit(address)._replace(query=key[2], fragment="").geturl()
         return (safe or "[网页]") + match[0][len(address) :]
 
     return link_video.URL.sub(replace, text)

@@ -2424,10 +2424,11 @@ class Agent:
                             next_links.update(link_video.material_urls(result.material))
                     if clipped:
                         content = content[:budget] + "[已截断]"
-                    if result.material and (call.tool != WATCH.name or "url" in call.arguments):
+                    if result.material and result.material.images:
                         materials.sources.update(link_video.material_urls(result.material))
                         if isinstance(call.arguments.get("url"), str):
                             materials.sources.add(call.arguments["url"])
+                    if result.material and (call.tool != WATCH.name or "url" in call.arguments):
                         content = NOTICE + "\n" + content
                     if isinstance(result, HostedToolResult) and result.rejected_images:
                         warning = f"有 {result.rejected_images} 张图没能加载"

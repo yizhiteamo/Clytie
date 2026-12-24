@@ -170,7 +170,7 @@ async def test_read_result_appends_images_once_or_reports_model_limit(
                 assert "网页里有 1 张图，当前模型看不到图片" in context_text(request)
         assert not any(p.type == "image" for i in channel.sent for p in i.parts)
         agent.clock.advance(16 * 60)
-        regular = "https://search.example/find?q=stars&lang=en"
+        regular = "https://search.example/find?q=stars&lang=en https://page.example/report?topic=sky%20map&sort=new"
         model.turns.append(
             {"finish": "stop", "text": f"https://page.example/report?token=fake {regular}"}
         )
@@ -178,9 +178,8 @@ async def test_read_result_appends_images_once_or_reports_model_limit(
         await agent.drain()
         assert "（page.example，" in context_text(model.requests[-1])
         assert text_parts(channel.sent[-1].parts) == f"https://page.example/report {regular}"
-        assert (
-            agent.ledger.rows("attempt")[-1]["receipt"]["intent_id"] == channel.sent[-1].intent_id
-        )
+        receipt = agent.ledger.rows("attempt")[-1]["receipt"]
+        assert receipt["intent_id"] == channel.sent[-1].intent_id and receipt["status"] == "sent"
         material = next(
             r["result"]["material"]
             for r in agent.kernel.ledger.rows("invocation")
@@ -189,6 +188,17 @@ async def test_read_result_appends_images_once_or_reports_model_limit(
         assert material["url"] == "https://page.example/report"
     finally:
         await finish(agent)
+
+
+def test_source_credentials_do_not_define_the_query():
+    from clytie.agent.web_sharing import clean_links
+
+    source = "https://page.example/find?topic=night%20sky&sort=recent"
+    signed = source + "&X-Amz-Signature=fake&access_token=fake-token"
+    signed += "&password=placeholder"
+    other = "https://page.example/find?topic=other&sort=recent"
+    assert clean_links(f"{signed} {other}", {signed}, False) == f"{source} {other}"
+    assert clean_links(f"{source} {other}", {signed}, True) == f"[网页] {other}"
 
 
 async def test_queued_web_image_returns_page_before_kernel_deadline(tmp_path, monkeypatch):
