@@ -3,6 +3,7 @@
 import json
 from datetime import datetime
 
+from clytie.kernel.ledger import encode
 from clytie.kernel.transcripts import media_row, transcript
 from clytie.sdk.types import RecollectMessage, RecollectRemembered, RecollectWindow
 
@@ -19,12 +20,11 @@ def fresh_rows(ledger, progress, cid, *, skipping=False):
     end = dict(progress)
     for table in ("inbound", "intent"):
         for number, payload in ledger.db.execute(
-            f'SELECT rowid,data FROM "{table}" WHERE rowid>? ORDER BY rowid',
-            (progress.get(table, 0),),
+            f"""SELECT rowid,data FROM "{table}" WHERE rowid>?
+                AND json_extract(data,'$.conversation_id')=? ORDER BY rowid""",
+            (progress.get(table, 0), cid),
         ):
             row = json.loads(payload)
-            if row.get("conversation_id") != cid:
-                continue
             if (
                 not skipping
                 and table == "intent"
@@ -33,15 +33,6 @@ def fresh_rows(ledger, progress, cid, *, skipping=False):
                 break
             end[table] = number
             if table == "inbound":
-                if not row.get("trace_id"):
-                    row["trace_id"] = next(
-                        (
-                            r["trace_id"]
-                            for r in ledger.rows("record")
-                            if r.get("source_event_id") == row.get("event_id")
-                        ),
-                        None,
-                    )
                 msg = row.get("message")
                 if (
                     not msg
@@ -102,21 +93,22 @@ def reply_role(ledger, ref, conversation, store):
             private_scenes=store.config.get("memory", {}).get("private_scenes", ["owner_private"]),
         )
 
-    for row in ledger.rows("inbound"):
-        msg = row.get("message")
-        if msg and msg["ref"] == ref:
-            if row.get("reason") != "boundary_paused" and readable(row):
-                return msg["sender"]["role"]
-            return None
-    for attempt in ledger.rows("attempt"):
-        receipt = attempt.get("receipt")
-        if not receipt or receipt.get("platform_message_id") != ref.get("platform_message_id"):
-            continue
-        intent = ledger.get("intent", attempt["intent_id"])
+    row = ledger.get("inbound", f"{ref['channel_id']}:{ref['platform_message_id']}")
+    msg = row and row.get("message")
+    if msg and msg["ref"] == ref:
+        if row.get("reason") != "boundary_paused" and readable(row):
+            return msg["sender"]["role"]
+        return None
+    for (intent_id,) in ledger.db.execute(
+        """SELECT json_extract(data,'$.intent_id') FROM attempt
+           WHERE json_extract(data,'$.receipt.status')='sent'
+             AND json_extract(data,'$.receipt.platform_message_id')=?""",
+        (ref["platform_message_id"],),
+    ):
+        intent = ledger.get("intent", intent_id)
         if (
-            receipt.get("status") == "sent"
-            and intent is not None
-            and intent["channel_id"] == ref.get("channel_id")
+            intent is not None
+            and intent["channel_id"] == ref["channel_id"]
             and intent["conversation_id"] == ref["conversation_id"]
             and readable(ledger.get("record", intent["trace_id"]))
         ):
@@ -124,8 +116,26 @@ def reply_role(ledger, ref, conversation, store):
     return None
 
 
+def _missing_traces(ledger, rows):
+    events = [
+        row["event_id"]
+        for _, table, _, row in rows
+        if table == "inbound" and not row.get("trace_id")
+    ]
+    if not events:
+        return {}
+    return dict(
+        ledger.db.execute(
+            """SELECT json_extract(data,'$.source_event_id'), id FROM record
+               WHERE json_extract(data,'$.source_event_id') IN (SELECT value FROM json_each(?))""",
+            (encode(events),),
+        )
+    )
+
+
 def build_window(rows, conversation, reader, store, *, ledger=None):
     labels, actors, messages, refs, traces = {}, WindowActors(), [], {}, []
+    missing = _missing_traces(ledger, rows) if ledger is not None else {}
 
     def label(actor):
         if actor not in labels:
@@ -148,7 +158,7 @@ def build_window(rows, conversation, reader, store, *, ledger=None):
                     ledger, msg.get("reply_to"), conversation, store
                 )
             refs[json.dumps(msg["ref"], sort_keys=True)] = len(messages) + 1
-            trace = row.get("trace_id")
+            trace = row.get("trace_id") or missing.get(row.get("event_id"))
         else:
             speaker, role, reply_to = label("self"), "self", None
             parts = row.get("parts") or []
@@ -220,22 +230,30 @@ def involved(window, actors, instance):
 
 
 def latest_activity(ledger, progress, cid):
-    times = []
-    attempts = ledger.rows("attempt")
-    for table in ("inbound", "intent"):
-        for (payload,) in ledger.db.execute(
-            f'SELECT data FROM "{table}" WHERE rowid>?', (progress.get(table, 0),)
+    times = [
+        at
+        for (at,) in ledger.db.execute(
+            """SELECT json_extract(data,'$.content_written_at') FROM inbound
+               WHERE rowid>? AND json_extract(data,'$.conversation_id')=?""",
+            (progress.get("inbound", 0), cid),
+        )
+    ]
+    # 安静判断覆盖未终结发送及后续行。begin_attempt 在同一事务递增次数并写入对应主键。
+    keys = []
+    for key, created, count in ledger.db.execute(
+        """SELECT id,json_extract(data,'$.created_at'),json_extract(data,'$.attempts')
+           FROM intent WHERE rowid>? AND json_extract(data,'$.conversation_id')=?""",
+        (progress.get("intent", 0), cid),
+    ):
+        times.append(created)
+        keys.extend(encode([key, n]) for n in range(1, count + 1))
+    if keys:
+        for started, received in ledger.db.execute(
+            """SELECT json_extract(data,'$.started_at'),json_extract(data,'$.receipt_written_at')
+               FROM attempt WHERE id IN (SELECT value FROM json_each(?))""",
+            (encode(keys),),
         ):
-            row = json.loads(payload)
-            if row.get("conversation_id") != cid:
-                continue
-            if table == "inbound":
-                times.append(row["content_written_at"])
-            else:
-                times.append(row["created_at"])
-                for attempt in attempts:
-                    if attempt["intent_id"] == row["intent_id"]:
-                        times.append(attempt["started_at"])
-                        if attempt.get("receipt_written_at"):
-                            times.append(attempt["receipt_written_at"])
+            times.append(started)
+            if received:
+                times.append(received)
     return max(datetime.fromisoformat(at) for at in times)

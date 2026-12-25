@@ -5,6 +5,8 @@ import json
 
 import pytest
 
+from clytie.memory.window import reply_role
+
 from .manifest_reuse import reuse_repository_manifests  # noqa: F401
 from .test_agent import event, finish, make_agent
 
@@ -458,6 +460,15 @@ async def test_reply_to_previous_window_uses_only_verified_author_role(tmp_path,
             }
         )
         reply = event(agent, "虚构的本次回复", role="member", scene="public_group", reply_to=ref)
+        if target in {"owner", "self"}:
+            wrong_channel = dict(ref, channel_id="other_channel")
+            assert (
+                reply_role(agent.ledger, wrong_channel, reply.conversation, agent.memory.store)
+                is None
+            )
+        if target == "other_group":
+            same_id = dict(ref, conversation_id="test_group")
+            assert reply_role(agent.ledger, same_id, reply.conversation, agent.memory.store) is None
         agent.ledger.claim_inbound(reply)
         agent.ledger.ignore(reply.event_id)
         await agent.clock.advance_and_drain(30 * 60)

@@ -163,6 +163,27 @@ async def test_recollector_owned_snapshot_and_atomic_progress(flow):
     assert await collector.process(incoming.conversation) is None
 
 
+async def test_recollector_trace_and_progress_cover_only_selected_segment(flow):
+    collector = Recollector(flow.agent)
+    collector.config["window_chars"] = 1000
+    await collector.initialize()
+    traces = []
+    for text in ("纸" * 500, "船" * 500, "下一段"):
+        incoming = event(flow.agent, text)
+        await run_sync(flow.ledger, flow.ledger.claim_inbound, incoming)
+        row = await run_sync(flow.ledger, flow.ledger.open_record, event_id=incoming.event_id)
+        traces.append(row["trace_id"])
+    flow.agent.clock.advance(60)
+    result = await collector.process(incoming.conversation)
+    assert result["inbound"] == 2
+    (record,) = await run_sync(flow.store, flow.store.all_records)
+    assert record.source_ref == f"{traces[0]}..{traces[1]}"
+    flow.agent.clock.advance(60)
+    result = await collector.process(incoming.conversation)
+    assert result["inbound"] == 3
+    assert [m.text for m in flow.agent.host.windows[-1].messages] == ["下一段"]
+
+
 async def test_recollector_late_cancel_does_not_commit_records_or_advance_window(flow):
     agent = flow.agent
     collector = Recollector(agent)
