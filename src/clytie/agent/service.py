@@ -87,6 +87,7 @@ from .policy import (
     Protection,
     fast_cancel,
     is_control_word,
+    reanswer_instruction,
     text_parts,
 )
 from .prefix_trace import PrefixTrace
@@ -2490,6 +2491,7 @@ class Agent:
                 respond=respond,
                 since=since,
                 judged=judged,
+                snapshot=snapshot,
                 reply_refs=snapshot.reply_refs,
                 web_materials=materials,
                 refused=images.refused,
@@ -3039,6 +3041,7 @@ class Agent:
         selection=(),
         web_materials=None,
         refused=False,
+        snapshot=None,
     ):
         record = await self.kernel.persist(trace, self.ledger.get, "record", trace)
         focus = respond.focus if respond else None
@@ -3084,59 +3087,97 @@ class Agent:
         draft, control = await shape(text, reply_refs)
         if control:
             selection = ()
+        initial = []
         hits = await self.outbound.check(
-            text_parts(draft.parts), conversation.scene, spoken_names=spoken_names
+            text_parts(draft.parts),
+            conversation.scene,
+            spoken_names=spoken_names,
+            categories=initial,
         )
         if hits and task_ack:
             return None
-        if hits and not fallback:
+        if hits:
             selection = ()
-            specs, states = await self.tools(conversation, actor, proactive)
-            images = ImageContext(self.config.get("vision", {}).get("max_images", 30))
-            rewrite_refs = {}
-            context = await self.context.build(
-                conversation,
-                actor,
-                events,
-                states,
-                proactive=proactive,
-                memory_trace=trace,
-                images=images,
-                reply_refs=rewrite_refs,
-            )
-            images.apply(context)
-            context.append(
-                message(
-                    "system",
-                    "仅改掉以下内容，保持原意和语气；只返回改写文字："
-                    + json.dumps(hits, ensure_ascii=False),
+            if snapshot is not None:
+                snapshot.images.selection.clear()
+        context = rewrite_snapshot = None
+        if hits and not fallback and "prompt_echo" not in initial:
+            if PRIVATE_MEMORY_HIT in hits.get("privacy", []):
+                for item in snapshot.messages:
+                    if item.role == "tool" and await self.memory.guard(
+                        text_parts(item.parts), conversation.scene
+                    ):
+                        break
+                else:
+                    rewrite_refs = snapshot.reply_refs
+                    instruction = reanswer_instruction(hits, "直接回答用户")
+                    context = [*snapshot.messages, message("system", instruction)]
+                    # Reuse only attached web images, with a fresh route and no selection.
+                    attached = [
+                        p.asset for m in snapshot.messages for p in m.parts if p.type == "image"
+                    ]
+                    slots = {
+                        key: slot
+                        for key, slot in snapshot.images.slots.items()
+                        if slot.cache and slot.asset in attached
+                    }
+                    if slots:
+                        images = ImageContext(snapshot.images.limit)
+                        images.slots = slots
+                        rewrite_snapshot = ReplyContext(
+                            snapshot.source, images, rewrite_refs, proactive=proactive
+                        )
+            else:
+                specs, states = await self.tools(conversation, actor, proactive)
+                images = ImageContext(self.config.get("vision", {}).get("max_images", 30))
+                rewrite_refs = {}
+                context = await self.context.build(
+                    conversation,
+                    actor,
+                    events,
+                    states,
+                    proactive=proactive,
+                    memory_trace=trace,
+                    images=images,
+                    reply_refs=rewrite_refs,
                 )
-            )
-            if PRIVATE_MEMORY_HIT not in hits.get("privacy", []):
+                images.apply(context)
+                context.append(
+                    message(
+                        "system",
+                        "仅改掉以下内容，保持原意和语气；只返回改写文字："
+                        + json.dumps(hits, ensure_ascii=False),
+                    )
+                )
                 context.append(message("user", text_parts(draft.parts)))
+        if context is not None:
             try:
-                turn = await self.generate(trace, context, [], conversation, token, rewrite=True)
+                turn = await self.generate(
+                    trace, context, [], conversation, token, rewrite=True, snapshot=rewrite_snapshot
+                )
+                if rewrite_snapshot and rewrite_snapshot.images.refused:
+                    refused = True
                 if turn.finish == "stop":
                     draft, control = await shape(turn.text or "", rewrite_refs)
                     hits = await self.outbound.check(
-                        text_parts(draft.parts), conversation.scene, spoken_names=spoken_names
+                        text_parts(draft.parts),
+                        conversation.scene,
+                        spoken_names=spoken_names,
+                        rewrite=True,
                     )
             except (StorageBusy, StorageCancelled, StorageFailed):
                 raise
             except (TimeoutError, RuntimeError):
                 pass
 
-            def record_rewrite():
-                with self.ledger.transaction():
-                    row = self.ledger.get("record", trace)
-                    row["rewritten"] = True
-                    self.ledger.put("record", trace, row)
-
-            await self.kernel.persist(trace, record_rewrite)
-
         def record_outbound_categories():
             with self.ledger.transaction():
                 row = self.ledger.get("record", trace)
+                if fallback and "outbound_categories" in row:
+                    return
+                if context is not None:
+                    row["rewritten"] = True
+                row["initial_outbound_categories"] = initial
                 row["outbound_categories"] = list(hits)
                 self.ledger.put("record", trace, row)
 

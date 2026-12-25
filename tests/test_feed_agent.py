@@ -466,6 +466,7 @@ async def test_daily_share_limit_counts_once_through_local_midnight(
         (["x" * 31, "x" * 31], None, "feed_too_long"),
         (["x" * 31, "fictional_internal", "纸船"], "纸船", None),
         (["fictional_internal", "x" * 31, "fictional_internal"], None, "outbound_blocked"),
+        (["fictional_internal", "私密的事，不方便在这里说哦。"], None, "outbound_blocked"),
         (["fictional_internal", "rewritten"], "rewritten", None),
         (["fictional_internal"] * 2, None, "outbound_blocked"),
     ],
@@ -513,14 +514,29 @@ async def test_feed_edits_original_with_matching_hits(setup_agent, word, categor
 
 async def test_feed_private_guard_regenerates_from_projected_writing_context(setup_agent):
     private_note = "虚构私密暗号蓝莓钟楼"
-    original = private_note + " fictional_internal"
+    original = private_note + " fictional_internal @fictional-owner_private"
     agent, channel, model = await setup_agent(stop(original), stop("纸船"))
     write(agent, private_note, visibility="private", explicit=True)
     write(agent, "fictional topic paper boat", visibility="public", explicit=True)
-    await submit(agent)
+    submission = await submit(agent)
     await agent.drain()
+    checks = [
+        item
+        for item in agent.ledger.rows("audit")
+        if item["kind"] == "feed.outbound" and item["trace_id"] == submission.trace_id
+    ]
+    assert set(checks[-1]["initial_outbound_categories"]) == {
+        "private_memory",
+        "forbidden_name",
+        "account",
+    }
+    assert checks[-1]["outbound_categories"] == [] and private_note not in str(checks)
     _, rewrite = model.requests
     rendered = "\n".join(text_parts(m.parts) for m in rewrite.messages)
+    instruction = text_parts(rewrite.messages[-1].parts)
+    assert "fictional_internal" in instruction
+    assert "fictional-owner_private" not in instruction and "@" not in instruction
+    assert all(word not in instruction for word in ("私密", "隐私", "privacy"))
     assert private_note not in rendered
     assert all(
         s in rendered
