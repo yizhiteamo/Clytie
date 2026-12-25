@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -37,8 +39,10 @@ def run_history(
     repeat=False,
     current_mode=None,
     denylist="private-example-token\n",
+    fail_command=None,
 ):
     original_read = Path.read_text
+    original_is_file = Path.is_file
 
     def read_text(file, **kwargs):
         if file.name == "private-denylist.txt":
@@ -47,11 +51,21 @@ def run_history(
         return original_read(file, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(
+        Path, "is_file", lambda path: path.name == "private-denylist.txt" or original_is_file(path)
+    )
+    monkeypatch.setattr(os, "environ", {"CLYTIE_HOME": "fixture"})
     calls = []
     entry = f"{mode} {kind} {BLOB_ID}\t".encode() + path + b"\0"
 
     def git(*args):
         calls.append(args)
+        if args[0] == fail_command:
+            if fail_command == "rev-parse":
+                raise subprocess.CalledProcessError(1, args, stderr=b"private-example-token")
+            raise OSError("private-example-token")
+        if args == ("rev-parse", "--local-env-vars"):
+            return b"GIT_DIR\nGIT_SHALLOW_FILE\n"
         if args == ("rev-list", "--all"):
             return f"{CURRENT_COMMIT}\n{OLD_COMMIT}\n".encode()
         if args[:3] == ("show", "-s", "--format=%an%n%ae%n%cn%n%ce%n%B"):
@@ -68,9 +82,25 @@ def run_history(
             return content
         raise AssertionError(f"unexpected git operation: {args[0]}")
 
-    monkeypatch.setattr(AUDIT, "git", git)
+    def run(command, **kwargs):
+        if command[1] == "config":
+            return subprocess.CompletedProcess(command, 1, b"", b"")
+        return subprocess.CompletedProcess(command, 0, git(*command[1:]), b"")
+
+    monkeypatch.setattr(subprocess, "run", run)
     code = AUDIT.main()
-    return code, capsys.readouterr().out, calls
+    captured = capsys.readouterr()
+    assert not captured.err
+    return code, captured.out, calls
+
+
+@pytest.mark.parametrize("command", ["rev-parse", "cat-file"])
+def test_git_failure_stops_history_without_disclosing_details(monkeypatch, capsys, command):
+    code, output, _ = run_history(monkeypatch, capsys, fail_command=command)
+    assert code == 1
+    assert "history-scan-unavailable" in output
+    assert "History scan passed" not in output
+    assert "private-example-token" not in output and str(ROOT) not in output
 
 
 @pytest.mark.parametrize(
@@ -156,6 +186,8 @@ def test_valid_history_is_scanned_once_per_blob_path_pair(monkeypatch, capsys):
     assert code == 0
     assert "2 commits, 1 unique blob/path pairs" in output
     assert "file policies" in output
+    assert "public and private" in output
+    assert calls.count(("rev-parse", "--local-env-vars")) == 1
     assert calls.count(("cat-file", "blob", BLOB_ID)) == 1
 
 
