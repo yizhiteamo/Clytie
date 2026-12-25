@@ -1063,7 +1063,12 @@ def load_home(
         for role, tools in _entries(data.get("permissions")).items():
             if role != "owner" and isinstance(tools, list) and "*" in tools:
                 reader.issue(file, ("permissions", role), "wildcard allowed only for owner", tools)
-        for tool, scope in _entries(data.get("tool_scopes")).items():
+        scopes = {
+            ("tool_scopes", tool): scope
+            for tool, scope in _entries(data.get("tool_scopes")).items()
+        }
+        scopes["web_image_sharing", "scope"] = _entries(data.get("web_image_sharing")).get("scope")
+        for scope_path, scope in scopes.items():
             excluded = scope.get("exclude", []) if isinstance(scope, dict) else []
             for index, actor_id in enumerate(excluded if isinstance(excluded, list) else []):
                 person = (
@@ -1072,7 +1077,7 @@ def load_home(
                 if not isinstance(person, dict) or person.get("role") == "owner":
                     reader.issue(
                         file,
-                        ("tool_scopes", tool, "exclude", index),
+                        (*scope_path, "exclude", index),
                         "registered non-owner person",
                         actor_id,
                     )

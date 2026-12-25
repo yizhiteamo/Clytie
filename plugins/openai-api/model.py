@@ -66,7 +66,7 @@ class OpenAIModel:
         # Chat Completions has no reliable remaining-credit query.
         return "unknown"
 
-    def _error(self, code, *, status=None, usage=None, provider_error=None):
+    def _error(self, code, *, status=None, usage=None, provider_error=None, refusal=False):
         fields = {"error_code": code}
         if status is not None:
             fields["http_status"] = status
@@ -76,7 +76,10 @@ class OpenAIModel:
                 if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9._\[\]-]{1,64}", value):
                     fields["openai_error_" + key] = value
         self.ctx.log.warning("model_backend_error", **fields)
-        return ModelTurn(finish="error", usage=usage or {}, error={"code": code, "message": code})
+        message = "explicit_refusal" if refusal else code
+        return ModelTurn(
+            finish="error", usage=usage or {}, error={"code": code, "message": message}
+        )
 
     async def _body(self, req, cancel):
         messages = []
@@ -358,6 +361,8 @@ class OpenAIModel:
         try:
             choice = data["choices"][0]
             message = choice["message"]
+            if message.get("refusal"):
+                return self._error("incomplete_response", usage=usage, refusal=True)
             text = message.get("content") or ""
             if not isinstance(text, str):
                 raise ValueError
@@ -393,6 +398,18 @@ class OpenAIModel:
             usage["cache_write_input_tokens"] = cache_tokens(
                 raw_usage, "input_tokens_details", "cache_write_tokens"
             )
+        # A structured refusal can coexist with an incomplete status.
+        output = data.get("output")
+        if isinstance(output, list):
+            for item in output:
+                if not isinstance(item, dict):
+                    continue
+                content = item.get("content") if item.get("type") == "message" else None
+                if item.get("type") == "refusal" or (
+                    isinstance(content, list)
+                    and any(isinstance(p, dict) and p.get("type") == "refusal" for p in content)
+                ):
+                    return self._error("incomplete_response", usage=usage, refusal=True)
         if data.get("status") != "completed":
             return self._error("incomplete_response", usage=usage)
         try:
@@ -413,8 +430,6 @@ class OpenAIModel:
                     )
                 elif kind == "message":
                     for part in item["content"]:
-                        if part["type"] == "refusal":
-                            return self._error("incomplete_response", usage=usage)
                         if part["type"] != "output_text" or not isinstance(part["text"], str):
                             raise ValueError
                         text.append(part["text"])
@@ -430,8 +445,6 @@ class OpenAIModel:
                     if pending:
                         staged.append((item["call_id"], pending))
                         pending = []
-                elif kind == "refusal":
-                    return self._error("incomplete_response", usage=usage)
                 else:
                     raise ValueError
             turn = ModelTurn(

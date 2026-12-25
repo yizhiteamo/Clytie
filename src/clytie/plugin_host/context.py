@@ -1,5 +1,6 @@
 """仅暴露声明且授权的方法；外部能力由本体注入。"""
 
+import asyncio
 import re
 from functools import partial
 from random import Random
@@ -17,7 +18,7 @@ from clytie.sdk.types import (
     ProcessResult,
 )
 
-from .invocations import AppearanceReader, current_frame, current_writes
+from .invocations import AppearanceReader, current_cache, current_frame, current_writes
 from .memory import memory_view
 from .support import json_copy, timed
 from .surface import surface
@@ -30,15 +31,26 @@ class BackendUnavailable(ValueError):
 
 
 class AssetWriter:
-    def __init__(self, backend, cid, pid):
+    def __init__(self, backend, cid, pid, host):
         self._backend = backend
+        self._host = host
         self._cid, self._pid = cid, pid
 
     async def put(self, data, media_type, origin):
-        ref = AssetRef.model_validate(await self._backend.put(bytes(data), media_type, origin))
+        cache = current_cache(self._cid, self._pid)
+        raw = bytes(data)
+        frame = current_frame(self._cid, self._pid) if cache else None
+        download = frame.downloads.pop(asyncio.current_task(), None) if frame else None
+        # A page GET can turn out to be a direct image. Check before any eviction.
+        if cache and media_type.startswith("image/"):
+            if len(raw) > self._host.material_image_fetcher(self._cid).max_bytes:
+                raise ServiceUnavailable("web_image_too_large")
+        ref = AssetRef.model_validate(await (cache or self._backend).put(raw, media_type, origin))
         writes = current_writes(self._cid, self._pid)
         if writes is not None:
             writes[ref.asset_id] = ref
+            if download and download[0] == raw:
+                frame.image_urls[ref.asset_id] = download[1]
         return ref
 
 
@@ -299,8 +311,9 @@ class Subprocess:
 def tool_image_limit(host, cid, pid):
     frame = current_frame(cid, pid)
     if frame is not None and frame.active and frame.parent is None:
-        return host.material_image_fetcher(cid).max_bytes
-    return None
+        limit = host.material_image_fetcher(cid).max_bytes
+        return limit, frame if current_cache(cid, pid) else None
+    return None, None
 
 
 class Http:
@@ -321,12 +334,14 @@ class Http:
     ):
         from .http import ResponseTooLarge, media_download_limit
 
+        frame = None
         media_limit = media_download_limit.get()
         if self._image_limit is not None and method.upper() == "GET":
+            # Accept controls the byte budget, not which downloads can supply a material image.
+            limit, frame = self._image_limit()
             accept = next((v for k, v in (headers or {}).items() if k.lower() == "accept"), "")
             types = {item.strip().lower() for item in accept.split(",")}
             if types <= {"image/png", "image/jpeg", "image/webp", "image/gif"}:
-                limit = self._image_limit()
                 if limit is not None:
                     media_limit = min(limit, media_limit) if media_limit is not None else limit
         if max_bytes is None:
@@ -352,6 +367,9 @@ class Http:
         )
         if len(result.body) > max_bytes:
             raise ResponseTooLarge("HTTP response exceeds max_bytes")
+        if frame and frame.active and 200 <= result.status < 300:
+            # Parallel downloads may have identical bytes. Bind only this task's actual body.
+            frame.downloads[asyncio.current_task()] = (result.body, url)
         return result
 
 
@@ -473,7 +491,7 @@ def build_context(host, runtime, config, backends, *, permissions=None, migratio
         elif name == "model":
             backend = Model(backend, host.log)
         elif name == "asset_writer":
-            backend = AssetWriter(backend, runtime.companion_id, manifest.id)
+            backend = AssetWriter(backend, runtime.companion_id, manifest.id, host)
         elif name == "peer":
             backend = Peer(backend)
         elif name == "proactive":

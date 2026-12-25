@@ -118,6 +118,7 @@ async def test_asset_write_failure_cancels_other_downloads(tmp_path):
         raise OSError("asset store unavailable")
 
     ctx.http.request = request
+    put = ctx.asset_writer.put
     ctx.asset_writer.put = fail_write
     plugin = load_plugin()
     await plugin.start(ctx)
@@ -130,15 +131,39 @@ async def test_asset_write_failure_cancels_other_downloads(tmp_path):
         with pytest.raises(OSError, match="asset store unavailable"):
             await tool.execute(await tool.prepare(call, inv), inv, CancelToken())
         assert stopped.is_set()
+        from clytie.sdk.context import ServiceUnavailable
+
+        async def mixed(method, url, **options):
+            if url.endswith("/post"):
+                return await request(method, url, **options)
+            return HttpResponse(
+                status=200, headers={}, body=picture(number=int(url.endswith("/second")))
+            )
+
+        async def limited(data, mime, origin):
+            if data == picture():
+                raise ServiceUnavailable("web_cache_full")
+            return await put(data, mime, origin)
+
+        ctx.http.request = mixed
+        ctx.asset_writer.put = limited
+        result = await tool.execute(await tool.prepare(call, inv), inv, CancelToken())
+        assert "article" in result.material.text
+        assert "缓存空间不足" in result.content and "下载失败" not in result.content
+        assert [r.asset_id for r in result.material.images] == [
+            hashlib.sha256(picture(number=1)).hexdigest()
+        ]
     finally:
         stopped.set()
 
 
 def test_manifest_declares_limits_and_read_first():
     manifest = json.loads((Path(__file__).resolve().parents[1] / "plugin.json").read_text("utf-8"))
-    assert manifest["version"] == "0.4.0" and manifest["requires"]["sdk"] == ">=0.37,<1.0"
+    assert manifest["version"] == "0.5.0" and manifest["requires"]["sdk"] == ">=0.37,<1.0"
     assert "assets.write" in manifest["permissions"] and "network.public" in manifest["permissions"]
-    assert all(tool["light"] for tool in manifest["contributes"]["tools"])
+    assert {
+        tool["name"]: (tool["light"], tool["heavy"]) for tool in manifest["contributes"]["tools"]
+    } == {"search_web": (True, False), "read_url": (True, False), "find_web_images": (False, True)}
     read = next(t for t in manifest["contributes"]["tools"] if t["name"] == "read_url")
     assert read["timeout_s"] == 35
     assert all(word in read["description"] for word in ("图片", "先读", "没读过", "原因"))
@@ -222,7 +247,7 @@ async def test_redirected_article_images_keep_order_and_filter_decorations(site)
     assert result.material.text.count("migrating birds") == 4
     assert [ref.asset_id for ref in result.material.images] == images
     assert len(calls) == 6 and "找到 4 张" in result.content
-    assert "附上 4 张" in result.content and "有 0 张图没能加载" in result.content
+    assert "取得 4 张待核验" in result.content and "没能加载" not in result.content
 
 
 @pytest.mark.parametrize(
@@ -338,9 +363,10 @@ async def test_max_images_counts_every_candidate(site, maximum, expected):
         paths[f"/i{n}"] = web.Response(body=picture(number=n))
     result = await read(maximum=maximum)
     assert len(result.material.images) == expected and len(calls) == 1 + expected
-    assert "找到 22 张" in result.content and f"附上 {expected} 张" in result.content
+    outcome = f"取得 {expected} 张待核验" if expected else "随资料附上 0 张"
+    assert "找到 22 张" in result.content and outcome in result.content
     assert f"超出上限没取 {22 - expected} 张" in result.content
-    assert "有 0 张图没能加载" in result.content
+    assert "没能加载" not in result.content
 
 
 async def test_failed_downloads_leave_text_and_other_images(site):
@@ -435,3 +461,15 @@ async def test_video_preview_hint(site, key, value, video):
     assert result.status == "ok"
     assert result.content.count("这个网页里有视频") == int(video)
     assert "core_watch_video" not in result.content
+
+
+async def test_direct_image_reuses_page_body_and_honors_disable(site):
+    paths, requests, _, read = site
+    raw = picture("PNG")
+    for maximum in (0, 1):
+        paths["/post"] = web.Response(body=raw, content_type="application/octet-stream")
+        result = await read(maximum=maximum)
+        assert result.status == "ok" and len(result.material.images) == maximum
+        assert result.material.url == "http://fictional.example/post"
+    assert [path for path, _ in requests] == ["/post", "/post"]
+    assert all(opts["max_bytes"] == 3 * 1024 * 1024 for _, opts in requests)

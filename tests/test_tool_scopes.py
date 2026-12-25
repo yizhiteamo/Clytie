@@ -54,10 +54,12 @@ def test_tool_scope_table(kind, role, actor, scope, allowed):
 def test_invalid_tool_scope_configuration(tmp_path, scope):
     home, root, instance, companion = make_home(tmp_path)
     companion["tool_scopes"] = scope
+    companion["web_image_sharing"] = {"scope": scope.get("draw_image") if scope else scope}
     write_yaml(home / "companions/companion_a/companion.yaml", companion)
     report = load_home(home, repo_root=root)
     assert not report.valid
     assert any("tool_scopes" in error.pointer for error in report.errors)
+    assert any("web_image_sharing" in error.pointer for error in report.errors)
 
 
 async def test_excluded_tool_is_denied_even_if_model_calls_its_visible_definition(

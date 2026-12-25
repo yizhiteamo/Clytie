@@ -609,3 +609,108 @@ async def test_b21_both_backups_once_in_order(runtime):
         dict(backend="model", code="invalid_response"),
         dict(backend="model:2", code="cooling"),
     ]
+
+
+async def test_fallback_cannot_select_using_failed_backends_read(runtime, monkeypatch):
+    from clytie.agent.policy import text_parts
+
+    from .test_agent_materials import ARTICLE, context_text, tool_round
+    from .test_web_image_context import start_web_reader
+
+    agent, channel, primary = runtime
+    picture = await start_web_reader(agent, monkeypatch)
+    agent.config["web_image_sharing"] = {"sources": [{"plugin": "web-tools", "tool": "read_url"}]}
+    agent.features = agent.features.model_copy(update={"supports_images": True})
+    observed = []
+
+    async def interrupted(request, token):
+        ref = next(p.asset for m in request.messages for p in m.parts if p.type == "image")
+        observed.append(
+            await agent.host.asset_store.bind(agent.cid, "fake-model").read(ref.asset_id)
+        )
+        raise PluginUnavailable("unavailable")
+
+    primary.turns.extend([tool_round("read_url", {"url": ARTICLE["url"]}), interrupted])
+    spare = ScriptModel(
+        tool_round("core_share_web_images", {"numbers": [1]}),
+        {"finish": "stop", "text": "text only"},
+    )
+    spare.features = lambda: agent.features
+    install(agent, spare)
+    await agent.receive(event(agent))
+    await agent.drain()
+    assert observed == [picture] and len(spare.requests) == 2
+    assert "还未读到" in context_text(spare.requests[-1])
+    assert [text_parts(m.parts) for m in channel.sent] == ["text only"]
+    assert not any(row.get("web_images") for row in agent.ledger.rows("intent"))
+
+
+@pytest.mark.parametrize(
+    ("reason", "embedded"),
+    [
+        ("explicit_refusal", False),
+        ("explicit_refusal", True),
+        ("incomplete_response", False),
+        ("transient", False),
+    ],
+)
+async def test_web_selection_and_source_after_fallback(runtime, monkeypatch, reason, embedded):
+    from clytie.agent.policy import text_parts
+
+    from .test_agent_materials import ARTICLE, context_text, tool_round
+    from .test_web_image_context import start_web_reader
+
+    agent, channel, primary = runtime
+    picture = await start_web_reader(agent, monkeypatch)
+    agent.config["web_image_sharing"] = {"sources": [{"plugin": "web-tools", "tool": "read_url"}]}
+    agent.features = agent.features.model_copy(update={"supports_images": True})
+    url = "https://cdn.example/fixture.png"
+    share = tool_round("core_share_web_images", {"numbers": [1]})
+    refused = reason == "explicit_refusal"
+
+    async def choose(request, token):
+        ref = next(p.asset for m in request.messages for p in m.parts if p.type == "image")
+        assert (
+            await agent.host.asset_store.bind(agent.cid, "fake-model").read(ref.asset_id) == picture
+        )
+        return ModelTurn(usage={}, **share)
+
+    code = "transient" if reason == "transient" else "incomplete_response"
+    primary.turns.extend(
+        [
+            tool_round("read_url", {"url": ARTICLE["url"] if embedded else url}),
+            choose,
+            {"finish": "error", "error": {"code": code, "message": reason}},
+        ]
+    )
+    spare = ScriptModel({"finish": "stop", "text": f"explanation {url}?token=fake"})
+    if refused:
+        spare.turns.appendleft(share)
+    spare.features = lambda: agent.features
+    install(agent, spare)
+    await agent.receive(event(agent))
+    await agent.drain()
+    assert "已选择" in context_text(primary.requests[-1])
+    sent = " ".join(text_parts(m.parts) for m in channel.sent)
+    assert "explanation" in sent and "fake" not in sent
+    photos = sum(p.type == "image" for m in channel.sent for p in m.parts)
+    assert (url in sent, photos) == (not refused, int(not refused))
+    if embedded:
+        assert url not in repr(agent.ledger.rows("invocation"))
+    assert {
+        a["receipt"]["intent_id"]
+        for a in agent.ledger.rows("attempt")
+        if a["receipt"]["status"] == "sent"
+    } == {m.intent_id for m in channel.sent}
+    if refused:
+        assert not any(i.get("web_images") for i in agent.ledger.rows("intent"))
+        primary.turns.extend(
+            [
+                tool_round("core_view_image", {"numbers": [1]}),
+                choose,
+                {"finish": "stop", "text": ""},
+            ]
+        )
+        await agent.receive(event(agent))
+        await agent.drain()
+        assert any(p.type == "image" for p in channel.sent[-1].parts)

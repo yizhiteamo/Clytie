@@ -42,7 +42,24 @@ def media_type(data):
     return None
 
 
-async def download_images(ctx, urls, read_deadline):
+async def save_image(ctx, data, skips):
+    from clytie.sdk.context import ServiceUnavailable
+
+    mime = media_type(data)
+    if mime:
+        try:
+            return await ctx.asset_writer.put(data, mime, "web-tools")
+        except ServiceUnavailable as exc:
+            if exc.args == ("web_cache_full",):
+                skips.append("缓存空间不足")
+            elif exc.args == ("web_image_too_large",):
+                skips.append("超过单图上限")
+            else:
+                raise
+    return None
+
+
+async def download_images(ctx, urls, read_deadline, skips):
     if not urls:
         return []
     started = ctx.clock.monotonic()
@@ -70,10 +87,7 @@ async def download_images(ctx, urls, read_deadline):
                 return None
             if not 200 <= response.status < 300:
                 return None
-            mime = media_type(response.body)
-            if mime:
-                return await ctx.asset_writer.put(response.body, mime, "web-tools")
-            return None
+            return await save_image(ctx, response.body, skips)
 
     tasks = [asyncio.create_task(download(url)) for url in urls]
     downloads = asyncio.gather(*tasks)

@@ -164,21 +164,28 @@ async def test_responses_text_usage_and_fixed_fields(create):
 
 
 @pytest.mark.parametrize(
-    "data,code",
+    "data,code,refused",
     [
-        (output(text_item(), status="incomplete"), "incomplete_response"),
+        (output(text_item(), status="incomplete"), "incomplete_response", False),
         (
             output({"type": "message", "content": [{"type": "refusal", "refusal": OPAQUE}]}),
             "incomplete_response",
+            True,
         ),
-        (output(call_item(arguments="[]")), "invalid_response"),
-        (output(call_item(arguments="broken")), "invalid_response"),
+        (
+            output({"type": "refusal", "refusal": OPAQUE}, status="incomplete"),
+            "incomplete_response",
+            True,
+        ),
+        (output(call_item(arguments="[]")), "invalid_response", False),
+        (output(call_item(arguments="broken")), "invalid_response", False),
     ],
 )
-async def test_invalid_or_incomplete_never_success(create, data, code):
+async def test_invalid_or_incomplete_never_success(create, data, code, refused):
     ctx, model = create(data)
     turn = await model.generate(sample_request(ctx.clock), CancelToken())
     assert turn.finish == "error" and turn.error.code == code
+    assert turn.error.message == ("explicit_refusal" if refused else code)
     assert OPAQUE not in repr(ctx.log.entries) + turn.model_dump_json()
 
 

@@ -23,6 +23,16 @@ class ToolAssetWrites:
     cid: str
     pid: str
     refs: dict[str, AssetRef] | None
+    cache: object = None
+
+
+def current_cache(cid, pid):
+    writes = _frame.get()[2]
+    if writes and (writes.cid, writes.pid) == (cid, pid) and writes.cache:
+        if writes.refs is None:
+            raise PermissionError("tool_finished")
+        return writes.cache
+    return None
 
 
 def current_writes(cid, pid):
@@ -48,10 +58,14 @@ class Frame:
     assets: dict[str, GrantedAsset] = field(default_factory=dict)
     active: bool = True
     tool_registration: object | None = None
+    downloads: dict[asyncio.Task, tuple[bytes, str]] = field(default_factory=dict, repr=False)
+    image_urls: dict[str, str] = field(default_factory=dict, repr=False)
 
     def close(self):
         self.active = False
         self.assets.clear()
+        self.downloads.clear()
+        self.image_urls.clear()
 
     def check(self):
         self.call.cancel.raise_if_cancelled()
@@ -188,6 +202,10 @@ async def dispatch(
             runtime.manifest, "0.31"
         ):
             writes = ToolAssetWrites(cid, pid, receipts)
+            if "network.public" in runtime.granted_permissions and registration.declaration.get(
+                "light"
+            ):
+                writes.cache = host.asset_store.web_cache
         if method == "prepare":
             with bind(image_frame, preparing=True, writes=writes):
                 plan = await invoke(args, method, scene, conversation_id)

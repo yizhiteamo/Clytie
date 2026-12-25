@@ -51,6 +51,7 @@
 - `output` 中 `message` 项的 `output_text` 拼接为回复文字；`function_call` 项转换为 `ToolCall`，`arguments` 必须是 JSON 对象。
 - 有工具调用时 `finish` 为 `tool_calls`，否则为 `stop`。
 - `status` 不是 `completed`（例如 `incomplete`），或者出现拒绝内容（`refusal`）时，返回 `incomplete_response`，不冒充完整成功。
+- 仅当后端原生提供明确的结构化拒绝信号（openai-api 的 Chat Completions refusal 字段或 Responses refusal 项）时，保留错误码 incomplete_response，并将 ErrorInfo.message 设为固定标记 explicit_refusal，不传递拒绝原文。没有此类信号的后端（如 cli-model）保持原行为，不根据自然语言推断拒绝。
 - 用量：`usage.input_tokens`、`usage.output_tokens` 映射到 `TokenUsage`；缺失时保持未知，不填 0（agent-spec §11.1）。
 - 缓存命中（SDK 0.17）：`usage.input_tokens_details.cached_tokens` 映射到 `cached_input_tokens`；Chat Completions 模式取 `usage.prompt_tokens_details.cached_tokens`。缺失或不是非负整数时为未知，不填 0。
 - 错误状态码的分类、PR #108 的诊断字段（`code`、`type`、`param`）与 Chat Completions 模式相同；仍然不记录 `error.message`。

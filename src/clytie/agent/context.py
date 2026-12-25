@@ -186,6 +186,27 @@ class LedgerSnapshot:
         return self.tables[table]
 
     @cached_property
+    def delivered_images(self):
+        # Positions belong to confirmed receipts within one reply, even if the
+        # corresponding files are no longer available.
+        counts = defaultdict(int)
+        markers = {}
+        positions = {}
+        for row in self.rows("intent"):
+            if not row.get("web_images") or row["kind"] == "feed" or row["status"] != "sent":
+                continue
+            receipt = self.latest_attempts.get(row["intent_id"], {}).get("receipt") or {}
+            if receipt.get("status") != "sent" or receipt.get("intent_id") != row["intent_id"]:
+                continue
+            lines = []
+            for source in row["web_images"]:
+                counts[row["trace_id"]] += 1
+                positions[source["invocation_id"], source["offset"]] = counts[row["trace_id"]]
+                lines.append(f"已送达第{counts[row['trace_id']]}张，出处 {source['url']}")
+            markers[row["intent_id"]] = "（" + "，".join(lines) + "）"
+        return markers, positions
+
+    @cached_property
     def latest_attempts(self):
         latest = {}
         for attempt in self.rows("attempt"):
@@ -424,9 +445,18 @@ class Context:
                 row["channel_id"] == ref.channel_id
                 and row["conversation_id"] == ref.conversation_id
                 and self.visible(record, conversation)
+                and (
+                    not row.get("web_images")
+                    or (
+                        row["channel_id"] == conversation.channel_id
+                        and row["conversation_id"] == conversation.conversation_id
+                    )
+                )
             ):
                 parts = [PART.validate_python(p) for p in row.get("parts") or []]
-                marker = share_marker(record, row)
+                marker = share_marker(record, row) + ledger.delivered_images[0].get(
+                    row["intent_id"], ""
+                )
                 if image_info:
                     offsets, media, prefix = image_info
                     body, extra = self.render_with_images(
@@ -475,6 +505,7 @@ class Context:
             if (
                 (keys is not None and row["intent_id"] not in keys)
                 or row["conversation_id"] != conversation.conversation_id
+                or (row.get("web_images") and row["channel_id"] != conversation.channel_id)
                 or row["status"] not in {"sent", "unknown"}
                 or row["status_reaction"]
             ):
@@ -499,7 +530,7 @@ class Context:
                 None,
                 datetime.fromisoformat(history_time(delivered) if delivered else created),
                 False,
-                share_marker(record, row),
+                share_marker(record, row) + ledger.delivered_images[0].get(row["intent_id"], ""),
             )
 
     def _read_history_tables(self, conversation, messages, quotes=()):

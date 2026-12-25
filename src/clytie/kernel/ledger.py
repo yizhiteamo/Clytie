@@ -929,6 +929,12 @@ class Ledger:
                 material_first_frames=list(first_frames),
                 finished_at=self.now(),
             )
+            if isinstance(result, HostedToolResult) and result.cached and result.material:
+                from clytie.assets.web_cache import encode as cache_ref
+
+                inv["web_images"] = [cache_ref(ref) for ref in result.material.images]
+                inv["web_shareable"] = result.shareable
+                inv["result"]["material"]["images"] = []
             self.put("invocation", invocation_id, inv)
         return True
 
@@ -943,6 +949,10 @@ class Ledger:
             if reaction is not None and intent.kind != "react":
                 raise ValueError("status reaction must be react")
             data = dump(intent)
+            if getattr(intent, "web_images", None):
+                data["web_images"] = list(intent.web_images)
+                for source in intent.web_images:
+                    data["parts"][source["part_index"]]["asset"] = None
             if intent.kind == "feed":
                 data["feed_image_count"] = sum(p.type == "image" for p in intent.parts)
             data.update(
@@ -1219,6 +1229,7 @@ class Ledger:
                 dirty = False
                 if expired(intent["created_at"]) and intent["parts"] is not None:
                     intent["parts"] = None
+                    intent.pop("web_images", None)
                     self.invalidate_visibility(intent.get("conversation_id"))
                     dirty = True
                 if (
@@ -1240,6 +1251,8 @@ class Ledger:
                 if expired(inv["finished_at"]) and inv["result"] is not None:
                     inv["result"], dirty = None, True
                     inv["material_first_frames"] = []
+                    inv.pop("web_images", None)
+                    inv.pop("web_shareable", None)
                     if inv["error"]:
                         inv["error"]["message"] = None
                 if dirty:

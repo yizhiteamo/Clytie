@@ -112,9 +112,13 @@ async def test_registered_member_web_tools_scope_and_persisted_budget(
     monkeypatch.setattr(HttpBackend, "request", fake_get)
     config = {"enabled": True, "config": {"model": "fictional", "credential": "offline"}}
     tools = ["read_url", "search_web"]
+    page = "https://fictional.example/find?q=moon&lang=zh"
+    answer = {"finish": "stop", "text": page}
     agent, channel, model = await make_agent(
         tmp_path,
-        tool_round("read_url", {"url": "https://fictional.example/"}),
+        tool_round("read_url", {"url": page}),
+        answer,
+        answer,
         changes={
             "plugins": {"web-tools": config},
             "permissions": {"member": tools},
@@ -140,6 +144,7 @@ async def test_registered_member_web_tools_scope_and_persisted_budget(
             await agent.receive(event(agent, role="member", scene="public_group", mention=True))
             await agent.drain()
             assert len(calls) == 1 and text in context_text(model.requests[-1])
+            assert [text_parts(i.parts) for i in channel.sent] == [page, page]
             assert agent.memory.store.all_records() == []
     finally:
         await finish(agent)

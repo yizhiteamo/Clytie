@@ -59,9 +59,14 @@ async def run(name, args, *replies, local_tz=timezone.utc, effort=None):
     if effort is not None:
         ctx.config["reasoning_effort"] = effort
     await plugin.start(ctx)
-    tool = plugin.create_read() if name == "read_url" else plugin.create_search()
+    tool = {
+        "read_url": plugin.create_read,
+        "search_web": plugin.create_search,
+        "find_web_images": plugin.create_find,
+    }[name]()
     inv = sample_invocation()
     plan = await tool.prepare(ToolCall(tool=name, call_id="call", arguments=args), inv)
+    assert plan.heavy is (name == "find_web_images")
     result = await tool.execute(plan, inv, CancelToken())
     return result, http.requests
 
@@ -202,7 +207,12 @@ def test_search_description_and_effort_config():
 @pytest.mark.parametrize("effort", [None, "low"])
 async def test_search_responses_body_with_optional_effort(effort):
     result, calls = await run(
-        "search_web", {"query": "fictional"}, citations(), response(), response(), effort=effort
+        "find_web_images" if effort else "search_web",
+        {"query": "fictional"},
+        citations(),
+        response(),
+        response(),
+        effort=effort,
     )
     assert result.status == "ok"
     expected = {

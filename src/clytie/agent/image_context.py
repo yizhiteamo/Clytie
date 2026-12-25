@@ -2,6 +2,7 @@
 
 import re
 from dataclasses import dataclass
+from uuid import uuid4
 
 from clytie.sdk.types import AssetRef, ChatMessage, ImagePart, TextPart, ToolSpec
 
@@ -33,19 +34,23 @@ class Slot:
     outgoing: bool
     web_host: str | None = None
     product: bool = False
+    cache: AssetRef | None = None
 
 
-def web_slots(invocation_id, host, assets, first_frames):
+def web_slots(invocation_id, host, assets, first_frames, *, cached=False):
     return [
         Slot(
             (invocation_id, i),
             "",
             2,
             "ok",
-            asset,
+            asset.model_copy(update={"asset_id": uuid4().hex + uuid4().hex, "origin": "web_cache"})
+            if cached
+            else asset,
             i < len(first_frames) and first_frames[i],
             False,
             host,
+            cache=asset if cached else None,
         )
         for i, asset in enumerate(assets)
     ]
@@ -85,6 +90,9 @@ class ImageContext:
         self.numbers = {}
         self.slots = {}
         self.attached = set()
+        self.seen = set()
+        self.selection = []
+        self.refused = False
         self.picked = []
         self.next_picks = []
         self.web_reads = {}

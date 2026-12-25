@@ -327,12 +327,23 @@ async def test_image_reads_authorized_asset_and_never_fetches_raw_ref(setup):
                 }
             ]
         },
+        {
+            "choices": [
+                {"message": {"content": None, "refusal": "declined"}, "finish_reason": "stop"}
+            ]
+        },
     ],
 )
 async def test_malformed_or_incomplete_result_is_not_success(setup, data):
     ctx, model = setup(response(data=data))
     result = await model.generate(sample_request(ctx.clock), CancelToken())
     assert result.finish == "error" and not result.tool_calls
+    if (data.get("choices") or [{}])[0].get("message", {}).get("refusal"):
+        assert result.error.code == "incomplete_response"
+        assert result.error.message == "explicit_refusal"
+        assert "declined" not in repr(ctx.log.entries) + result.model_dump_json()
+    else:
+        assert result.error.message != "explicit_refusal"
 
 
 async def test_unavailable_credential_does_not_send(setup):
