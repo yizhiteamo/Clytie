@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -39,6 +41,7 @@ def run_history(
     denylist="private-example-token\n",
 ):
     original_read = Path.read_text
+    original_is_file = Path.is_file
 
     def read_text(file, **kwargs):
         if file.name == "private-denylist.txt":
@@ -47,6 +50,13 @@ def run_history(
         return original_read(file, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(
+        Path, "is_file", lambda path: path.name == "private-denylist.txt" or original_is_file(path)
+    )
+    monkeypatch.setattr(os, "environ", {"CLYTIE_HOME": "fixture"})
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 1, b"", b"")
+    )
     calls = []
     entry = f"{mode} {kind} {BLOB_ID}\t".encode() + path + b"\0"
 
@@ -156,6 +166,7 @@ def test_valid_history_is_scanned_once_per_blob_path_pair(monkeypatch, capsys):
     assert code == 0
     assert "2 commits, 1 unique blob/path pairs" in output
     assert "file policies" in output
+    assert "public and private" in output
     assert calls.count(("cat-file", "blob", BLOB_ID)) == 1
 
 

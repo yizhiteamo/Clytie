@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import shlex
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,9 +13,8 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-CONFIG = yaml.safe_load(
-    (Path(__file__).resolve().parents[1] / ".pre-commit-config.yaml").read_text(encoding="utf-8")
-)
+ROOT = Path(__file__).resolve().parents[1]
+CONFIG = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"))
 PROGRAM = shlex.split(CONFIG["repos"][0]["hooks"][0]["entry"])[2]
 
 
@@ -46,6 +48,10 @@ def run_scan(
     )
     argv = ["scan"]
     if private:
+        monkeypatch.setattr(os, "environ", {"CLYTIE_HOME": "fixture"})
+        monkeypatch.setattr(
+            subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 1, b"", b"")
+        )
         argv.append("--private")
     if message:
         argv.append("--message")
@@ -69,6 +75,176 @@ def test_private_match_is_rejected_without_echo(monkeypatch, capsys, message):
     assert code == 1
     assert "private-content" in output
     assert marker not in output.lower()
+
+
+@pytest.fixture
+def isolated_git(short_tmp_path, monkeypatch):
+    # Do not unset variables in the worker. Windows can lose empty values on restoration.
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("GIT_", "CLYTIE_", "PRE_COMMIT_")) and key != "SKIP"
+    }
+    monkeypatch.setattr(os, "environ", env)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("PRE_COMMIT_HOME", str(short_tmp_path / "hooks"))
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
+    repo = short_tmp_path / "main repo"
+    repo.mkdir()
+    monkeypatch.chdir(repo)
+    git("init")
+    git("config", "user.name", "fixture")
+    git("config", "user.email", "owner@example.invalid")
+    return repo
+
+
+def git(*args, success=True):
+    result = subprocess.run(
+        ["git", *args], env=os.environ, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60
+    )
+    assert (result.returncode == 0) == success, result.stdout
+    return result.stdout
+
+
+def test_contributor_commit_keeps_public_checks(isolated_git):
+    shutil.copy(ROOT / ".pre-commit-config.yaml", isolated_git)
+    subprocess.run(
+        [sys.executable, "-m", "pre_commit", "install"], env=os.environ, check=True, timeout=30
+    )
+    marker = "person" + "@" + "mail" + ".org"
+    file = isolated_git / "fixture.txt"
+    file.write_text(marker)
+    git("add", ".")
+    assert b"possible-personal-email" in git("commit", "-m", "safe", success=False)
+    file.write_text("safe")
+    git("add", ".")
+    assert b"possible-personal-email" in git("commit", "-m", marker, success=False)
+    assert git("commit", "-m", "safe").count(b"private-scan-skipped") == 2
+
+
+def test_history_uses_script_repository_from_another_directory(isolated_git):
+    repo = isolated_git
+    shutil.copy(ROOT / ".pre-commit-config.yaml", repo)
+    scripts = repo / "scripts"
+    scripts.mkdir()
+    script = shutil.copy(ROOT / "scripts/audit_history.py", scripts)
+    caller = repo.parent / "elsewhere" / "caller"
+    caller.mkdir(parents=True)
+    git("init", str(caller))
+    (caller.parent / "Clytie-home").mkdir()
+
+    def audit(success):
+        result = subprocess.run(
+            [sys.executable, script],
+            cwd=caller,
+            env={**os.environ, "GIT_DIR": str(caller / ".git")},
+            capture_output=True,
+            timeout=30,
+        )
+        assert not result.stderr
+        assert (result.returncode == 0) == success, result.stdout
+        return result.stdout
+
+    git("commit", "--allow-empty", "-m", "fictional-marker")
+    output = audit(True)
+    assert b"public only" in output and b"1 commits" in output
+    home = repo.parent / "Clytie-home"
+    home.mkdir()
+    (home / "private-denylist.txt").write_text("fictional-marker")
+    output = audit(False)
+    assert b"private-content" in output and b"fictional-marker" not in output
+    home.rename(repo.parent / "inactive")
+    git("commit", "--allow-empty", "-m", "person" + "@" + "mail" + ".org")
+    assert b"possible-personal-email" in audit(False)
+    git("config", "clytie.requirePrivateScan", "true")
+    output = audit(False)
+    assert b"private-scan-unavailable" in output and b"possible-personal-email" in output
+
+
+def scan_private(monkeypatch, capsys, expected):
+    monkeypatch.setattr(sys, "argv", ["scan", "--private", "fixture.txt"])
+    with pytest.raises(SystemExit) as result:
+        exec(compile(PROGRAM, "safety-hook", "exec"), {"git_env": os.environ})
+    captured = capsys.readouterr()
+    assert not captured.err
+    assert result.value.code == (expected not in {"executed", "skipped"}), captured.out
+    assert expected in captured.out
+    assert str(Path.cwd().parent) not in captured.out
+    assert "fictional-marker" not in captured.out
+
+
+def test_worktree_and_clone_detection(isolated_git, monkeypatch, capsys):
+    repo = isolated_git
+    (repo / "fixture.txt").write_text("fictional-marker")
+    git("add", ".")
+    git("commit", "-m", "fixture")
+    linked = repo.parent / "other" / "linked"
+    clone = repo.parent / "independent" / "clone"
+    git("worktree", "add", "--detach", str(linked))
+    git("config", "--local", "clytie.requirePrivateScan", "true")
+    git("clone", "--local", str(repo), str(clone))
+    monkeypatch.setenv("CLYTIE_REQUIRE_PRIVATE_SCAN", "OFF")
+    monkeypatch.chdir(linked)
+    scan_private(monkeypatch, capsys, "private-scan-unavailable")
+    monkeypatch.chdir(clone)
+    scan_private(monkeypatch, capsys, "skipped")
+    monkeypatch.chdir(linked)
+    git("config", "--local", "clytie.requirePrivateScan", "false")
+    main_home = repo.parent / "Clytie-home"
+    main_home.mkdir()
+    (main_home / "private-denylist.txt").write_text("fictional-marker")
+    scan_private(monkeypatch, capsys, "private-content")
+    local_home = linked.parent / "Clytie-home"
+    local_home.mkdir()
+    (local_home / "private-denylist.txt").write_text("other")
+    scan_private(monkeypatch, capsys, "CLYTIE_HOME")
+    monkeypatch.setenv("CLYTIE_HOME", str(local_home))
+    scan_private(monkeypatch, capsys, "executed")
+
+
+def test_private_switches_and_invalid_sources(isolated_git, monkeypatch, capsys):
+    (isolated_git / "fixture.txt").write_text("safe")
+    git("config", "--local", "clytie.requirePrivateScan", "false")
+    for value in ("YeS", "", "fictional-marker"):
+        monkeypatch.setenv("CLYTIE_REQUIRE_PRIVATE_SCAN", value)
+        scan_private(monkeypatch, capsys, "private-scan-unavailable")
+    monkeypatch.delenv("CLYTIE_REQUIRE_PRIVATE_SCAN")
+    home = isolated_git.parent / "Clytie-home"
+    home.mkdir()
+    terms = home / "private-denylist.txt"
+    terms.write_bytes(b"\xff")
+    scan_private(monkeypatch, capsys, "private-scan-unavailable")
+    terms.write_text("other")
+    monkeypatch.setenv("CLYTIE_REQUIRE_PRIVATE_SCAN", "YeS")
+    scan_private(monkeypatch, capsys, "executed")
+    monkeypatch.delenv("CLYTIE_REQUIRE_PRIVATE_SCAN")
+    for value in (" ", "missing"):
+        monkeypatch.setenv("CLYTIE_HOME", value)
+        scan_private(monkeypatch, capsys, "private-scan-unavailable")
+    monkeypatch.delenv("CLYTIE_HOME")
+    git("config", "--local", "clytie.requirePrivateScan", "fictional-marker")
+    scan_private(monkeypatch, capsys, "private-scan-unavailable")
+
+
+def test_git_errors_cannot_mean_unset(tmp_path, monkeypatch, capsys):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(os, "environ", {})
+    for code, out, err in [(1, b"", b"warning"), (2, b"", b""), (0, b"true\0off\0", b"")]:
+        monkeypatch.setattr(
+            subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, code, out, err)
+        )
+        scan_private(monkeypatch, capsys, "private-scan-unavailable")
+
+    def incomplete(args, **kwargs):
+        if args[1] == "config":
+            return subprocess.CompletedProcess(args, 1, b"", b"")
+        return subprocess.CompletedProcess(args, 0, f"worktree {repo}\0HEAD \0".encode(), b"")
+
+    monkeypatch.setattr(subprocess, "run", incomplete)
+    scan_private(monkeypatch, capsys, "private-scan-unavailable")
 
 
 @pytest.mark.parametrize(

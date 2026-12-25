@@ -22,6 +22,7 @@ repos:
           import os
           import pathlib
           import re
+          import subprocess
           import sys
           import unicodedata
 
@@ -30,7 +31,6 @@ repos:
           parser.add_argument("--message", action="store_true")
           parser.add_argument("files", nargs="*")
           args = parser.parse_args()
-          root = pathlib.Path.cwd()
           failures = []
 
           def report(category, filename, line=1):
@@ -39,19 +39,58 @@ repos:
           def normalized(value):
               return unicodedata.normalize("NFKC", value).casefold()
 
-          denylist = []
-          if args.private:
+          def switch(value):
+              if value is None or value.lower() in {"0", "false", "no", "off"}:
+                  return False
+              if value.lower() in {"1", "true", "yes", "on"}:
+                  return True
+              raise ValueError
+
+          def query(root, *command):
+              result = subprocess.run(["git", *command], cwd=root, capture_output=True,
+                                      env=globals().get("git_env"))
+              if result.stderr:
+                  raise ValueError
+              if command[0] == "config" and result.returncode == 1 and not result.stdout:
+                  return None
+              if result.returncode or not result.stdout.endswith(b"\0"):
+                  raise ValueError
+              return result.stdout[:-1].decode("utf-8")
+
+          def private_home(root):
+              required = switch(os.environ.get("CLYTIE_REQUIRE_PRIVATE_SCAN"))
+              local = query(root, "config", "--local", "--includes", "--null",
+                            "--get-all", "clytie.requirePrivateScan")
+              required = switch(local) or required
               configured = os.environ.get("CLYTIE_HOME")
-              home = pathlib.Path(configured).expanduser() if configured else root.parent / "Clytie-home"
-              try:
-                  raw_list = (home / "private-denylist.txt").read_text(encoding="utf-8-sig")
-                  denylist = [normalized(line.strip()) for line in raw_list.splitlines()
-                              if line.strip() and not line.lstrip().startswith("#")]
-                  if not denylist:
-                      raise ValueError("empty denylist")
-              except (OSError, UnicodeError, ValueError):
-                  print("private-scan-unavailable: configure CLYTIE_HOME or sibling Clytie-home and provide a nonempty UTF-8 private-denylist.txt; commit refused")
-                  sys.exit(1)
+              if configured is not None:
+                  if not configured.strip():
+                      raise ValueError
+                  return root / pathlib.Path(configured).expanduser()
+
+              trees = query(root, "worktree", "list", "--porcelain", "-z")
+              first, _, rest = trees.partition("\0")
+              if not first.startswith("worktree ") or not trees.endswith("\0"):
+                  raise ValueError
+              if not re.match(r"HEAD (?:[0-9a-f]{40}|[0-9a-f]{64})\0", rest):
+                  raise ValueError
+              main = pathlib.Path(first.removeprefix("worktree "))
+              if not main.is_absolute() or not main.is_dir():
+                  raise ValueError
+              home = None
+              for parent in dict.fromkeys((main.parent, root.parent)):
+                  candidate = parent / "Clytie-home"
+                  try:
+                      candidate.lstat()
+                  except FileNotFoundError:
+                      continue
+                  if home is not None and not home.samefile(candidate):
+                      print("Multiple instance directories: set CLYTIE_HOME explicitly")
+                      raise ValueError
+                  home = candidate
+              if required and home is None:
+                  raise ValueError
+              return home
 
           forbidden_extensions = {
               ".db", ".db3", ".db-wal", ".db-shm", ".db-journal", ".sqlite", ".sqlite3", ".mdb", ".accdb",
@@ -184,6 +223,26 @@ repos:
                       categories.add("possible-account-number")
               return categories
 
+          denylist = []
+          if args.private:
+              try:
+                  home = private_home(globals().get("repo_root") or pathlib.Path.cwd())
+                  if home is None:
+                      print("private-scan-skipped: no instance or requirement detected")
+                      args.files = []
+                  else:
+                      source = home / "private-denylist.txt"
+                      if not source.is_file():
+                          raise ValueError
+                      raw_list = source.read_text(encoding="utf-8-sig")
+                      denylist = [normalized(line.strip()) for line in raw_list.splitlines()
+                                  if line.strip() and not line.lstrip().startswith("#")]
+                      if not denylist:
+                          raise ValueError
+              except (OSError, RuntimeError, ValueError):
+                  print("private-scan-unavailable: check Git settings, instance and nonempty UTF-8 denylist")
+                  sys.exit(1)
+
           for supplied in args.files:
               path = pathlib.Path(supplied)
               display = path.as_posix()
@@ -222,10 +281,13 @@ repos:
 
           for category, filename, line_number in sorted(set(failures)):
               print(f"{filename}:{line_number}: {category}")
+          if denylist:
+              print("private-scan-executed" if args.files else "private-scan-enabled: denylist loaded")
           sys.exit(bool(failures))
           '
       - id: check-private-files
-        name: private denylist safety (required locally)
+        name: private denylist safety
+        verbose: true
         language: system
         stages: [pre-commit]
         types: []
@@ -243,7 +305,8 @@ repos:
         entry: *safety_scan
         args: [--message]
       - id: check-private-commit-message
-        name: private commit message safety (required locally)
+        name: private commit message safety
+        verbose: true
         language: system
         stages: [commit-msg]
         types: []

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shlex
 import subprocess
 import sys
@@ -15,29 +16,34 @@ REGULAR_FILE_MODES = {format(0o100_644, "o"), format(0o100_755, "o")}
 GITHUB_WEB_COMMITTER = ("GitHub", "@".join(("noreply", "github.com")))
 
 
+def git_environment() -> dict[str, str]:
+    # A caller in another checkout can export repository paths that override cwd.
+    paths = {"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY"}
+    return {key: value for key, value in os.environ.items() if key not in paths}
+
+
 def git(*args: str) -> bytes:
     return subprocess.run(
-        ["git", *args], cwd=ROOT, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        ["git", *args], cwd=ROOT, env=git_environment(), check=True, capture_output=True
     ).stdout
 
 
 def main() -> int:
     config = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"))
     program = shlex.split(config["repos"][0]["hooks"][0]["entry"])[2]
-    namespace: dict = {}
+    namespace: dict = {"repo_root": ROOT, "git_env": git_environment()}
     with patch.object(sys, "argv", ["scan", "--private"]):
         try:
             exec(compile(program, "repository-safety", "exec"), namespace)
         except SystemExit as result:
-            if result.code:
-                return 1
+            # Keep running the public history checks even if the private list is unavailable.
+            failures = int(bool(result.code))
     terms = namespace["denylist"]
     normalize = namespace["normalized"]
     public = namespace["public_categories"]
     file_categories = namespace["file_categories"]
     commits = git("rev-list", "--all").decode().splitlines()
     seen = set()
-    failures = 0
 
     def scan(
         text: str, label: str, *, lock: bool = False, official_committer: bool = False
@@ -111,7 +117,10 @@ def main() -> int:
                 continue
             scan(content, label, lock=path == "uv.lock")
     if not failures:
-        print(f"History scan passed: {len(commits)} commits, {len(seen)} unique blob/path pairs")
+        scope = "public and private" if terms else "public only"
+        print(
+            f"History scan passed ({scope}): {len(commits)} commits, {len(seen)} unique blob/path pairs"
+        )
         print(
             "Checked file policies, contents, paths, author/committer identities and commit messages"
         )

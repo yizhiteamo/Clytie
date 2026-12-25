@@ -25,7 +25,7 @@ python -m pip install uv==0.9.5
 uv sync --locked
 uv run --no-sync python -m clytie status --home examples/home
 uv run --no-sync python -m clytie status --home examples/home --json
-uv run --no-sync pytest
+uv run --no-sync pytest -n auto --dist loadgroup
 uv run --no-sync ruff check .
 uv run --no-sync ruff format --check .
 uv run --no-sync python scripts/check_architecture.py
@@ -80,7 +80,11 @@ uv run --no-sync pre-commit run --all-files
 uv run --no-sync python scripts/audit_history.py
 ```
 
-安装依赖需要网络；扫描本身离线运行。首次提交前必须准备实例目录中的 `private-denylist.txt`，每行一个禁止外传的真实值；名单不能进入公开仓库。名单缺失或为空时，本机检查失败。提交钩子同时检查文件和提交说明，报错不回显命中的私有值。
+安装依赖需要网络，扫描本身离线运行。文件、提交说明和历史始终执行通用扫描。无实例且未启用强制私有扫描时，检查会提示跳过私有名单，无需准备空目录或示例名单。
+
+维护者须启用私有扫描，可在当前仓库运行 `git config --local clytie.requirePrivateScan true`，也可设置 `CLYTIE_REQUIRE_PRIVATE_SCAN=1`。设置了 `CLYTIE_HOME` 或检测到默认实例目录时也会强制执行。多个工作树共用仓库开关，独立克隆需单独配置。
+
+需要私有扫描时，在实例目录准备 UTF-8 的 `private-denylist.txt`，每行一个禁止外传的值。名单不得入库。若主工作树和当前工作树同级各有一个不同的 `Clytie-home/`，请用 `CLYTIE_HOME` 明确指定实例目录。无法确定扫描条件或所需名单不可用时检查失败。
 
 通用检查覆盖疑似密钥、账号与邮箱、禁止类别的文件、二进制文件和单文件大小。规则和限制见 [公开仓库的内容规则](docs/architecture/repository.md)。CI 仅运行通用规则，不能代替本机私有检查。
 
