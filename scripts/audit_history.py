@@ -17,21 +17,33 @@ GITHUB_WEB_COMMITTER = ("GitHub", "@".join(("noreply", "github.com")))
 
 
 def git_environment() -> dict[str, str]:
-    # A caller in another checkout can export repository paths that override cwd.
-    paths = {"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY"}
-    return {key: value for key, value in os.environ.items() if key not in paths}
-
-
-def git(*args: str) -> bytes:
-    return subprocess.run(
-        ["git", *args], cwd=ROOT, env=git_environment(), check=True, capture_output=True
-    ).stdout
+    # Ask Git once. Caller-local settings can change which history is reachable.
+    result = subprocess.run(
+        ["git", "rev-parse", "--local-env-vars"], cwd=ROOT, check=True, capture_output=True
+    )
+    local = set(result.stdout.decode("ascii").splitlines())
+    if "GIT_DIR" not in local or not all(k.startswith("GIT_") and k.isidentifier() for k in local):
+        raise ValueError
+    return {key: value for key, value in os.environ.items() if key not in local}
 
 
 def main() -> int:
+    try:
+        return scan_history(git_environment())
+    except (OSError, subprocess.SubprocessError, ValueError):
+        print("history-scan-unavailable: could not complete the repository history check")
+        return 1
+
+
+def scan_history(env: dict[str, str]) -> int:
+    def git(*args: str) -> bytes:
+        return subprocess.run(
+            ["git", *args], cwd=ROOT, env=env, check=True, capture_output=True
+        ).stdout
+
     config = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"))
     program = shlex.split(config["repos"][0]["hooks"][0]["entry"])[2]
-    namespace: dict = {"repo_root": ROOT, "git_env": git_environment()}
+    namespace: dict = {"repo_root": ROOT, "git_env": env}
     with patch.object(sys, "argv", ["scan", "--private"]):
         try:
             exec(compile(program, "repository-safety", "exec"), namespace)

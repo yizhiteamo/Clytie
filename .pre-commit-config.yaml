@@ -12,6 +12,7 @@ repos:
         name: public content safety
         language: system
         stages: [pre-commit]
+        args: ["--"]
         types: []
         always_run: true
         require_serial: true
@@ -294,7 +295,7 @@ repos:
         always_run: true
         require_serial: true
         entry: *safety_scan
-        args: [--private]
+        args: [--private, "--"]
       - id: check-public-commit-message
         name: public commit message safety
         language: system
@@ -303,7 +304,7 @@ repos:
         always_run: true
         require_serial: true
         entry: *safety_scan
-        args: [--message]
+        args: [--message, "--"]
       - id: check-private-commit-message
         name: private commit message safety
         verbose: true
@@ -313,4 +314,4 @@ repos:
         always_run: true
         require_serial: true
         entry: *safety_scan
-        args: [--private, --message]
+        args: [--private, --message, "--"]

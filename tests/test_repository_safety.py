@@ -46,16 +46,15 @@ def run_scan(
             st_size=len(content.encode()) if size is None else size
         ),
     )
-    argv = ["scan"]
+    scope = "private" if private else "public"
+    stage = "commit-message" if message else "files"
+    hook = next(h for h in CONFIG["repos"][0]["hooks"] if h["id"] == f"check-{scope}-{stage}")
     if private:
         monkeypatch.setattr(os, "environ", {"CLYTIE_HOME": "fixture"})
         monkeypatch.setattr(
             subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 1, b"", b"")
         )
-        argv.append("--private")
-    if message:
-        argv.append("--message")
-    monkeypatch.setattr(sys, "argv", [*argv, filename])
+    monkeypatch.setattr(sys, "argv", ["scan", *hook.get("args", []), filename])
     with pytest.raises(SystemExit) as result:
         exec(compile(PROGRAM, "safety-hook", "exec"), {"__name__": "__main__"})
     return result.value.code, capsys.readouterr().out
@@ -75,6 +74,23 @@ def test_private_match_is_rejected_without_echo(monkeypatch, capsys, message):
     assert code == 1
     assert "private-content" in output
     assert marker not in output.lower()
+
+
+def test_hook_options_end_before_filenames(monkeypatch, capsys):
+    # A file named like a CLI option must still be scanned by each configured hook.
+    for hook in CONFIG["repos"][0]["hooks"]:
+        private = "private" in hook["id"]
+        marker = "private-example-token" if private else "person" + "@" + "mail" + ".org"
+        code, output = run_scan(
+            monkeypatch,
+            capsys,
+            marker,
+            private=private,
+            message="commit-msg" in hook["stages"],
+            filename="--help",
+        )
+        assert code == 1, hook["id"]
+        assert ("private-content" if private else "possible-personal-email") in output
 
 
 @pytest.fixture
@@ -114,6 +130,7 @@ def test_contributor_commit_keeps_public_checks(isolated_git):
     )
     marker = "person" + "@" + "mail" + ".org"
     file = isolated_git / "fixture.txt"
+    (isolated_git / "--private").write_text("safe")
     file.write_text(marker)
     git("add", ".")
     assert b"possible-personal-email" in git("commit", "-m", "safe", success=False)
@@ -149,17 +166,34 @@ def test_history_uses_script_repository_from_another_directory(isolated_git):
     git("commit", "--allow-empty", "-m", "fictional-marker")
     output = audit(True)
     assert b"public only" in output and b"1 commits" in output
+    git("commit", "--allow-empty", "-m", "latest")
+    shallow = caller / "shallow"
+    shallow.write_bytes(git("rev-parse", "HEAD"))
+    os.environ["GIT_SHALLOW_FILE"] = str(shallow)
+    assert b"2 commits" in audit(True)
     home = repo.parent / "Clytie-home"
     home.mkdir()
     (home / "private-denylist.txt").write_text("fictional-marker")
     output = audit(False)
     assert b"private-content" in output and b"fictional-marker" not in output
+    (home / "private-denylist.txt").write_text("unrelated")
+    assert b"public and private" in audit(True)
     home.rename(repo.parent / "inactive")
+    os.environ["CLYTIE_REQUIRE_PRIVATE_SCAN"] = "true"
+    assert b"private-scan-unavailable" in audit(False)
+    del os.environ["CLYTIE_REQUIRE_PRIVATE_SCAN"]
     git("commit", "--allow-empty", "-m", "person" + "@" + "mail" + ".org")
     assert b"possible-personal-email" in audit(False)
     git("config", "clytie.requirePrivateScan", "true")
     output = audit(False)
     assert b"private-scan-unavailable" in output and b"possible-personal-email" in output
+
+    # An unreadable history must fail safely even when the private scan also failed.
+    del os.environ["GIT_SHALLOW_FILE"]
+    (repo / ".git" / "shallow").write_text("fictional-marker\n")
+    output = audit(False)
+    assert b"history-scan-unavailable" in output and b"fictional-marker" not in output
+    assert str(repo).encode() not in output and b"Traceback" not in output
 
 
 def scan_private(monkeypatch, capsys, expected):
