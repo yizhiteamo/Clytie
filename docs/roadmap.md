@@ -6,7 +6,7 @@
 
 ## 当前状态
 
-- **当前优先项**　先修复工具领取前取消时的收尾问题。该修复和[普通工具进程隔离试点规格](architecture/plugin-isolation-pilot-spec.md)均合入主线后，再单独确认是否启动试点。下文各项保留原记录日期。
+- **当前优先项**　普通工具进程隔离试点已完成。下一批是[2A 网页文本工具隔离](architecture/plugin-isolation-web-text-spec.md)，规格已确认，实施须另行批准。下文各项保留原记录日期。
 
 - 阶段一（A1 至 A4.3）已全部合入 `main`。A4.3 经 [PR #71](https://github.com/yizhiteamo/Clytie/pull/71) 合并，tag `a4-3`。
 - A4.3 的已知限制：备份结束后约 699 ms 的尾部停顿、loop_delay 观测不足，以及延期的其余三场性能测量，见 [Issue #77](https://github.com/yizhiteamo/Clytie/issues/77)。不宣称 Linux 或大资产场景的性能已通过。2026-11-21 用户决定不再执行这些延期测量和完整比较，以后出现真实性能问题再单独立项；测量工具按 [Issue #81](https://github.com/yizhiteamo/Clytie/issues/81) 退役。
@@ -905,13 +905,13 @@ B20 上线后，配置表单中每个可开放的项下面都有一个"让她自
 - 新网页图使用独立缓存，默认 7 天、2 GB，允许淘汰，不进实例备份。旧 B17 资产保持原状，改图作品独立保存。
 - 按规格第 8、9 节验收和控制范围。不改模型协议、通用调度或持久资产格式。通用备份重构另行评估。
 
-### 插件运行架构与普通工具进程隔离试点（待实施）
+### 插件进程隔离（第一阶段已完成，2A 待实施）
 
-[整体设计](architecture/plugin-runtime-architecture.md)以插件包为最小隔离单位。第一阶段仅在离线环境验证一个普通工具包，默认装配和公共 SDK 保持不变。
+[整体设计](architecture/plugin-runtime-architecture.md#10-迁移顺序和完成依据)以插件包为最小隔离单位。默认装配和公共 SDK 保持不变。
 
-- 先单独修复领取前取消与迟到准备结果的冲突。试点以包含修复和规格的主线版本为对照。
-- 按[试点规格 §6–7](architecture/plugin-isolation-pilot-spec.md#6-验收清单)的 P01–P08 验收。工具卡住或退出时，无关聊天和其他插件仍能工作，已结清的资源能回收，真实未决写入仍受保护。
-- 预计 6–10 人日，前置修复另计。根据试点证据再决定是否扩大范围。在线换版、其他插件迁移和备份重构均不在本阶段实施。
+- **第一阶段**　[PR #415](https://github.com/yizhiteamo/Clytie/pull/415) 修复领取前取消的收尾问题。[PR #416](https://github.com/yizhiteamo/Clytie/pull/416) 完成[普通工具离线试点 P01–P08](architecture/plugin-isolation-pilot-spec.md#6-验收清单)，验证执行者卡住或退出时的无关聊天、其他工具、账本和收尾行为。
+- **2A 网页文本工具**　使用原版 `web-tools`，关闭取图，离线验证搜索、读页和搜图候选网页。按[2A 规格 §6–7](architecture/plugin-isolation-web-text-spec.md#6-离线验收)的 A01–A08 验收，开发与自检预计 5–7 人日，第 2 个工作日结束前核对进展。
+- **后续批次**　2B 验证网页图片，2C 验证订阅。每批依据上一批的实测结果单独定稿。三批离线验证完成后，再评估是否试行显式启用。
 
 ### 一个实例一个伴侣的代码落实（可选，未排期，2026-12-15 记录）
 
