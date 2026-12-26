@@ -82,6 +82,7 @@ class Kernel:
         self.duplicates = 0
         self.conversation_scenes = {}
         self.record_tasks = {}
+        self._isolated_cancels = {}
         self.history_starts = {}
 
     async def start(self):
@@ -261,6 +262,11 @@ class Kernel:
                 return result
             finally:
                 if scope := state.get("isolated"):
+                    remaining = self._isolated_cancels[trace] - {scope.cancel_committed}
+                    if remaining:
+                        self._isolated_cancels[trace] = remaining
+                    else:
+                        del self._isolated_cancels[trace]
                     scope.close()
                 # Standalone calls have no submitted record worker to unwind.
                 if (
@@ -354,6 +360,10 @@ class Kernel:
             scope = state["isolated"] = ToolCallScope(
                 self.tokens.setdefault(trace, CancelToken()), r["deadline"], finalization
             )
+            # 同一记录可有并发调用。事件循环替换集合，存储线程只读对应快照。
+            self._isolated_cancels[trace] = self._isolated_cancels.get(trace, set()) | {
+                scope.cancel_committed
+            }
         key = capability.idempotency_key(call, invocation)
         if scope:
             try:
@@ -493,7 +503,7 @@ class Kernel:
             binding = tool_deadline.set(self.clock.monotonic() + remaining)
             try:
                 if scope and remaining <= 0:
-                    token.cancel("deadline")
+                    token.cancel(scope.deadline_reason())
                     return cancelled_result(token.reason)
                 result = await capability.execute(plan, invocation, token.child())
                 if scope and token.cancelled and result.status == "cancelled":
@@ -577,7 +587,7 @@ class Kernel:
             )
             if task not in done:
                 if deadline in done:
-                    token.cancel("deadline")
+                    token.cancel(scope.deadline_reason() if scope else "deadline")
                 grace = asyncio.create_task(self.clock.sleep(self.grace))
                 try:
                     done, _ = await asyncio.wait({task, grace}, return_when=asyncio.FIRST_COMPLETED)
@@ -811,9 +821,14 @@ class Kernel:
 
     def _cancel_target(self, actor, conversation_id, task_id, reply_to, current_trace, scene):
         with self.ledger.transaction():
-            return self._cancel_target_in_transaction(
+            target = self._cancel_target_in_transaction(
                 actor, conversation_id, task_id, reply_to, current_trace, scene
             )
+        # 仅在授权取消提交后发布事实。异步令牌仍由事件循环通知。
+        if isinstance(target, dict):
+            for committed in self._isolated_cancels.get(target["trace_id"], ()):
+                committed.set()
+        return target
 
     def _cancel_target_in_transaction(
         self, actor, conversation_id, task_id, reply_to, current_trace, scene

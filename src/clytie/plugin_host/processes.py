@@ -38,23 +38,27 @@ async def _discard(stream):
 
 
 class _Protocol(asyncio.subprocess.SubprocessStreamProtocol):
-    def __init__(self, limit, loop):
+    def __init__(self, limit, loop, withdrawn=None):
         super().__init__(limit, loop)
         self.exited = asyncio.Event()
+        self.withdrawn = withdrawn
 
     def process_exited(self):
+        # 已排队的领取不能等到管道 EOF 才知道原执行者退出。
+        if self.withdrawn is not None:
+            self.withdrawn.cancel("unavailable")
         self.exited.set()
         super().process_exited()
 
 
 class ManagedProcess:
     @classmethod
-    async def start_worker(cls, script, *, cwd, clock, limit):
+    async def start_worker(cls, script, *, cwd, clock, limit, withdrawn):
         """Own the interpreter itself. This worker cannot launch business processes."""
         import sysconfig
 
         loop = asyncio.get_running_loop()
-        protocol = _Protocol(limit, loop)
+        protocol = _Protocol(limit, loop, withdrawn)
         job = Job()
         env = {k: v for k, v in os.environ.items() if k.upper() in {"SYSTEMROOT", "WINDIR"}}
         process = None

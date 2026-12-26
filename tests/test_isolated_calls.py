@@ -401,8 +401,11 @@ async def invoke_worker(kernel, h, reg, inv, text, **kwargs):
     return await kernel.execute(inv.trace_id, reg.plugin_id, call, tool, inv, **kwargs)
 
 
-@pytest.mark.parametrize("cancel_first", [True, False])
-async def test_worker_failure_respects_committed_cancellation(tmp_path, monkeypatch, cancel_first):
+@pytest.mark.parametrize(
+    "order",
+    ["cancel_only", "failure_first", "commit_first", "deadline_first", "notice_first"],
+)
+async def test_worker_failure_respects_committed_cancellation(tmp_path, monkeypatch, order):
     select(monkeypatch)
     directory = install_probe(tmp_path)
     async with owned_kernel(tmp_path) as (kernel, channel):
@@ -425,16 +428,29 @@ async def test_worker_failure_respects_committed_cancellation(tmp_path, monkeypa
             (reg,) = h.registrations("companion_a", "tool")
             _, inv, _ = await new_record(kernel)
             trace = inv.trace_id
-            task = asyncio.create_task(invoke_worker(kernel, h, reg, inv, "stuck"))
+            task = asyncio.create_task(invoke_worker(kernel, h, reg, inv, "stuck", timeout_s=10))
             await wait_for((directory / "execute").exists)
-            if not cancel_first:
+            token = kernel.tokens[trace]
+            await kernel.clock.advance_and_drain(9.875)
+            if order == "failure_first":
                 worker.process._process.kill()
                 await wait_for(task.done)
+            if order == "deadline_first":
+                await kernel.clock.advance_and_drain(0.125)
+                assert token.reason == "deadline"
             cancel = asyncio.create_task(kernel.cancel(inv.companion_id, inv.actor, "test_group"))
             await wait_for(committed.is_set)
             assert (await run_sync(ledger, ledger.get, "record", trace))["cancelled"]
-            assert not kernel.tokens[trace].cancelled
-            if cancel_first:
+            if order != "deadline_first":
+                assert not token.cancelled
+            if order == "notice_first":
+                notify.set()
+                await wait_for(lambda: token.cancelled)
+            if order in ("commit_first", "notice_first"):
+                await kernel.clock.advance_and_drain(0.125)
+                assert token.cancelled
+            if order != "failure_first":
+                assert not task.done() and worker.process.returncode is None
                 worker.process._process.kill()
             await wait_for(task.done)
             notify.set()
@@ -444,9 +460,17 @@ async def test_worker_failure_respects_committed_cancellation(tmp_path, monkeypa
             await kernel.reactions.drain()
             await wait_for(lambda: ledger._owner.status()["finalizers"] == 0)
             (entry,) = await run_sync(ledger, ledger.rows, "invocation")
-            expected = ("cancelled", "cancelled") if cancel_first else ("error", "tool_failed")
+            reason = "deadline" if order == "deadline_first" else "cancelled"
+            expected = (
+                ("error", "tool_failed") if order == "failure_first" else ("cancelled", reason)
+            )
             assert (entry["status"], entry["error"]["code"]) == expected
             assert (result.status, result.error.code) == expected
+            assert token.reason == reason
+            audits = [row["kind"] for row in await run_sync(ledger, ledger.rows, "audit")]
+            assert audits.count("cancel_requested") == 1 and "late_result" not in audits
+            assert all(i["status_reaction"] for i in await run_sync(ledger, ledger.intents, trace))
+            assert not kernel.task_slots.running and not kernel.task_slots.pending
             record = await run_sync(ledger, ledger.get, "record", trace)
             assert record["exec_status"] == "cancelled"
             assert not channel.text and channel.calls[-1].emoji == kernel.reactions.emojis["failed"]
@@ -455,6 +479,7 @@ async def test_worker_failure_respects_committed_cancellation(tmp_path, monkeypa
             (directory / "release").touch()
             await asyncio.gather(*(t for t in (task, cancel) if t), return_exceptions=True)
             await h.close()
+    assert ledger._owner.status()["finalizers"] == 0
 
 
 async def test_cancelling_at_decoded_reply_keeps_one_late_result(tmp_path, monkeypatch):

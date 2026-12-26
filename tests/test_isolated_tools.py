@@ -3,7 +3,9 @@
 import asyncio
 import json
 import os
+import threading
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -332,6 +334,70 @@ async def test_worker_lost_after_prepare_does_not_claim(tmp_path, monkeypatch):
         assert not (rt.home / "plugins/probe-tool/execute").exists()
         assert tool_message(model.requests[-1]) == "工具暂时不可用"
         await settled(rt)
+
+
+@pytest.mark.parametrize("delay_eof", [True, False])
+async def test_exit_while_claim_is_queued(tmp_path, monkeypatch, delay_eof):
+    monkeypatch.setattr(PluginHost, "_offline_tools", frozenset({"probe-tool"}))
+    async with ready_runtime(tmp_path, home_factory=probe_home) as rt:
+        owner, ledger = rt.storage_owner, rt.kernel.ledger
+        worker = rt.host.runtimes[rt.cid, "probe-tool"].plugin
+        slots = Mock(wraps=rt.kernel.task_slots.request)
+        monkeypatch.setattr(rt.kernel.task_slots, "request", slots)
+        line = worker.process.worker_line
+        eof, resume = asyncio.Event(), asyncio.Event()
+
+        async def read():
+            data = await line()
+            if not data and delay_eof:
+                eof.set()
+                await resume.wait()
+            return data
+
+        monkeypatch.setattr(worker.process, "worker_line", read)
+        guard = Capability.claim_guard
+        release = threading.Event()
+        blocker = None
+
+        def queue_claim(self, plan):
+            nonlocal blocker
+            signal = guard(self, plan)
+            # 在领取前插入一条普通命令，让真实领取带着原信号排队。
+            blocker = owner.submit(lambda *_: release.wait(PROCESS_WAIT_TIMEOUT))
+            return signal
+
+        monkeypatch.setattr(Capability, "claim_guard", queue_claim)
+        model = script(rt, request())
+        try:
+            trace = await rt.agent.receive(inbound(rt))
+            await wait_for(
+                lambda: (
+                    blocker is not None
+                    and blocker.phase == "running"
+                    and owner.status()["queued"] == 1
+                )
+            )
+            worker.process._process.kill()
+            await check_exit(worker)
+            await wait_for(eof.is_set if delay_eof else worker.reader.done)
+            assert worker.reader.done() is not delay_eof
+            release.set()
+            assert await blocker.result()
+            # FIFO 读回时领取已裁决，暂缓的 EOF 尚未交给宿主。
+            assert not await run_sync(ledger, ledger.rows, "invocation")
+            assert worker.withdrawn.cancelled
+        finally:
+            release.set()
+            resume.set()
+        task = await delivered(rt, trace, "fictional reply")
+        assert task["kind"] == "chat" and task["task_id"] is None
+        slots.assert_not_called()
+        assert not any(e.name == "task.started" for e in rt.kernel.events)
+        assert not any(i["status_reaction"] for i in await run_sync(ledger, ledger.intents, trace))
+        assert not (rt.home / "plugins/probe-tool/execute").exists()
+        assert tool_message(model.requests[-1]) == "工具暂时不可用"
+        await settled(rt)
+    assert owner.status()["finalizers"] == 0
 
 
 async def test_exit_keeps_invocation_and_snapshot_but_removes_tool(tmp_path, monkeypatch):

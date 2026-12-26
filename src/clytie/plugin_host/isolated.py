@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+import threading
 from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
@@ -47,16 +48,20 @@ class ToolCallScope:
         self.finalization = finalization
         self.decoded = None
         self.worker_failed = False
+        self.cancel_committed = threading.Event()
         self.binding = _current.set(self)
 
     def close(self):
         _current.reset(self.binding)
 
+    def deadline_reason(self):
+        return "cancelled" if self.cancel_committed.is_set() else "deadline"
+
     def budget(self, clock):
         if self.deadline:
             left = (self.deadline - clock.now()).total_seconds()
             if left <= 0:
-                self.token.cancel("deadline")
+                self.token.cancel(self.deadline_reason())
             return min(left, self.remaining)
         return self.remaining
 
@@ -157,6 +162,7 @@ class IsolatedPackage:
                 cwd=manifest.path.parent,
                 clock=self.clock,
                 limit=LIMIT,
+                withdrawn=self.withdrawn,
             )
         )
         self.reader = asyncio.create_task(self._listen())
