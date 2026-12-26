@@ -3,6 +3,7 @@
 import asyncio
 import threading
 from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock
 
 import pytest
 import yaml
@@ -16,9 +17,11 @@ from clytie.storage.finalization import current_finalizer
 from clytie.storage.owner import StorageBusy
 from clytie.supervisor.companion import Companion
 
-from .test_agent import event
+from .test_agent import ScriptModel, event
 from .test_config import write_yaml
+from .test_storage_kernel_finalizers import spin
 from .test_supervisor_startup import home_copy
+from .test_task_ack import declare_heavy_echo, tool_turn
 
 
 def private_home(tmp_path):
@@ -37,6 +40,16 @@ def private_home(tmp_path):
     return home
 
 
+def echo_home(tmp_path):
+    home = private_home(tmp_path)
+    path = home / "companions/companion_a/companion.yaml"
+    config = yaml.safe_load(path.read_text(encoding="utf-8"))
+    config["plugins"]["echo-tool"] = {"enabled": True, "config": {}}
+    config["task_reactions"] = {"min_interval_seconds": 0}
+    write_yaml(path, config)
+    return home
+
+
 def inbound(runtime, **kwargs):
     value = event(runtime.agent, **kwargs)
     channel = next(iter(runtime.channels))
@@ -50,8 +63,8 @@ def inbound(runtime, **kwargs):
 
 
 @asynccontextmanager
-async def ready_runtime(tmp_path):
-    runtime = Companion(private_home(tmp_path), "companion_a", MockClock())
+async def ready_runtime(tmp_path, *, home_factory=private_home):
+    runtime = Companion(home_factory(tmp_path), "companion_a", MockClock())
     await runtime.start()
     for task in runtime.feeds:
         task.cancel()
@@ -195,20 +208,107 @@ async def test_record_reuses_last_slot_for_model_and_delivery(tmp_path):
                 owner.release_finalizer(token, executor_finished=True, obligations_complete=True)
 
 
+@pytest.mark.parametrize("source", ["reply", "shutdown"])
+async def test_cancel_before_tool_claim_releases_finalizer(tmp_path, monkeypatch, source):
+    async with ready_runtime(tmp_path, home_factory=echo_home) as runtime:
+        owner, kernel, agent = runtime.storage_owner, runtime.kernel, runtime.agent
+        ledger = kernel.ledger
+        baseline = owner.status()["finalizers"]
+        assert baseline == 1  # 启动时为停机回调预留的名额。
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def request_tool(req, cancel):
+            return ModelTurn(**tool_turn(""), usage={"input_tokens": 12, "output_tokens": 7})
+
+        model = ScriptModel(request_tool)
+        agent.features = model.features()
+        monkeypatch.setattr(agent.model, "generate", model.generate)
+        echo = next(
+            r.implementation
+            for r in runtime.host.registrations(agent.cid, "tool")
+            if r.key == "echo"
+        )
+        prepare = echo.prepare
+        execute = AsyncMock(wraps=echo.execute)
+
+        async def hold(call, invocation):
+            entered.set()
+            await release.wait()
+            return await prepare(call, invocation)
+
+        monkeypatch.setattr(echo, "prepare", hold)
+        monkeypatch.setattr(echo, "execute", execute)
+        incoming = inbound(runtime)
+        trace = await agent.receive(incoming)
+        finalization = kernel.finalizations[trace]
+
+        async def check_before_close():
+            record = await run_sync(ledger, ledger.get, "record", trace)
+            audits = [
+                a
+                for a in await run_sync(ledger, ledger.rows, "audit")
+                if a.get("trace_id") == trace
+            ]
+            assert not finalization.failed, (
+                finalization.leases,
+                len(finalization.tasks),
+                owner.status()["finalizers"],
+                record["error"],
+            )
+            assert record["exec_status"] == "cancelled" and record["error"]["code"] == "cancelled"
+            assert record["kind"] == "chat" and record["task_id"] is None
+            assert record["notified"] and record["delivery_status"] == "none"
+            assert not await run_sync(ledger, ledger.rows, "invocation")
+            assert not await run_sync(ledger, ledger.intents, trace)
+            execute.assert_not_awaited()
+            assert not any(a["kind"] == "agent.failed" for a in audits)
+            usage = [a for a in audits if a["kind"] == "model.usage"]
+            assert [(a["input_tokens"], a["output_tokens"]) for a in usage] == [(12, 7)]
+            assert finalization.released and trace not in kernel.finalizations
+            assert owner.status()["finalizers"] == baseline
+
+        # 断言要观察关库前的状态，但失败不能打断存储线程的正常关闭。
+        close_error = None
+
+        async def defer_assertion_failure():
+            nonlocal close_error
+            try:
+                await check_before_close()
+            except AssertionError as exc:
+                close_error = exc
+
+        try:
+            await spin(entered.is_set)
+            action = asyncio.create_task(
+                agent.receive(inbound(runtime, text="停", reply_to=incoming.message.ref))
+                if source == "reply"
+                else runtime.stop(mode="cancel")
+            )
+            await spin(lambda: kernel.tokens[trace].cancelled)
+            # 与停机写入共用原记录凭证，核实事务已提交后才放行 prepare。
+            record = await finalization.read(ledger.get, "record", trace)
+            assert record["cancelled"] and record["exec_status"] == "running"
+            assert not finalization.released
+            runtime.on_storage_close = defer_assertion_failure
+        finally:
+            release.set()
+        if source == "reply":
+            await action
+            await agent.drain()
+            action = asyncio.create_task(runtime.stop(mode="wait"))
+        assert (await action)["state"] == "stopped"
+        assert owner.status()["finalizers"] == 0
+        assert not owner._thread.is_alive()
+        if close_error is not None:
+            raise close_error
+
+
 async def test_background_task_receives_intervening_reply_across_storage_owner(
     tmp_path, monkeypatch
 ):
     from clytie.agent.policy import text_parts
 
-    from .test_agent import ScriptModel
-    from .test_task_ack import declare_heavy_echo, tool_turn
-
-    home = private_home(tmp_path)
-    path = home / "companions/companion_a/companion.yaml"
-    config = yaml.safe_load(path.read_text(encoding="utf-8"))
-    config["plugins"]["echo-tool"] = {"enabled": True, "config": {}}
-    config["task_reactions"] = {"min_interval_seconds": 0}
-    write_yaml(path, config)
+    home = echo_home(tmp_path)
     runtime = Companion(home, "companion_a", MockClock())
     await runtime.start()
     owner, ledger, agent = runtime.storage_owner, runtime.kernel.ledger, runtime.agent
