@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from uuid import uuid4
 
 from clytie.backup.coordination import run_sync
+from clytie.plugin_host.isolated import ToolCallScope, ToolFailure
 from clytie.plugin_host.material_images import HostedToolResult, tool_deadline
 from clytie.plugin_host.support import HostLog
 from clytie.sdk import CancelToken
@@ -227,6 +228,8 @@ class Kernel:
 
         def cancel():
             state["cancelled"] = True
+            if scope := state.get("isolated"):
+                scope.waiter.cancel("cancelled")
             self.task_slots.cancel_wait(trace)
             if state["executing"]:
                 state["task"].cancel()
@@ -257,6 +260,8 @@ class Kernel:
                 returned = True
                 return result
             finally:
+                if scope := state.get("isolated"):
+                    scope.close()
                 # Standalone calls have no submitted record worker to unwind.
                 if (
                     (not returned or state["cancelled"])
@@ -332,20 +337,6 @@ class Kernel:
 
         if denial := access_denial():
             return denial
-        key = capability.idempotency_key(call, invocation)
-        complete_key = [
-            self.ledger.companion_id,
-            plugin_id,
-            call.tool,
-            r["source_event_id"] or trace,
-            key,
-        ]
-        existing = await finalization.persist(self.ledger.find_invocation, complete_key)
-        if existing:
-            return await finalization.persist(self._existing, existing)
-        plan = await capability.prepare(call, invocation)
-        if isinstance(plan, Denial):
-            return plan
 
         def cancelled_result(reason="cancelled"):
             return ToolResult(
@@ -356,6 +347,43 @@ class Kernel:
                 error={"code": reason, "message": ""},
             )
 
+        scope = None
+        if getattr(capability, "_isolated", None) is not None:
+            if state["cancelled"]:
+                return cancelled_result()
+            scope = state["isolated"] = ToolCallScope(
+                self.tokens.setdefault(trace, CancelToken()), r["deadline"], finalization
+            )
+        key = capability.idempotency_key(call, invocation)
+        if scope:
+            try:
+                key = await key
+            except ToolFailure as exc:
+                if scope.waiter.cancelled:
+                    return cancelled_result(scope.waiter.reason)
+                return exc.result(call.call_id)
+        complete_key = [
+            self.ledger.companion_id,
+            plugin_id,
+            call.tool,
+            r["source_event_id"] or trace,
+            key,
+        ]
+        existing = await finalization.persist(self.ledger.find_invocation, complete_key)
+        if existing:
+            return await finalization.persist(self._existing, existing)
+        try:
+            plan = await capability.prepare(call, invocation)
+        except ToolFailure as exc:
+            if not scope:
+                raise
+            if scope.waiter.cancelled:
+                return cancelled_result(scope.waiter.reason)
+            return exc.result(call.call_id)
+        if isinstance(plan, Denial):
+            return plan
+        if scope and scope.waiter.cancelled:
+            return cancelled_result(scope.waiter.reason)
         if state["cancelled"]:
             return cancelled_result()
         seconds = timeout_s or self.config.get("tasks", {}).get("default_deadline_seconds", 600)
@@ -461,7 +489,18 @@ class Kernel:
             remaining = (deadline_at - self.clock.now()).total_seconds()
             binding = tool_deadline.set(self.clock.monotonic() + remaining)
             try:
+                if scope and remaining <= 0:
+                    token.cancel("deadline")
+                    return cancelled_result(token.reason)
                 result = await capability.execute(plan, invocation, token.child())
+                if scope and token.cancelled and result.status == "cancelled":
+                    return cancelled_result(token.reason)
+            except ToolFailure as exc:
+                if not scope:
+                    raise
+                if token.cancelled:
+                    return cancelled_result(token.reason)
+                return exc.result(call.call_id)
             finally:
                 tool_deadline.reset(binding)
             if light and result.assets:
