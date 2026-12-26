@@ -267,6 +267,16 @@ async def test_cancel_before_tool_claim_releases_finalizer(tmp_path, monkeypatch
             assert finalization.released and trace not in kernel.finalizations
             assert owner.status()["finalizers"] == baseline
 
+        # 断言要观察关库前的状态，但失败不能打断存储线程的正常关闭。
+        close_error = None
+
+        async def defer_assertion_failure():
+            nonlocal close_error
+            try:
+                await check_before_close()
+            except AssertionError as exc:
+                close_error = exc
+
         try:
             await spin(entered.is_set)
             action = asyncio.create_task(
@@ -279,7 +289,7 @@ async def test_cancel_before_tool_claim_releases_finalizer(tmp_path, monkeypatch
             record = await finalization.read(ledger.get, "record", trace)
             assert record["cancelled"] and record["exec_status"] == "running"
             assert not finalization.released
-            runtime.on_storage_close = check_before_close
+            runtime.on_storage_close = defer_assertion_failure
         finally:
             release.set()
         if source == "reply":
@@ -289,6 +299,8 @@ async def test_cancel_before_tool_claim_releases_finalizer(tmp_path, monkeypatch
         assert (await action)["state"] == "stopped"
         assert owner.status()["finalizers"] == 0
         assert not owner._thread.is_alive()
+        if close_error is not None:
+            raise close_error
 
 
 async def test_background_task_receives_intervening_reply_across_storage_owner(
