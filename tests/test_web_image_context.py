@@ -6,12 +6,14 @@ from clytie.agent.context import message
 from clytie.agent.image_context import ImageContext, Slot
 from clytie.agent.policy import text_parts
 from clytie.agent.service import ReplyContext
+from clytie.backup.coordination import run_sync
 from clytie.plugin_host.http import HttpBackend
 from clytie.sdk.types import AssetRef, HttpResponse, ToolResult
 
 from .host_helpers import enable
-from .test_agent import event, finish, make_agent
+from .test_agent import Channel, ScriptModel, event, finish, make_agent
 from .test_agent_materials import ARTICLE, context_text, stored, tool_round
+from .test_storage_agent_lifecycle import inbound, ready_runtime
 from .test_tool_image_inputs import assembled, tool_turn
 from .test_vision_image import encoded_image
 
@@ -316,6 +318,121 @@ async def test_image_input_receives_retained_web_image_as_temporary_grant(tmp_pa
         await finish(agent)
 
 
+def capture_web_images(agent, channel):
+    platform = agent.host.asset_store.bind(agent.cid, "fake-channel")
+    sent = channel.send
+    received = []
+
+    async def send(intent, token):
+        for part in intent.parts:
+            if part.type == "image":
+                assert await platform.info(part.asset.asset_id) == part.asset
+                received.append(await platform.read(part.asset.asset_id))
+        return await sent(intent, token)
+
+    channel.send = send
+    return received
+
+
+@pytest.fixture
+async def sharing_runtime(tmp_path, monkeypatch):
+    async with ready_runtime(tmp_path) as runtime:
+        agent, owner = runtime.agent, runtime.storage_owner
+        picture = await start_web_reader(agent, monkeypatch)
+        agent.config["web_image_sharing"] = {
+            "sources": [{"plugin": "web-tools", "tool": "read_url"}],
+            "scope": {"private": ["owner"]},
+        }
+        model = ScriptModel()
+        agent.features = model.features().model_copy(update={"supports_images": True})
+        monkeypatch.setattr(agent.model, "generate", model.generate)
+        channel = next(iter(runtime.channels.values()))
+        monkeypatch.setattr(channel, "features", Channel(runtime.clock).features)
+        received = capture_web_images(agent, channel)
+        reader = agent.host.asset_store.bind(agent.cid, "fake-model")
+        ledger = agent.ledger
+        baseline = set(owner._finalizers)
+
+        async def reply(*turns):
+            model.turns.extend(turns)
+            trace = await agent.receive(inbound(runtime))
+            await agent.drain()
+            record = await run_sync(ledger, ledger.get, "record", trace)
+            assert owner._finalizers == baseline, record["error"]
+            assert not agent.host.asset_store.web_cache.pins
+            return record
+
+        async def choose(request, token):
+            from clytie.sdk.types import ModelTurn
+
+            (photo,) = [p.asset for m in request.messages for p in m.parts if p.type == "image"]
+            assert await reader.read(photo.asset_id) == picture
+            return ModelTurn(usage={}, **tool_round("core_share_web_images", {"numbers": [1]}))
+
+        yield agent, model, reply, choose, picture, received
+    assert owner.status()["finalizers"] == 0
+
+
+@pytest.mark.parametrize("case", ["fresh", "view"])
+async def test_share_with_storage_owner(sharing_runtime, case):
+    agent, model, reply, choose, picture, received = sharing_runtime
+    ledger = agent.ledger
+    first = tool_round("read_url", {"url": ARTICLE["url"]})
+    if case == "view":
+        assert (await reply(first))["exec_status"] == "ok"
+        first = tool_round("core_view_image", {"numbers": [1]})
+    record = await reply(first, choose, {"text": "", "finish": "stop"})
+    assert record["exec_status"] == "ok"
+    assert "已选择" in context_text(model.requests[-1])
+    intents = await run_sync(ledger, ledger.intents, record["trace_id"])
+    images = [row for row in intents if row.get("web_images")]
+    assert received == [picture] and record["delivery_status"] == "sent"
+    (intent,) = images
+    assert "payloads" not in intent
+    (source,) = intent["web_images"]
+    assert intent["parts"][source["part_index"]]["asset"] is None
+    invocation = await run_sync(ledger, ledger.get, "invocation", source["invocation_id"])
+    assert invocation["tool"] == "read_url" and source["offset"] == 0
+    assert source["cache"] == invocation["web_images"][0]["cache"]
+    assert source["url"] == "https://page.example/report"
+    attempts = await run_sync(ledger, ledger.rows, "attempt")
+    (attempt,) = [r for r in attempts if r["intent_id"] == intent["intent_id"]]
+    assert attempt["receipt"]["intent_id"] == intent["intent_id"]
+    assert attempt["receipt"]["status"] == intent["status"] == "sent"
+
+
+async def test_rejected_web_shares_release_storage_and_cache(sharing_runtime, monkeypatch):
+    from unittest.mock import Mock
+
+    from clytie.agent import web_sharing
+
+    agent, model, reply, choose, _, received = sharing_runtime
+    first = tool_round("read_url", {"url": ARTICLE["url"]})
+    invalid = tool_round("core_share_web_images", {"numbers": [1, 1]})
+    stop = {"text": "text only", "finish": "stop"}
+    record = await reply(first, choose, invalid, stop)
+    result = context_text(model.requests[-1])
+    assert record["exec_status"] == "ok" and "已选择" in result and "重新选择" in result
+    assert not received
+
+    view = tool_round("core_view_image", {"numbers": [1]})
+    with monkeypatch.context() as patch:
+        failure = Mock(side_effect=ValueError("fictional_read_failure"))
+        patch.setattr(web_sharing, "sources", failure)
+        record = await reply(view, choose)
+        failure.assert_called_once()
+    assert record["exec_status"] == "error" and record["error"]["code"] == "agent_error"
+    assert not received
+
+    agent.config["web_image_sharing"]["scope"]["private"] = []
+    record = await reply(view, choose, stop)
+    assert "core_share_web_images" not in model.requests[-2].callable_tools
+    assert record["exec_status"] == "ok" and "重新选择" in context_text(model.requests[-1])
+    assert not received
+    intents = await run_sync(agent.ledger, agent.ledger.rows, "intent")
+    assert not any(row.get("web_images") for row in intents)
+
+
 async def test_cache_share_requires_successful_read_and_real_delivery(tmp_path, monkeypatch):
     from clytie.backup.asset_references import ledger_references
     from clytie.sdk.types import ModelTurn
@@ -331,16 +448,8 @@ async def test_cache_share_requires_successful_read_and_real_delivery(tmp_path, 
     )
     platform = agent.host.asset_store.bind(agent.cid, "fake-channel")
     reader = agent.host.asset_store.bind(agent.cid, "fake-model")
-    sent = channel.send
-    received = []
+    received = capture_web_images(agent, channel)
     seen = []
-
-    async def send(intent, token):
-        for part in intent.parts:
-            if part.type == "image":
-                assert await platform.info(part.asset.asset_id) == part.asset
-                received.append(await platform.read(part.asset.asset_id))
-        return await sent(intent, token)
 
     async def choose_without_permission(req, token):
         assert "core_share_web_images" not in req.callable_tools
@@ -364,7 +473,6 @@ async def test_cache_share_requires_successful_read_and_real_delivery(tmp_path, 
     try:
         picture = await start_web_reader(agent, monkeypatch)
         agent.features = agent.features.model_copy(update={"supports_images": True})
-        channel.send = send
         model.turns.extend(
             [
                 tool_round("read_url", {"url": ARTICLE["url"]}),

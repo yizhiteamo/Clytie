@@ -10,6 +10,7 @@ from pydantic import Field
 
 from clytie.abilities import scope_allows_role
 from clytie.assets.web_cache import Grant, encode
+from clytie.backup.coordination import run_sync
 from clytie.sdk.types import AssetRef, DeliveryIntent, ToolResult, ToolSpec
 
 from . import link_video
@@ -126,19 +127,19 @@ def model_grants(agent, route, selected):
     }
 
 
-def sources(agent, conversation, slots):
+def sources(get, visible, conversation, slots):
     result = []
     for slot in slots:
         key, index = slot.key
-        inv = agent.ledger.get("invocation", key)
+        inv = get("invocation", key)
         if not inv or not inv.get("web_shareable") or inv["status"] != "ok":
             return []
-        record = agent.ledger.get("record", inv["trace_id"])
+        record = get("record", inv["trace_id"])
         if (
             not record
             or record["conversation_id"] != conversation.conversation_id
             or record["channel_id"] != conversation.channel_id
-            or not agent.context.visible(record, conversation)
+            or not visible(record, conversation)
         ):
             return []
         refs = inv.get("web_images", ())
@@ -199,7 +200,10 @@ async def choose(agent, trace, conversation, actor, proactive, images, call, ava
         return result("网页缓存已清理或过期，需要时请重读原链接。")
     if await agent.admission.checked_reason(conversation, actor):
         return result("当前会话不可分享。")
-    rows = await agent.kernel.persist(trace, sources, agent, conversation, slots)
+    read_sources = partial(sources, agent.ledger.get, agent.context.visible)
+    finalization = agent.kernel.finalizations.get(trace)
+    read = finalization.read if finalization is not None else partial(run_sync, agent.ledger)
+    rows = await read(read_sources, conversation, slots)
     token.raise_if_cancelled()
     if not rows or not all(
         allowed(agent, actor, conversation, pid, tool, proactive) for pid, tool, _ in rows
@@ -232,9 +236,17 @@ def wire_ref(ref, body):
     )
 
 
+class WebIntentRecord(DeliveryIntent):
+    web_images: tuple[dict, ...]
+
+
 class WebIntent(DeliveryIntent):
     web_images: tuple = Field(exclude=True)
     payloads: tuple = Field(exclude=True)
+
+    def for_ledger(self):
+        # Only delivery needs the bytes. The storage snapshot must retain the sources.
+        return WebIntentRecord(**self.model_dump(), web_images=self.web_images)
 
 
 def append_images(agent, record, intents, kind, selection):

@@ -3296,11 +3296,12 @@ class Agent:
         return web.bind_sources(intents, attached) if attached else intents
 
     async def finish(self, trace, status, intents, error=None):
+        records = [i.for_ledger() if isinstance(i, web.WebIntent) else i for i in intents]
         return await self.kernel.delivery.deliver(
             trace,
             finalization=self.kernel.finalizations.get(trace),
             intents=intents,
-            register=lambda: self.kernel.seal(trace, status, intents, error),
+            register=lambda: self.kernel.seal(trace, status, records, error),
         )
 
     async def submit_feed(self, *, topic, reason, tools=False, plugin_id=None):
