@@ -152,6 +152,39 @@ async def test_offline_execution_delivery_summary_and_idempotency(tmp_path):
     kernel.ledger.close()
 
 
+async def test_cancel_at_claim_keeps_completed_invocation(tmp_path, monkeypatch):
+    kernel, _, clock = setup(tmp_path)
+    kernel.reactions.enabled = False
+    ledger = kernel.ledger
+    record, inv, _ = await new_record(kernel)
+    trace = record["trace_id"]
+    capability = Capability(clock)
+    capability.idempotency_key = lambda call, inv: call.call_id
+    call = ToolCall(call_id="first", tool="echo", arguments={})
+    try:
+        result = await kernel.execute(trace, "echo-tool", call, capability, inv)
+        assert result.status == "ok"
+        previous = ledger.rows("invocation")
+        task_id = ledger.get("record", trace)["task_id"]
+        claim = ledger.claim_invocation
+
+        def cancel_then_claim(*args, **kwargs):
+            # 模拟检查后、领取事务开始前取消已提交，令牌通知尚未到达。
+            ledger.seal(trace, "cancelled", error={"code": "deadline", "message": ""})
+            return claim(*args, **kwargs)
+
+        monkeypatch.setattr(ledger, "claim_invocation", cancel_then_claim)
+        second = call.model_copy(update={"call_id": "second"})
+        result = await kernel.execute(trace, "echo-tool", second, capability, inv)
+        assert result.status == "cancelled" and result.error.code == "deadline"
+        assert kernel.tokens[trace].reason == "deadline"
+        assert ledger.rows("invocation") == previous and capability.executed == 1
+        assert ledger.get("record", trace)["task_id"] == task_id
+        assert ledger.get("record", trace)["error"]["code"] == "deadline"
+    finally:
+        ledger.close()
+
+
 async def test_ordinary_chat_reaction_requires_declared_exception(tmp_path):
     kernel, channel, clock = setup(tmp_path)
     r, _, event = await new_record(kernel)

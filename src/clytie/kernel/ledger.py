@@ -795,6 +795,7 @@ class Ledger:
         proactive_limit=None,
         light=False,
     ):
+        """取消先提交时返回原因字符串。否则返回 (调用, 是否升级为任务)，主动额度耗尽时调用为 None。"""
         with self.transaction():
             r = self.get("record", trace)
             key = [
@@ -807,7 +808,9 @@ class Ledger:
             found = self.find_invocation(key)
             if found:
                 return found, False
-            if r["exec_status"] in EXEC_TERMINAL or r["cancelled"]:
+            if r["cancelled"]:
+                return (r["error"] or {}).get("code") or "cancelled"
+            if r["exec_status"] in EXEC_TERMINAL:
                 raise ValueError("record closed")
             proactive_day = None
             if proactive_limit is not None:

@@ -346,19 +346,23 @@ class Kernel:
         plan = await capability.prepare(call, invocation)
         if isinstance(plan, Denial):
             return plan
-        if state["cancelled"]:
+
+        def cancelled_result(reason="cancelled"):
             return ToolResult(
                 call_id=call.call_id,
                 status="cancelled",
                 content="",
                 data={},
-                error={"code": "cancelled", "message": ""},
+                error={"code": reason, "message": ""},
             )
+
+        if state["cancelled"]:
+            return cancelled_result()
         seconds = timeout_s or self.config.get("tasks", {}).get("default_deadline_seconds", 600)
         if seconds > self.max_task_seconds:
             self.log.warning("task.timeout_capped", tool=call.tool)
         claim_id = uuid4().hex
-        inv, first = await finalization.persist(
+        claim = await finalization.persist(
             self.ledger.claim_invocation,
             trace,
             plugin_id,
@@ -370,6 +374,12 @@ class Kernel:
             proactive_limit=proactive_limit,
             light=light,
         )
+        if isinstance(claim, str):
+            # 领取事务可能先于取消通知看到已提交的取消。
+            token = self.tokens.setdefault(trace, CancelToken())
+            token.cancel(claim)
+            return cancelled_result(token.reason or claim)
+        inv, first = claim
         if inv is None:
             return Denial(
                 reason_code="proactive_limit", message_for_model="今天主动用这个能力的次数用完了"
@@ -430,13 +440,7 @@ class Kernel:
             if first:
                 await self.reactions.request(trace, "running", finalization=finalization)
         if state["cancelled"] or token.cancelled:
-            result = ToolResult(
-                call_id=call.call_id,
-                status="cancelled",
-                content="",
-                data={},
-                error={"code": "cancelled", "message": ""},
-            )
+            result = cancelled_result()
             await finalization.persist(self.ledger.finish_invocation, inv["invocation_id"], result)
             return result
         invocation = Invocation.model_validate({**dump(invocation), "task_id": r["task_id"]})
