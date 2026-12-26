@@ -5,6 +5,7 @@ import json
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from packaging.specifiers import SpecifierSet
@@ -81,13 +82,16 @@ def transcriber_options(manifest, language, max_seconds, cancel, hints=()):
     return options
 
 
-def assemble(runtime, *, role=None, primary=True, scope="companion"):
+def assemble(runtime, *, role=None, primary=True, scope="companion", tool_factory=None):
     manifest, plugin = runtime.manifest, runtime.plugin
     contributions = manifest.data["contributes"]
     registrations = []
 
     def add(point, key, declaration, factory=False):
-        member = getattr(plugin, declaration["factory" if factory else "handler"])
+        if tool_factory and point == "tool":
+            member = partial(tool_factory, key)
+        else:
+            member = getattr(plugin, declaration["factory" if factory else "handler"])
         if not callable(member):
             raise TypeError("declared plugin member is not callable")
         if factory:

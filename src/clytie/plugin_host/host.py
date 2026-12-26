@@ -46,6 +46,7 @@ from clytie.sdk.types import (
 
 from .context import BackendUnavailable, build_context
 from .dependencies import DependencyError, resolve, stop_order
+from .isolated import IsolatedPackage, ToolFailure
 from .journal import Journals
 from .locking import MetadataLockTimeout, OperationBusy, Operations, file_lock, process_identity
 from .manifests import discover
@@ -142,6 +143,7 @@ class Runtime:
 
 class PluginHost(MigrationMixin):
     failure_type = PluginFailure
+    _offline_tools = frozenset()
 
     def __init__(self, repo_root, home, *, clock, backends=None, log=None, seed=0):
         self.repo_root, self.home = Path(repo_root).resolve(), Path(home).resolve()
@@ -721,7 +723,11 @@ class PluginHost(MigrationMixin):
 
     def _load_class(self, manifest):
         self._serial += 1
-        namespace = f"_clytie_plugin_{self._serial}_{hashlib.sha256(str(manifest.path).encode()).hexdigest()[:16]}"
+        return self._entry(manifest, self._serial)
+
+    @staticmethod
+    def _entry(manifest, serial):
+        namespace = f"_clytie_plugin_{serial}_{hashlib.sha256(str(manifest.path).encode()).hexdigest()[:16]}"
         package = ModuleType(namespace)
         package.__path__ = [str(manifest.path.parent)]
         sys.modules[namespace] = package
@@ -749,6 +755,13 @@ class PluginHost(MigrationMixin):
         plugin_id = manifest.id
         self.operations.require(companion_id, plugin_id)
         key = companion_id, plugin_id
+        isolated = plugin_id in self._offline_tools
+        previous = self.runtimes.get(key)
+        if previous and isinstance(previous.plugin, IsolatedPackage):
+            if previous.plugin.process and previous.plugin.process.returncode is None:
+                return False
+            if previous.status == "quiescing":
+                await self._stop(*key, reason="worker_exit")
         runtime = None
         path = self.snapshots.state_path(*key)
         status, detail = self._before_load(companion_id, manifest.id)
@@ -794,6 +807,8 @@ class PluginHost(MigrationMixin):
                     **permission_notice(companion_id, plugin_id, permission),
                 )
             self.runtimes[key] = runtime
+            if isolated and (restart_from is not None or key in self.unit_configs):
+                raise ToolFailure()
             if restart_from is not None:
                 # A config edit cannot grant permissions or load different plugin code.
                 runtime.granted_permissions = restart_from.granted_permissions
@@ -801,7 +816,10 @@ class PluginHost(MigrationMixin):
                 cls = type(restart_from.plugin)
                 layouts = [{"role": None, "config": override}]
             else:
-                cls, runtime.module_name = self._load_class(manifest)
+                if isolated:
+                    cls = partial(IsolatedPackage, runtime, self.clock, self.log)
+                else:
+                    cls, runtime.module_name = self._load_class(manifest)
                 if key in self.unit_configs:
                     layouts = self.unit_configs[key]
                 else:
@@ -842,11 +860,22 @@ class PluginHost(MigrationMixin):
                 unit.ctx = build_context(self, unit, config, backends)
                 unit.plugin = cls()
                 with bind_scene():
-                    await timed(unit.plugin.start(unit.ctx), self.clock, 10)
+                    await timed(
+                        unit.plugin.start(unit.ctx), self.clock, 10, join_cancelled=isolated
+                    )
             registrations = []
             for index, unit in enumerate(runtime.units):
                 with bind_scene():
-                    registrations.extend(assemble(unit, role=unit.unit_role, primary=index == 0))
+                    registrations.extend(
+                        assemble(
+                            unit,
+                            role=unit.unit_role,
+                            primary=index == 0,
+                            tool_factory=unit.plugin.factory if isolated else None,
+                        )
+                    )
+            if isolated and runtime.plugin.reaper:
+                raise ToolFailure()
             runtime.registrations = tuple(registrations)
             runtime.status = "active"
             if version_check:
@@ -903,7 +932,7 @@ class PluginHost(MigrationMixin):
                         continue
                     try:
                         with bind_scene():
-                            await timed(unit.plugin.stop(), self.clock, 10)
+                            await timed(unit.plugin.stop(), self.clock, 10, join_cancelled=isolated)
                     except (Exception, asyncio.CancelledError) as cleanup_error:
                         self._failure(runtime, "start_cleanup", cleanup_error)
                     finally:
@@ -986,6 +1015,8 @@ class PluginHost(MigrationMixin):
             await self.schedulers[companion_id].remove(plugin_id)
         runtime.stop_errors.clear()
         runtime.status = "stopping"
+        if isinstance(runtime.plugin, IsolatedPackage):
+            runtime.plugin.withdrawn.cancel("stopping")
         await self.emit(
             companion_id,
             "plugin.disabled",
@@ -1014,7 +1045,12 @@ class PluginHost(MigrationMixin):
                         operation = unit.plugin.stop()
                         if lifecycle is not None:
                             operation = lifecycle.callback(operation)
-                        await timed(operation, self.clock, 10)
+                        await timed(
+                            operation,
+                            self.clock,
+                            10,
+                            join_cancelled=isinstance(unit.plugin, IsolatedPackage),
+                        )
                 except Exception as exc:
                     runtime.stop_errors.append(type(exc).__name__)
                     self._failure(runtime, "stop", exc)
@@ -1117,6 +1153,7 @@ class PluginHost(MigrationMixin):
         service_caller=None,
         image_frame=None,
         prepared_assets=None,
+        expected_tool=None,
     ):
         from .invocations import dispatch
 
@@ -1129,6 +1166,8 @@ class PluginHost(MigrationMixin):
             ),
             None,
         )
+        if expected_tool is not None and registration is not expected_tool:
+            raise ToolFailure()
         if registration is None or registration.implementation is None:
             raise PluginFailure("not_assembled")
         if point == "video_reader" and not self.allows_video(companion_id, plugin_id):
@@ -1261,6 +1300,8 @@ class PluginHost(MigrationMixin):
                 if point == "memory.reranker" and len(result) != len(args[1]):
                     raise TypeError("reranker shape does not match request")
                 return result
+        except ToolFailure:
+            raise
         except Exception as exc:
             if point == "video_fetcher":
                 from clytie.sdk import MediaTooLarge, PluginUnavailable
@@ -1469,6 +1510,7 @@ class PluginHost(MigrationMixin):
         try:
             cancel.raise_if_cancelled()
             prepared_assets = {}
+            expected = reg if reg.plugin_id in self._offline_tools else None
             plan = await self.invoke(
                 companion_id,
                 reg.plugin_id,
@@ -1477,6 +1519,7 @@ class PluginHost(MigrationMixin):
                 call,
                 inv,
                 method="prepare",
+                expected_tool=expected,
                 prepared_assets=prepared_assets,
                 scene=inv.conversation.scene,
                 conversation_id=inv.conversation.conversation_id,
@@ -1494,6 +1537,7 @@ class PluginHost(MigrationMixin):
                 inv,
                 cancel,
                 method="execute",
+                expected_tool=expected,
                 prepared_assets=prepared_assets,
                 scene=inv.conversation.scene,
                 conversation_id=inv.conversation.conversation_id,
@@ -1501,6 +1545,8 @@ class PluginHost(MigrationMixin):
             if result.call_id != call.call_id:
                 raise PluginFailure("wrong tool call id")
             return result
+        except ToolFailure as exc:
+            return exc.result(call.call_id)
         except asyncio.CancelledError:
             if not cancel.cancelled:
                 raise
@@ -1634,6 +1680,13 @@ class PluginHost(MigrationMixin):
 
         return await finish_shutdown(self._close_all())
 
+    def pending_workers(self, cid):
+        for (companion, pid), runtime in self.runtimes.items():
+            if companion == cid and isinstance(runtime.plugin, IsolatedPackage):
+                process = runtime.plugin.process
+                if process is not None and process.returncode is None:
+                    yield pid
+
     async def _close_all(self):
         result = {}
         for store in self.upload_stores.values():
@@ -1676,6 +1729,9 @@ class PluginHost(MigrationMixin):
                         row["stopped"].append(pid)
                     else:
                         row["not_stopped"][pid] = reason.copy()
+            # A failed start or stop can leave a worker awaiting confirmed exit.
+            for pid in self.pending_workers(cid):
+                row["not_stopped"].setdefault(pid, {"error": "worker_exit_pending"})
             if cid in self.memory_resources and not any(
                 companion == cid
                 and runtime.status in {"active", "quiescing", "starting", "stopping"}

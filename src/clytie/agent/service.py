@@ -29,6 +29,7 @@ from clytie.kernel.service import record_scope
 from clytie.kernel.task_card import render_task_card
 from clytie.memory.context import MEMORY_TOOLS
 from clytie.plugin_host.invocations import Frame
+from clytie.plugin_host.isolated import IsolatedTool, ToolFailure
 from clytie.plugin_host.material_images import HostedToolResult
 from clytie.plugin_host.memory import bind_scene
 from clytie.plugin_host.registry import requires_sdk_at_least
@@ -283,13 +284,31 @@ class Capability:
         self, host, cid, reg, material_budget=6000, *, image_reader=None, image_frame=None
     ):
         self.host, self.cid, self.reg = host, cid, reg
+        self._isolated = reg if isinstance(reg.implementation, IsolatedTool) else None
         self.material_budget = material_budget
         self.web_allowed = None
         self.image_reader, self.image_frame = image_reader, image_frame
         self.images = FrozenList()
         self.prepared_assets = {}
 
+    def claim_guard(self, plan):
+        registered = any(r is self.reg for r in self.host.registrations(self.cid, "tool"))
+        return self.reg.implementation.claim_guard(plan, registered)
+
     def idempotency_key(self, call, inv):
+        if self._isolated:
+            return self.host.invoke(
+                self.cid,
+                self.reg.plugin_id,
+                "tool",
+                self.reg.key,
+                call,
+                inv,
+                method="idempotency_key",
+                expected_tool=self.reg,
+                scene=inv.conversation.scene,
+                conversation_id=inv.conversation.conversation_id,
+            )
         with bind_scene(inv.conversation.scene, inv.conversation.conversation_id):
             return self.reg.implementation.idempotency_key(call, inv)
 
@@ -307,6 +326,7 @@ class Capability:
             call,
             inv,
             method="prepare",
+            expected_tool=self._isolated,
             image_frame=self.image_frame,
             prepared_assets=self.prepared_assets,
             scene=inv.conversation.scene,
@@ -325,6 +345,7 @@ class Capability:
             inv,
             cancel,
             method="execute",
+            expected_tool=self._isolated,
             image_frame=self.image_frame,
             prepared_assets=self.prepared_assets,
             scene=inv.conversation.scene,
@@ -530,6 +551,26 @@ class Agent:
         from clytie.sdk import PluginUnavailable
 
         from .routing import error
+
+        if method == "generate" and self.host._offline_tools:
+            # Context assembly and route selection can span a worker exit.
+            request = args[0]
+            active = {(r.plugin_id, r.key) for r in self.host.registrations(self.cid, "tool")}
+            missing = {
+                key
+                for key, (pid, _) in self.declarations().items()
+                if pid in self.host._offline_tools and (pid, key) not in active
+            }
+            tools = tuple(spec for spec in request.tools if spec.name not in missing)
+            names = {spec.name for spec in tools}
+            allowed = request.callable_tools
+            if allowed is not None:
+                allowed = tuple(name for name in allowed if name in names)
+            if tools != request.tools or allowed != request.callable_tools:
+                args = (
+                    request.model_copy(update={"tools": tools, "callable_tools": allowed}),
+                    *args[1:],
+                )
 
         selected = (
             [p.asset for m in args[0].messages for p in m.parts if p.type == "image" and p.asset]
@@ -2798,6 +2839,13 @@ class Agent:
 
             await self.kernel.persist(trace, audit_core_tool)
             return ToolResult(data={}, call_id=call.call_id, status="ok", content=content)
+        # Another call from the same model turn may already have lost this worker.
+        if (
+            declared
+            and declared[0] in self.host._offline_tools
+            and not self.host.is_active(self.cid, declared[0])
+        ):
+            return ToolFailure().result(call.call_id)
         reg = next(r for r in self.host.registrations(self.cid, "tool") if r.key == call.tool)
         writing_feed = isinstance(conversation, FeedScene)
         plugin_conversation = (

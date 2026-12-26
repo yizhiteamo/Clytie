@@ -38,16 +38,81 @@ async def _discard(stream):
 
 
 class _Protocol(asyncio.subprocess.SubprocessStreamProtocol):
-    def __init__(self, limit, loop):
+    def __init__(self, limit, loop, withdrawn=None):
         super().__init__(limit, loop)
         self.exited = asyncio.Event()
+        self.withdrawn = withdrawn
 
     def process_exited(self):
+        # 已排队的领取不能等到管道 EOF 才知道原执行者退出。
+        if self.withdrawn is not None:
+            self.withdrawn.cancel("unavailable")
         self.exited.set()
         super().process_exited()
 
 
 class ManagedProcess:
+    @classmethod
+    async def start_worker(cls, script, *, cwd, clock, limit, withdrawn):
+        """Own the interpreter itself. This worker cannot launch business processes."""
+        import sysconfig
+
+        loop = asyncio.get_running_loop()
+        protocol = _Protocol(limit, loop, withdrawn)
+        job = Job()
+        env = {k: v for k, v in os.environ.items() if k.upper() in {"SYSTEMROOT", "WINDIR"}}
+        process = None
+        try:
+            transport, _ = await loop.subprocess_exec(
+                lambda: protocol,
+                getattr(sys, "_base_executable", None) or sys.executable,
+                "-I",
+                "-S",
+                str(script),
+                sysconfig.get_path("purelib"),
+                sysconfig.get_path("platlib"),
+                cwd=cwd,
+                env=env,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            )
+            process = asyncio.subprocess.Process(transport, protocol, loop)
+            job.assign(transport.get_extra_info("subprocess"))
+            # The worker waits for the first host frame before importing any plugin.
+            return cls(process, protocol.exited, job, None, limit, clock, None, _discard)
+        except BaseException:
+            job.close()
+            if process is not None:
+                process.stdin.close()
+                await process.wait()
+            raise
+
+    async def reap_worker(self, *, graceful=False):
+        """A broken pipe alone is not evidence that the worker has exited."""
+        if graceful:
+            self._process.stdin.close()
+            try:
+                await timed(self._exited.wait(), self._clock, 2)
+            except TimeoutError:
+                pass
+        if self.returncode is None:
+            try:
+                self._process.kill()
+            except ProcessLookupError:
+                pass
+        await self.stop(timeout_s=0)
+
+    async def wait_exit(self):
+        await self._exited.wait()
+
+    async def worker_line(self):
+        # The owner must be notified immediately on overrun, before it kills the
+        # interpreter. The ordinary plugin process path owns a separate guard.
+        async with self._read_lock:
+            line = await self._process.stdout.readline()
+            if len(line) > self._limit:
+                raise ValueError("oversized frame")
+            return line
+
     @classmethod
     async def start(
         cls, args, *, env, max_line_bytes, cwd, clock, log, inherit_env=True, stderr_reader=_discard

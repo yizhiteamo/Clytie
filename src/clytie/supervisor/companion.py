@@ -455,7 +455,14 @@ class Companion:
             self._closing = asyncio.create_task(self._stop(mode, orphan=orphan))
 
         async def join():
-            return await asyncio.shield(self._closing)
+            result = await asyncio.shield(self._closing)
+            if not self.host._offline_tools:
+                return result
+            # Shutdown is shared, but an unconfirmed worker can exit between callers.
+            errors = {k: v for k, v in result["not_stopped"].items() if v != "worker_exit_pending"}
+            for pid in self.host.pending_workers(self.cid):
+                errors.setdefault(pid, "worker_exit_pending")
+            return dict(result, state="not_stopped" if errors else "stopped", not_stopped=errors)
 
         return await finish_shutdown(join())
 

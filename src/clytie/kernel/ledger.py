@@ -96,6 +96,10 @@ def dump(value):
     return value.model_dump(mode="json")
 
 
+def cancellation_reason(record):
+    return (record["error"] or {}).get("code") or "cancelled"
+
+
 def material_image_first_frames(row):
     """First-frame flags in the same order as the verified material images."""
     return tuple(row.get("material_first_frames", ()))
@@ -794,8 +798,9 @@ class Ledger:
         invocation_id=None,
         proactive_limit=None,
         light=False,
+        withdrawn=None,
     ):
-        """取消先提交时返回原因字符串。否则返回 (调用, 是否升级为任务)，主动额度耗尽时调用为 None。"""
+        """取消先提交返回原因，执行者已撤下返回 None。否则返回 (调用, 是否升级)，额度耗尽时调用为 None。"""
         with self.transaction():
             r = self.get("record", trace)
             key = [
@@ -809,9 +814,11 @@ class Ledger:
             if found:
                 return found, False
             if r["cancelled"]:
-                return (r["error"] or {}).get("code") or "cancelled"
+                return cancellation_reason(r)
             if r["exec_status"] in EXEC_TERMINAL:
                 raise ValueError("record closed")
+            if withdrawn is not None and withdrawn.cancelled:
+                return None
             proactive_day = None
             if proactive_limit is not None:
                 proactive_day = self.clock.now().astimezone(self.clock.local_tz).date().isoformat()
@@ -884,6 +891,17 @@ class Ledger:
             self.audit("task.slot_acquired", trace_id=trace, wait_seconds=wait_seconds)
             return True
 
+    def expire_task(self, trace):
+        """与授权取消在同一条记录上裁决。只登记首因，不提前结算调用或回合。"""
+        with self.transaction():
+            record = self.get("record", trace)
+            if record["cancelled"]:
+                return cancellation_reason(record)
+            if record["exec_status"] not in EXEC_TERMINAL:
+                record.update(cancelled=True, error={"code": "deadline", "message": ""})
+                self.put("record", trace, record)
+            return "deadline"
+
     def start_invocation(self, invocation_id):
         with self.transaction():
             inv = self.get("invocation", invocation_id)
@@ -900,7 +918,8 @@ class Ledger:
             self.put("record", r["trace_id"], r)
         return True
 
-    def finish_invocation(self, invocation_id, result):
+    def finish_invocation(self, invocation_id, result, *, worker_failed=False):
+        """返回是否首次结算。隔离执行者故障前取消已提交时，返回取消原因。"""
         with self.transaction():
             inv = self.get("invocation", invocation_id)
             first_frames = ()
@@ -924,6 +943,18 @@ class Ledger:
                     content = dump(result)
                 self.audit("late_result", trace_id=inv["trace_id"], content=content)
                 return False
+            reason = None
+            if worker_failed:
+                record = self.get("record", inv["trace_id"])
+                if record["cancelled"]:
+                    reason = cancellation_reason(record)
+                    result = result.model_copy(
+                        update={
+                            "status": "cancelled",
+                            "content": "",
+                            "error": {"code": reason, "message": ""},
+                        }
+                    )
             inv.update(
                 status=result.status,
                 result=dump(result),
@@ -939,7 +970,7 @@ class Ledger:
                 inv["web_shareable"] = result.shareable
                 inv["result"]["material"]["images"] = []
             self.put("invocation", invocation_id, inv)
-        return True
+        return reason or True
 
     def _register(self, r, intents, *, reaction=None):
         if (r["exec_status"] in EXEC_TERMINAL or r["cancelled"]) and reaction is None:

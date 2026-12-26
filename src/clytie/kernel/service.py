@@ -8,15 +8,16 @@ from datetime import datetime, timedelta
 from uuid import uuid4
 
 from clytie.backup.coordination import run_sync
+from clytie.plugin_host.isolated import ToolCallScope, ToolFailure
 from clytie.plugin_host.material_images import HostedToolResult, tool_deadline
-from clytie.plugin_host.support import HostLog
+from clytie.plugin_host.support import HostLog, finish_cleanup
 from clytie.sdk import CancelToken
 from clytie.sdk.types import BusEvent, Denial, Invocation, TaskSummary, ToolResult
 
 from .delivery import Delivery, OwnedFinalization
 from .events import EventBus, background
 from .feed import feed_conversation
-from .ledger import EXEC_TERMINAL, dump
+from .ledger import EXEC_TERMINAL, cancellation_reason, dump
 from .projection import capability_origin, visible
 from .query import record_timings
 from .queue import ConversationQueue, TaskSlots
@@ -227,6 +228,8 @@ class Kernel:
 
         def cancel():
             state["cancelled"] = True
+            if scope := state.get("isolated"):
+                scope.waiter.cancel("cancelled")
             self.task_slots.cancel_wait(trace)
             if state["executing"]:
                 state["task"].cancel()
@@ -257,6 +260,8 @@ class Kernel:
                 returned = True
                 return result
             finally:
+                if scope := state.get("isolated"):
+                    scope.close()
                 # Standalone calls have no submitted record worker to unwind.
                 if (
                     (not returned or state["cancelled"])
@@ -332,20 +337,6 @@ class Kernel:
 
         if denial := access_denial():
             return denial
-        key = capability.idempotency_key(call, invocation)
-        complete_key = [
-            self.ledger.companion_id,
-            plugin_id,
-            call.tool,
-            r["source_event_id"] or trace,
-            key,
-        ]
-        existing = await finalization.persist(self.ledger.find_invocation, complete_key)
-        if existing:
-            return await finalization.persist(self._existing, existing)
-        plan = await capability.prepare(call, invocation)
-        if isinstance(plan, Denial):
-            return plan
 
         def cancelled_result(reason="cancelled"):
             return ToolResult(
@@ -356,6 +347,50 @@ class Kernel:
                 error={"code": reason, "message": ""},
             )
 
+        scope = None
+        if getattr(capability, "_isolated", None) is not None:
+            if state["cancelled"]:
+                return cancelled_result()
+            token = self.tokens.setdefault(trace, CancelToken())
+            if r["cancelled"]:
+                token.cancel(cancellation_reason(r))
+                return cancelled_result(token.reason)
+
+            async def expire():
+                if not token.cancelled:
+                    token.cancel(await finalization.persist(self.ledger.expire_task, trace))
+
+            scope = state["isolated"] = ToolCallScope(token, r["deadline"], finalization, expire)
+        key = capability.idempotency_key(call, invocation)
+        if scope:
+            try:
+                key = await key
+            except ToolFailure as exc:
+                if scope.waiter.cancelled:
+                    return cancelled_result(scope.waiter.reason)
+                return exc.result(call.call_id)
+        complete_key = [
+            self.ledger.companion_id,
+            plugin_id,
+            call.tool,
+            r["source_event_id"] or trace,
+            key,
+        ]
+        existing = await finalization.persist(self.ledger.find_invocation, complete_key)
+        if existing:
+            return await finalization.persist(self._existing, existing)
+        try:
+            plan = await capability.prepare(call, invocation)
+        except ToolFailure as exc:
+            if not scope:
+                raise
+            if scope.waiter.cancelled:
+                return cancelled_result(scope.waiter.reason)
+            return exc.result(call.call_id)
+        if isinstance(plan, Denial):
+            return plan
+        if scope and scope.waiter.cancelled:
+            return cancelled_result(scope.waiter.reason)
         if state["cancelled"]:
             return cancelled_result()
         seconds = timeout_s or self.config.get("tasks", {}).get("default_deadline_seconds", 600)
@@ -373,7 +408,10 @@ class Kernel:
             schema=schema or {},
             proactive_limit=proactive_limit,
             light=light,
+            **({"withdrawn": capability.claim_guard(plan)} if scope else {}),
         )
+        if claim is None:
+            return ToolFailure().result(call.call_id)
         if isinstance(claim, str):
             # 领取事务可能先于取消通知看到已提交的取消。
             token = self.tokens.setdefault(trace, CancelToken())
@@ -461,7 +499,20 @@ class Kernel:
             remaining = (deadline_at - self.clock.now()).total_seconds()
             binding = tool_deadline.set(self.clock.monotonic() + remaining)
             try:
+                if scope and remaining <= 0:
+                    # 同一截止由外层计时器裁决，不再派发执行。
+                    await token.wait()
+                    return cancelled_result(token.reason)
                 result = await capability.execute(plan, invocation, token.child())
+                if scope and token.cancelled and result.status == "cancelled":
+                    return cancelled_result(token.reason)
+            except ToolFailure as exc:
+                if not scope:
+                    raise
+                if token.cancelled:
+                    return cancelled_result(token.reason)
+                scope.worker_failed = True
+                return exc.result(call.call_id)
             finally:
                 tool_deadline.reset(binding)
             if light and result.assets:
@@ -511,7 +562,12 @@ class Kernel:
                 async def late():
                     try:
                         value = await task
-                    except (Exception, asyncio.CancelledError):
+                    except asyncio.CancelledError:
+                        # Cancellation can interrupt handoff after the channel validated the reply.
+                        if not scope or scope.decoded is None:
+                            return
+                        value = scope.decoded
+                    except Exception:
                         return
                     await finalization.persist(
                         self.ledger.finish_invocation, inv["invocation_id"], value
@@ -523,17 +579,34 @@ class Kernel:
             await asyncio.shield(finalizer)
             return result
 
+        async def wait_grace(expiring):
+            await self.clock.sleep(self.grace)
+            # 存储排队不能延长执行者的宽限。首因仍等真实事务返回。
+            if expiring and not task.done():
+                task.cancel()
+                return True
+            return False
+
         try:
             done, _ = await asyncio.wait(
                 {task, deadline, cancelled}, return_when=asyncio.FIRST_COMPLETED
             )
             if task not in done:
-                if deadline in done:
+                expiring = deadline in done and scope is not None and not token.cancelled
+                if deadline in done and not scope:
                     token.cancel("deadline")
-                grace = asyncio.create_task(self.clock.sleep(self.grace))
+                grace = asyncio.create_task(wait_grace(expiring))
                 try:
+                    if expiring:
+                        try:
+                            _, interrupted = await finish_cleanup(scope.expire())
+                        except Exception:
+                            finalization.track(task).cancel()
+                            raise
+                        if interrupted:
+                            raise asyncio.CancelledError
                     done, _ = await asyncio.wait({task, grace}, return_when=asyncio.FIRST_COMPLETED)
-                    if task not in done:
+                    if task not in done or (grace in done and grace.result()):
                         return await cancel_invocation()
                 finally:
                     grace.cancel()
@@ -562,8 +635,14 @@ class Kernel:
                 )
             settled = True
             finished = await finalization.persist(
-                self.ledger.finish_invocation, inv["invocation_id"], result
+                self.ledger.finish_invocation,
+                inv["invocation_id"],
+                result,
+                **({"worker_failed": True} if scope and scope.worker_failed else {}),
             )
+            if isinstance(finished, str):
+                token.cancel(finished)
+                return cancelled_result(finished)
             if (
                 finished
                 and isinstance(result, HostedToolResult)
@@ -718,7 +797,12 @@ class Kernel:
             return target
         trace = target["trace_id"]
         token = self.tokens.setdefault(trace, CancelToken())
-        token.cancel("cancelled")
+        # 截止可能已提交，通知尚未到达。已终态记录只取消待交付内容。
+        token.cancel(
+            cancellation_reason(target)
+            if target["exec_status"] not in EXEC_TERMINAL
+            else "cancelled"
+        )
         for intent in await self.persist(trace, self.ledger.intents, trace):
             if not intent["status_reaction"] and not self.delivery.group_started(intent):
                 code = (

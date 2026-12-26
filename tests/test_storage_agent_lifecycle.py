@@ -10,6 +10,7 @@ import yaml
 
 from clytie.backup.coordination import run_sync
 from clytie.kernel.ledger import Ledger
+from clytie.plugin_host import PluginHost
 from clytie.sdk.behavior import Defer
 from clytie.sdk.testing import MockClock
 from clytie.sdk.types import ModelTurn
@@ -208,8 +209,10 @@ async def test_record_reuses_last_slot_for_model_and_delivery(tmp_path):
                 owner.release_finalizer(token, executor_finished=True, obligations_complete=True)
 
 
-@pytest.mark.parametrize("source", ["reply", "shutdown"])
+@pytest.mark.parametrize("source", ["reply", "shutdown", "isolated_reply"])
 async def test_cancel_before_tool_claim_releases_finalizer(tmp_path, monkeypatch, source):
+    if source == "isolated_reply":
+        monkeypatch.setattr(PluginHost, "_offline_tools", frozenset({"echo-tool"}))
     async with ready_runtime(tmp_path, home_factory=echo_home) as runtime:
         owner, kernel, agent = runtime.storage_owner, runtime.kernel, runtime.agent
         ledger = kernel.ledger
@@ -232,8 +235,13 @@ async def test_cancel_before_tool_claim_releases_finalizer(tmp_path, monkeypatch
         execute = AsyncMock(wraps=echo.execute)
 
         async def hold(call, invocation):
+            # 隔离路径已经收到进程的有效计划，推迟交还内核，模拟取消先提交。
+            if source == "isolated_reply":
+                plan = await prepare(call, invocation)
             entered.set()
             await release.wait()
+            if source == "isolated_reply":
+                return plan
             return await prepare(call, invocation)
 
         monkeypatch.setattr(echo, "prepare", hold)
@@ -281,7 +289,7 @@ async def test_cancel_before_tool_claim_releases_finalizer(tmp_path, monkeypatch
             await spin(entered.is_set)
             action = asyncio.create_task(
                 agent.receive(inbound(runtime, text="停", reply_to=incoming.message.ref))
-                if source == "reply"
+                if source != "shutdown"
                 else runtime.stop(mode="cancel")
             )
             await spin(lambda: kernel.tokens[trace].cancelled)
@@ -292,7 +300,7 @@ async def test_cancel_before_tool_claim_releases_finalizer(tmp_path, monkeypatch
             runtime.on_storage_close = defer_assertion_failure
         finally:
             release.set()
-        if source == "reply":
+        if source != "shutdown":
             await action
             await agent.drain()
             action = asyncio.create_task(runtime.stop(mode="wait"))
