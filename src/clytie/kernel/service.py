@@ -503,6 +503,7 @@ class Kernel:
                     raise
                 if token.cancelled:
                     return cancelled_result(token.reason)
+                scope.worker_failed = True
                 return exc.result(call.call_id)
             finally:
                 tool_deadline.reset(binding)
@@ -553,7 +554,12 @@ class Kernel:
                 async def late():
                     try:
                         value = await task
-                    except (Exception, asyncio.CancelledError):
+                    except asyncio.CancelledError:
+                        # Cancellation can interrupt handoff after the channel validated the reply.
+                        if not scope or scope.decoded is None:
+                            return
+                        value = scope.decoded
+                    except Exception:
                         return
                     await finalization.persist(
                         self.ledger.finish_invocation, inv["invocation_id"], value
@@ -604,8 +610,14 @@ class Kernel:
                 )
             settled = True
             finished = await finalization.persist(
-                self.ledger.finish_invocation, inv["invocation_id"], result
+                self.ledger.finish_invocation,
+                inv["invocation_id"],
+                result,
+                **({"worker_failed": True} if scope and scope.worker_failed else {}),
             )
+            if isinstance(finished, str):
+                token.cancel(finished)
+                return cancelled_result(finished)
             if (
                 finished
                 and isinstance(result, HostedToolResult)

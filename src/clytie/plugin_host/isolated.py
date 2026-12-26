@@ -45,6 +45,8 @@ class ToolCallScope:
         self.deadline = datetime.fromisoformat(deadline) if deadline else None
         self.remaining = 10
         self.finalization = finalization
+        self.decoded = None
+        self.worker_failed = False
         self.binding = _current.set(self)
 
     def close(self):
@@ -265,16 +267,7 @@ class IsolatedPackage:
         raise ValueError("invalid tool response")
 
     async def request(self, op, call_id, payload, cancel=None):
-        if self.reaper is not None:
-            raise ToolFailure()
-        if self.busy:
-            raise ToolFailure("tool_busy")
         start = self.clock.monotonic()
-        identity = [self.run, uuid4().hex, op, call_id]
-        try:
-            message = frame(identity, "call", payload)
-        except (ValueError, TypeError, RecursionError):
-            raise ToolFailure() from None
         scope = _current.get() if call_id is not None else None
         preparing = op in {"idempotency_key", "prepare"}
         if scope and preparing:
@@ -286,13 +279,25 @@ class IsolatedPackage:
             seconds = None  # 内核已有执行截止及宽限，生命周期由宿主计时。
         else:
             seconds = 10
+        if self.reaper is not None:
+            raise ToolFailure()
+        if self.busy:
+            raise ToolFailure("tool_busy")
+        identity = [self.run, uuid4().hex, op, call_id]
+        try:
+            message = frame(identity, "call", payload)
+        except (ValueError, TypeError, RecursionError):
+            raise ToolFailure() from None
         self.pending = asyncio.get_running_loop().create_future()
         self.identity, self.sequence = identity, 0
 
         async def exchange():
             await self.process.write(message)
             kind, value = await asyncio.shield(self.pending)
-            return self._decode(op, call_id, kind, value)
+            result = self._decode(op, call_id, kind, value)
+            if scope and op == "execute":
+                scope.decoded = result
+            return result
 
         async def expire():
             await self.clock.sleep(max(0, start + seconds - self.clock.monotonic()))

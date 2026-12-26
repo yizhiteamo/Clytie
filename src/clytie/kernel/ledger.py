@@ -903,7 +903,8 @@ class Ledger:
             self.put("record", r["trace_id"], r)
         return True
 
-    def finish_invocation(self, invocation_id, result):
+    def finish_invocation(self, invocation_id, result, *, worker_failed=False):
+        """返回是否首次结算。隔离执行者故障前取消已提交时，返回取消原因。"""
         with self.transaction():
             inv = self.get("invocation", invocation_id)
             first_frames = ()
@@ -927,6 +928,18 @@ class Ledger:
                     content = dump(result)
                 self.audit("late_result", trace_id=inv["trace_id"], content=content)
                 return False
+            reason = None
+            if worker_failed:
+                record = self.get("record", inv["trace_id"])
+                if record["cancelled"]:
+                    reason = (record["error"] or {}).get("code") or "cancelled"
+                    result = result.model_copy(
+                        update={
+                            "status": "cancelled",
+                            "content": "",
+                            "error": {"code": reason, "message": ""},
+                        }
+                    )
             inv.update(
                 status=result.status,
                 result=dump(result),
@@ -942,7 +955,7 @@ class Ledger:
                 inv["web_shareable"] = result.shareable
                 inv["result"]["material"]["images"] = []
             self.put("invocation", invocation_id, inv)
-        return True
+        return reason or True
 
     def _register(self, r, intents, *, reaction=None):
         if (r["exec_status"] in EXEC_TERMINAL or r["cancelled"]) and reaction is None:

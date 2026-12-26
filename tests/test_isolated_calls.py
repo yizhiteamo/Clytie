@@ -8,13 +8,23 @@ import pytest
 
 from clytie.agent.service import Capability
 from clytie.backup.coordination import run_sync
+from clytie.kernel import service
+from clytie.kernel.ledger import Ledger
 from clytie.plugin_host import PluginHost
 from clytie.sdk.types import ToolCall
 
 from .host_helpers import enable, host
 from .test_agent import event, finish, make_agent
 from .test_agent_acceptance import ECHO
-from .test_isolated_tools import check_exit, install_probe, observe_echo, request, select, wait_for
+from .test_isolated_tools import (
+    check_exit,
+    install_probe,
+    observe_echo,
+    request,
+    select,
+    tool_message,
+    wait_for,
+)
 from .test_kernel_service import Capability as LocalTool
 from .test_kernel_service import new_record, setup
 from .test_storage_kernel import owned_kernel
@@ -383,3 +393,168 @@ async def test_cancelled_waiter_keeps_reservation_until_confirmed_exit(tmp_path,
             await reap()
             await h.close()
         await wait_for(lambda: kernel.ledger._owner.status()["finalizers"] == 0)
+
+
+async def invoke_worker(kernel, h, reg, inv, text, **kwargs):
+    tool = Capability(h, inv.companion_id, reg)
+    call = ToolCall(call_id="same", tool=reg.key, arguments={"text": text})
+    return await kernel.execute(inv.trace_id, reg.plugin_id, call, tool, inv, **kwargs)
+
+
+@pytest.mark.parametrize("cancel_first", [True, False])
+async def test_worker_failure_respects_committed_cancellation(tmp_path, monkeypatch, cancel_first):
+    select(monkeypatch)
+    directory = install_probe(tmp_path)
+    async with owned_kernel(tmp_path) as (kernel, channel):
+        ledger = kernel.ledger
+        h = host(tmp_path, clock=kernel.clock)
+        task = cancel = None
+        committed, notify = asyncio.Event(), asyncio.Event()
+
+        async def delay_notice(store, command, *args, **kwargs):
+            result = await run_sync(store, command, *args, **kwargs)
+            if command == kernel._cancel_target:
+                # 取消事务已经提交，仅暂停通知令牌。
+                committed.set()
+                await notify.wait()
+            return result
+
+        monkeypatch.setattr(service, "run_sync", delay_notice)
+        try:
+            worker = (await enable(h, "probe-tool")).plugin
+            (reg,) = h.registrations("companion_a", "tool")
+            _, inv, _ = await new_record(kernel)
+            trace = inv.trace_id
+            task = asyncio.create_task(invoke_worker(kernel, h, reg, inv, "stuck"))
+            await wait_for((directory / "execute").exists)
+            if not cancel_first:
+                worker.process._process.kill()
+                await wait_for(task.done)
+            cancel = asyncio.create_task(kernel.cancel(inv.companion_id, inv.actor, "test_group"))
+            await wait_for(committed.is_set)
+            assert (await run_sync(ledger, ledger.get, "record", trace))["cancelled"]
+            assert not kernel.tokens[trace].cancelled
+            if cancel_first:
+                worker.process._process.kill()
+            await wait_for(task.done)
+            notify.set()
+            assert await cancel == "cancelled"
+            result = await task
+            await check_exit(worker)
+            await kernel.reactions.drain()
+            await wait_for(lambda: ledger._owner.status()["finalizers"] == 0)
+            (entry,) = await run_sync(ledger, ledger.rows, "invocation")
+            expected = ("cancelled", "cancelled") if cancel_first else ("error", "tool_failed")
+            assert (entry["status"], entry["error"]["code"]) == expected
+            assert (result.status, result.error.code) == expected
+            record = await run_sync(ledger, ledger.get, "record", trace)
+            assert record["exec_status"] == "cancelled"
+            assert not channel.text and channel.calls[-1].emoji == kernel.reactions.emojis["failed"]
+        finally:
+            notify.set()
+            (directory / "release").touch()
+            await asyncio.gather(*(t for t in (task, cancel) if t), return_exceptions=True)
+            await h.close()
+
+
+async def test_cancelling_at_decoded_reply_keeps_one_late_result(tmp_path, monkeypatch):
+    select(monkeypatch)
+    async with owned_kernel(tmp_path) as (kernel, _):
+        kernel.reactions.enabled = False
+        ledger = kernel.ledger
+        h = host(tmp_path, clock=kernel.clock)
+        try:
+            worker = (await enable(h, "echo-tool")).plugin
+            (reg,) = h.registrations("companion_a", "tool")
+            decode = worker._decode
+
+            async def run(text):
+                _, inv, _ = await new_record(kernel, name=text)
+                return await invoke_worker(kernel, h, reg, inv, text)
+
+            def cancel_on_reply(op, *args):
+                result = decode(op, *args)
+                if op == "execute":
+                    # 已经解码成功，外层等待恰在结果交还前取消。
+                    first.cancel()
+                return result
+
+            during_audit = []
+            audit = Ledger.audit
+
+            def observe(self, kind, **kwargs):
+                if kind == "late_result":
+                    during_audit.append(ledger._owner.status()["finalizers"])
+                return audit(self, kind, **kwargs)
+
+            monkeypatch.setattr(Ledger, "audit", observe)
+            with monkeypatch.context() as patch:
+                patch.setattr(worker, "_decode", cancel_on_reply)
+                first = asyncio.create_task(run("late"))
+                await wait_for(first.done)
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+            await wait_for(lambda: ledger._owner.status()["finalizers"] == 0)
+            (entry,) = await run_sync(ledger, ledger.rows, "invocation")
+            assert entry["status"] == "cancelled"
+            assert (await run("next")).content == "next"
+            audits = await run_sync(ledger, ledger.rows, "audit")
+            late = [a for a in audits if a["kind"] == "late_result"]
+            assert [(a["trace_id"], a["content"]["content"]) for a in late] == [
+                (entry["trace_id"], "late")
+            ]
+            assert during_audit == [1]
+        finally:
+            await h.close()
+
+
+@pytest.mark.parametrize("elapsed", [9, 10])
+async def test_busy_worker_does_not_extend_task_deadline(tmp_path, monkeypatch, elapsed):
+    directory = install_probe(tmp_path)
+    monkeypatch.setattr(PluginHost, "_offline_tools", frozenset({"probe-tool"}))
+    agent, channel, model = await make_agent(
+        tmp_path, ECHO, request(), changes={"tasks": {"default_deadline_seconds": 10}}
+    )
+    kernel = agent.kernel
+    busy = None
+    try:
+        worker = (await enable(agent.host, "probe-tool")).plugin
+        agent.config["plugins"]["probe-tool"] = {"enabled": True}
+        reg = next(r for r in agent.host.registrations(agent.cid, "tool") if r.key == "probe")
+        _, inv, _ = await new_record(kernel)
+        busy = asyncio.create_task(
+            invoke_worker(kernel, agent.host, reg, inv, "stuck", timeout_s=60)
+        )
+        await wait_for((directory / "execute").exists)
+        execute = agent.execute
+
+        async def schedule(trace, conversation, actor, call, *args, **kwargs):
+            # 前一个工具已领取并开始计时，推进到第二次调用的边界。
+            if call.tool == "probe":
+                agent.clock.advance(elapsed)
+            return await execute(trace, conversation, actor, call, *args, **kwargs)
+
+        monkeypatch.setattr(agent, "execute", schedule)
+        trace = await agent.receive(event(agent))
+        await agent.drain()
+        assert worker.busy and not busy.done()
+        (directory / "release").touch()
+        await wait_for(busy.done)
+        assert (await busy).status == "ok"
+        await kernel.seal(inv.trace_id, "ok")
+        record = agent.ledger.get("record", trace)
+        intents = [i for i in agent.ledger.intents(trace) if not i["status_reaction"]]
+        calls = agent.ledger.rows("invocation")
+        assert [i["tool"] for i in calls if i["trace_id"] == trace] == ["echo"]
+        if elapsed == 10:
+            assert (record["exec_status"], len(model.requests), len(intents)) == ("cancelled", 2, 0)
+            assert kernel.tokens[trace].reason == "deadline" and not channel.sent
+        else:
+            assert record["exec_status"] == "ok" and len(model.requests) == 3
+            assert tool_message(model.requests[-1]) == "工具正在忙"
+            assert len(intents) == len(channel.sent) == 1 and intents[0]["status"] == "sent"
+    finally:
+        (directory / "release").touch()
+        if busy:
+            await asyncio.gather(busy, return_exceptions=True)
+        await finish(agent)
