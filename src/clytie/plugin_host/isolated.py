@@ -3,7 +3,6 @@
 import asyncio
 import json
 import math
-import threading
 from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
@@ -40,28 +39,24 @@ _current = ContextVar("isolated_call", default=None)
 class ToolCallScope:
     """仅在内核为一次工具调用创建的独立任务中绑定。"""
 
-    def __init__(self, token, deadline, finalization):
-        self.token = token
+    def __init__(self, token, deadline, finalization, expire):
         self.waiter = token.child()
         self.deadline = datetime.fromisoformat(deadline) if deadline else None
         self.remaining = 10
         self.finalization = finalization
         self.decoded = None
         self.worker_failed = False
-        self.cancel_committed = threading.Event()
+        self.expire = expire
         self.binding = _current.set(self)
 
     def close(self):
         _current.reset(self.binding)
 
-    def deadline_reason(self):
-        return "cancelled" if self.cancel_committed.is_set() else "deadline"
-
-    def budget(self, clock):
+    async def budget(self, clock):
         if self.deadline:
             left = (self.deadline - clock.now()).total_seconds()
             if left <= 0:
-                self.token.cancel(self.deadline_reason())
+                await self.expire()
             return min(left, self.remaining)
         return self.remaining
 
@@ -278,7 +273,7 @@ class IsolatedPackage:
         preparing = op in {"idempotency_key", "prepare"}
         if scope and preparing:
             cancel = scope.waiter
-            seconds = scope.budget(self.clock)
+            seconds = await scope.budget(self.clock)
             if cancel.cancelled:
                 raise ToolFailure()
         elif scope or call_id is None:
@@ -347,10 +342,10 @@ class IsolatedPackage:
                 self.wake.cancel()
                 self.wake = None
             self.identity = self.pending = None
-            if scope:
-                if preparing:
-                    scope.remaining -= self.clock.monotonic() - start
-                    scope.budget(self.clock)
-                if self.reaper is not None and not self.reaper.done():
-                    scope.finalization.track(self.reaper)
+            if scope and self.reaper is not None and not self.reaper.done():
+                scope.finalization.track(self.reaper)
+            if scope and preparing:
+                scope.remaining -= self.clock.monotonic() - start
             await asyncio.gather(*waits, return_exceptions=True)
+            if scope and preparing:
+                await scope.budget(self.clock)

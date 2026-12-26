@@ -2,6 +2,9 @@
 
 import asyncio
 import json
+import sqlite3
+import threading
+from contextlib import closing, contextmanager
 from datetime import timedelta
 
 import pytest
@@ -14,6 +17,7 @@ from clytie.plugin_host import PluginHost
 from clytie.sdk.types import ToolCall
 
 from .host_helpers import enable, host
+from .process_timeouts import PROCESS_WAIT_TIMEOUT
 from .test_agent import event, finish, make_agent
 from .test_agent_acceptance import ECHO
 from .test_isolated_tools import (
@@ -401,9 +405,23 @@ async def invoke_worker(kernel, h, reg, inv, text, **kwargs):
     return await kernel.execute(inv.trace_id, reg.plugin_id, call, tool, inv, **kwargs)
 
 
+def delay_cancel_notice(kernel, monkeypatch):
+    committed, notify = asyncio.Event(), asyncio.Event()
+
+    async def delay_notice(store, command, *args, **kwargs):
+        result = await run_sync(store, command, *args, **kwargs)
+        if command == kernel._cancel_target:
+            committed.set()
+            await notify.wait()
+        return result
+
+    monkeypatch.setattr(service, "run_sync", delay_notice)
+    return committed, notify
+
+
 @pytest.mark.parametrize(
     "order",
-    ["cancel_only", "failure_first", "commit_first", "deadline_first", "notice_first"],
+    ["cancel_only", "failure_first", "commit_first", "deadline_first", "notice_first", "in_owner"],
 )
 async def test_worker_failure_respects_committed_cancellation(tmp_path, monkeypatch, order):
     select(monkeypatch)
@@ -412,17 +430,8 @@ async def test_worker_failure_respects_committed_cancellation(tmp_path, monkeypa
         ledger = kernel.ledger
         h = host(tmp_path, clock=kernel.clock)
         task = cancel = None
-        committed, notify = asyncio.Event(), asyncio.Event()
-
-        async def delay_notice(store, command, *args, **kwargs):
-            result = await run_sync(store, command, *args, **kwargs)
-            if command == kernel._cancel_target:
-                # 取消事务已经提交，仅暂停通知令牌。
-                committed.set()
-                await notify.wait()
-            return result
-
-        monkeypatch.setattr(service, "run_sync", delay_notice)
+        committed, notify = delay_cancel_notice(kernel, monkeypatch)
+        paused, release = threading.Event(), threading.Event()
         try:
             worker = (await enable(h, "probe-tool")).plugin
             (reg,) = h.registrations("companion_a", "tool")
@@ -437,18 +446,42 @@ async def test_worker_failure_respects_committed_cancellation(tmp_path, monkeypa
                 await wait_for(task.done)
             if order == "deadline_first":
                 await kernel.clock.advance_and_drain(0.125)
+                await wait_for(lambda: token.cancelled)
                 assert token.reason == "deadline"
+            if order == "in_owner":
+                transaction = Ledger.transaction
+
+                @contextmanager
+                def pause_after_commit(self):
+                    with transaction(self):
+                        yield
+                    if not paused.is_set() and self.get("record", trace)["cancelled"]:
+                        paused.set()
+                        assert release.wait(PROCESS_WAIT_TIMEOUT)
+
+                monkeypatch.setattr(Ledger, "transaction", pause_after_commit)
             cancel = asyncio.create_task(kernel.cancel(inv.companion_id, inv.actor, "test_group"))
+            if order == "in_owner":
+                await wait_for(paused.is_set)
+                uri = (tmp_path / "ledger.sqlite3").as_uri() + "?mode=ro"
+                with closing(sqlite3.connect(uri, uri=True)) as db:
+                    (data,) = db.execute("SELECT data FROM record WHERE id=?", (trace,)).fetchone()
+                    assert json.loads(data)["cancelled"]
+                assert not token.cancelled and not committed.is_set()
+                await kernel.clock.advance_and_drain(0.125)
+                release.set()
             await wait_for(committed.is_set)
             assert (await run_sync(ledger, ledger.get, "record", trace))["cancelled"]
-            if order != "deadline_first":
+            if order not in ("deadline_first", "in_owner"):
                 assert not token.cancelled
             if order == "notice_first":
                 notify.set()
                 await wait_for(lambda: token.cancelled)
             if order in ("commit_first", "notice_first"):
                 await kernel.clock.advance_and_drain(0.125)
-                assert token.cancelled
+            if order in ("commit_first", "notice_first", "in_owner"):
+                await wait_for(lambda: token.cancelled)
+                assert token.reason == "cancelled"
             if order != "failure_first":
                 assert not task.done() and worker.process.returncode is None
                 worker.process._process.kill()
@@ -475,10 +508,56 @@ async def test_worker_failure_respects_committed_cancellation(tmp_path, monkeypa
             assert record["exec_status"] == "cancelled"
             assert not channel.text and channel.calls[-1].emoji == kernel.reactions.emojis["failed"]
         finally:
+            release.set()
             notify.set()
             (directory / "release").touch()
             await asyncio.gather(*(t for t in (task, cancel) if t), return_exceptions=True)
             await h.close()
+    assert ledger._owner.status()["finalizers"] == 0
+
+
+async def test_next_tool_inherits_committed_cancel_before_deadline(tmp_path, monkeypatch):
+    select(monkeypatch)
+    directory = install_probe(tmp_path)
+    async with owned_kernel(tmp_path) as (kernel, channel):
+        ledger = kernel.ledger
+        h = host(tmp_path, clock=kernel.clock)
+        committed, notify = delay_cancel_notice(kernel, monkeypatch)
+        cancel = None
+        try:
+            worker = (await enable(h, "probe-tool")).plugin
+            (reg,) = h.registrations("companion_a", "tool")
+            _, inv, _ = await new_record(kernel)
+            trace = inv.trace_id
+            call = ToolCall(call_id="first", tool="local", arguments={})
+            result = await kernel.execute(
+                trace, "local-tool", call, LocalTool(kernel.clock), inv, timeout_s=10
+            )
+            assert result.status == "ok"
+            previous = await run_sync(ledger, ledger.rows, "invocation")
+            await kernel.clock.advance_and_drain(9.875)
+            cancel = asyncio.create_task(kernel.cancel(inv.companion_id, inv.actor, "test_group"))
+            await wait_for(committed.is_set)
+            await kernel.clock.advance_and_drain(0.125)
+            token = kernel.tokens[trace]
+            assert not token.cancelled
+            result = await invoke_worker(kernel, h, reg, inv, "ok")
+            assert result.status == result.error.code == token.reason == "cancelled"
+            assert not (directory / "key").exists() and not (directory / "execute").exists()
+            notify.set()
+            assert await cancel == "cancelled"
+            await kernel.reactions.drain()
+            assert await run_sync(ledger, ledger.rows, "invocation") == previous
+            assert all(i["status_reaction"] for i in await run_sync(ledger, ledger.intents, trace))
+            assert (
+                not channel.text and not kernel.task_slots.running and not kernel.task_slots.pending
+            )
+        finally:
+            notify.set()
+            if cancel:
+                await asyncio.gather(cancel, return_exceptions=True)
+            await h.close()
+        await check_exit(worker)
     assert ledger._owner.status()["finalizers"] == 0
 
 

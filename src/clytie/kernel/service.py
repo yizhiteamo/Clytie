@@ -10,14 +10,14 @@ from uuid import uuid4
 from clytie.backup.coordination import run_sync
 from clytie.plugin_host.isolated import ToolCallScope, ToolFailure
 from clytie.plugin_host.material_images import HostedToolResult, tool_deadline
-from clytie.plugin_host.support import HostLog
+from clytie.plugin_host.support import HostLog, finish_cleanup
 from clytie.sdk import CancelToken
 from clytie.sdk.types import BusEvent, Denial, Invocation, TaskSummary, ToolResult
 
 from .delivery import Delivery, OwnedFinalization
 from .events import EventBus, background
 from .feed import feed_conversation
-from .ledger import EXEC_TERMINAL, dump
+from .ledger import EXEC_TERMINAL, cancellation_reason, dump
 from .projection import capability_origin, visible
 from .query import record_timings
 from .queue import ConversationQueue, TaskSlots
@@ -82,7 +82,6 @@ class Kernel:
         self.duplicates = 0
         self.conversation_scenes = {}
         self.record_tasks = {}
-        self._isolated_cancels = {}
         self.history_starts = {}
 
     async def start(self):
@@ -262,11 +261,6 @@ class Kernel:
                 return result
             finally:
                 if scope := state.get("isolated"):
-                    remaining = self._isolated_cancels[trace] - {scope.cancel_committed}
-                    if remaining:
-                        self._isolated_cancels[trace] = remaining
-                    else:
-                        del self._isolated_cancels[trace]
                     scope.close()
                 # Standalone calls have no submitted record worker to unwind.
                 if (
@@ -357,13 +351,16 @@ class Kernel:
         if getattr(capability, "_isolated", None) is not None:
             if state["cancelled"]:
                 return cancelled_result()
-            scope = state["isolated"] = ToolCallScope(
-                self.tokens.setdefault(trace, CancelToken()), r["deadline"], finalization
-            )
-            # 同一记录可有并发调用。事件循环替换集合，存储线程只读对应快照。
-            self._isolated_cancels[trace] = self._isolated_cancels.get(trace, set()) | {
-                scope.cancel_committed
-            }
+            token = self.tokens.setdefault(trace, CancelToken())
+            if r["cancelled"]:
+                token.cancel(cancellation_reason(r))
+                return cancelled_result(token.reason)
+
+            async def expire():
+                if not token.cancelled:
+                    token.cancel(await finalization.persist(self.ledger.expire_task, trace))
+
+            scope = state["isolated"] = ToolCallScope(token, r["deadline"], finalization, expire)
         key = capability.idempotency_key(call, invocation)
         if scope:
             try:
@@ -503,7 +500,8 @@ class Kernel:
             binding = tool_deadline.set(self.clock.monotonic() + remaining)
             try:
                 if scope and remaining <= 0:
-                    token.cancel(scope.deadline_reason())
+                    # 同一截止由外层计时器裁决，不再派发执行。
+                    await token.wait()
                     return cancelled_result(token.reason)
                 result = await capability.execute(plan, invocation, token.child())
                 if scope and token.cancelled and result.status == "cancelled":
@@ -581,17 +579,34 @@ class Kernel:
             await asyncio.shield(finalizer)
             return result
 
+        async def wait_grace(expiring):
+            await self.clock.sleep(self.grace)
+            # 存储排队不能延长执行者的宽限。首因仍等真实事务返回。
+            if expiring and not task.done():
+                task.cancel()
+                return True
+            return False
+
         try:
             done, _ = await asyncio.wait(
                 {task, deadline, cancelled}, return_when=asyncio.FIRST_COMPLETED
             )
             if task not in done:
-                if deadline in done:
-                    token.cancel(scope.deadline_reason() if scope else "deadline")
-                grace = asyncio.create_task(self.clock.sleep(self.grace))
+                expiring = deadline in done and scope is not None and not token.cancelled
+                if deadline in done and not scope:
+                    token.cancel("deadline")
+                grace = asyncio.create_task(wait_grace(expiring))
                 try:
+                    if expiring:
+                        try:
+                            _, interrupted = await finish_cleanup(scope.expire())
+                        except Exception:
+                            finalization.track(task).cancel()
+                            raise
+                        if interrupted:
+                            raise asyncio.CancelledError
                     done, _ = await asyncio.wait({task, grace}, return_when=asyncio.FIRST_COMPLETED)
-                    if task not in done:
+                    if task not in done or (grace in done and grace.result()):
                         return await cancel_invocation()
                 finally:
                     grace.cancel()
@@ -782,7 +797,12 @@ class Kernel:
             return target
         trace = target["trace_id"]
         token = self.tokens.setdefault(trace, CancelToken())
-        token.cancel("cancelled")
+        # 截止可能已提交，通知尚未到达。已终态记录只取消待交付内容。
+        token.cancel(
+            cancellation_reason(target)
+            if target["exec_status"] not in EXEC_TERMINAL
+            else "cancelled"
+        )
         for intent in await self.persist(trace, self.ledger.intents, trace):
             if not intent["status_reaction"] and not self.delivery.group_started(intent):
                 code = (
@@ -821,14 +841,9 @@ class Kernel:
 
     def _cancel_target(self, actor, conversation_id, task_id, reply_to, current_trace, scene):
         with self.ledger.transaction():
-            target = self._cancel_target_in_transaction(
+            return self._cancel_target_in_transaction(
                 actor, conversation_id, task_id, reply_to, current_trace, scene
             )
-        # 仅在授权取消提交后发布事实。异步令牌仍由事件循环通知。
-        if isinstance(target, dict):
-            for committed in self._isolated_cancels.get(target["trace_id"], ()):
-                committed.set()
-        return target
 
     def _cancel_target_in_transaction(
         self, actor, conversation_id, task_id, reply_to, current_trace, scene

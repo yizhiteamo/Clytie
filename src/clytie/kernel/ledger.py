@@ -96,6 +96,10 @@ def dump(value):
     return value.model_dump(mode="json")
 
 
+def cancellation_reason(record):
+    return (record["error"] or {}).get("code") or "cancelled"
+
+
 def material_image_first_frames(row):
     """First-frame flags in the same order as the verified material images."""
     return tuple(row.get("material_first_frames", ()))
@@ -810,7 +814,7 @@ class Ledger:
             if found:
                 return found, False
             if r["cancelled"]:
-                return (r["error"] or {}).get("code") or "cancelled"
+                return cancellation_reason(r)
             if r["exec_status"] in EXEC_TERMINAL:
                 raise ValueError("record closed")
             if withdrawn is not None and withdrawn.cancelled:
@@ -887,6 +891,17 @@ class Ledger:
             self.audit("task.slot_acquired", trace_id=trace, wait_seconds=wait_seconds)
             return True
 
+    def expire_task(self, trace):
+        """与授权取消在同一条记录上裁决。只登记首因，不提前结算调用或回合。"""
+        with self.transaction():
+            record = self.get("record", trace)
+            if record["cancelled"]:
+                return cancellation_reason(record)
+            if record["exec_status"] not in EXEC_TERMINAL:
+                record.update(cancelled=True, error={"code": "deadline", "message": ""})
+                self.put("record", trace, record)
+            return "deadline"
+
     def start_invocation(self, invocation_id):
         with self.transaction():
             inv = self.get("invocation", invocation_id)
@@ -932,7 +947,7 @@ class Ledger:
             if worker_failed:
                 record = self.get("record", inv["trace_id"])
                 if record["cancelled"]:
-                    reason = (record["error"] or {}).get("code") or "cancelled"
+                    reason = cancellation_reason(record)
                     result = result.model_copy(
                         update={
                             "status": "cancelled",
