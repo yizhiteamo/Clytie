@@ -401,7 +401,10 @@ class Kernel:
             schema=schema or {},
             proactive_limit=proactive_limit,
             light=light,
+            **({"withdrawn": capability.claim_guard(plan)} if scope else {}),
         )
+        if claim is None:
+            return ToolFailure().result(call.call_id)
         if isinstance(claim, str):
             # 领取事务可能先于取消通知看到已提交的取消。
             token = self.tokens.setdefault(trace, CancelToken())

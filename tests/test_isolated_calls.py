@@ -83,6 +83,47 @@ async def test_echo_checks_access_before_key_and_skips_duplicate_work(tmp_path, 
         kernel.ledger.close()
 
 
+async def test_probe_counts_match_claims_after_permission_denial_and_key_hit(tmp_path, monkeypatch):
+    select(monkeypatch)
+    directory = install_probe(tmp_path)
+    kernel, _, clock = setup(tmp_path)
+    kernel.reactions.enabled = False
+    h = host(tmp_path, clock=clock)
+    try:
+        worker = (await enable(h, "probe-tool")).plugin
+        (reg,) = h.registrations("companion_a", "tool")
+        _, inv, _ = await new_record(kernel)
+        call = ToolCall(call_id="same", tool=reg.key, arguments={"text": "sample"})
+
+        async def run():
+            tool = Capability(h, inv.companion_id, reg)
+            return await kernel.execute(inv.trace_id, reg.plugin_id, call, tool, inv)
+
+        def check_worker(keys, prepares, executions):
+            for stage, count in (("key", keys), ("prepare", prepares), ("execute", executions)):
+                marker = directory / stage
+                lines = marker.read_text(encoding="ascii").splitlines() if marker.exists() else []
+                assert lines == [str(worker.pid)] * count, stage
+
+        with monkeypatch.context() as patch:
+            patch.setattr(kernel, "permissions", lambda *_: False)
+            assert (await run()).reason_code == "permission"
+        check_worker(0, 0, 0)
+        assert not kernel.ledger.rows("invocation")
+        result = await run()
+        assert result.status == "ok" and result.content == "sample"
+        check_worker(1, 1, 1)
+        (claimed,) = kernel.ledger.rows("invocation")
+        assert claimed["trace_id"] == inv.trace_id and claimed["call_id"] == call.call_id
+        assert (await run())["result"] == claimed["result"] == result.model_dump(mode="json")
+        check_worker(2, 1, 1)
+        assert kernel.ledger.rows("invocation") == [claimed]
+    finally:
+        await h.close()
+        await kernel.bus.drain()
+        kernel.ledger.close()
+
+
 async def test_queued_echo_releases_chat_and_worker_until_slot(tmp_path, monkeypatch):
     select(monkeypatch)
     agent, _, _ = await make_agent(

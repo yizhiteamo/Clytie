@@ -1015,6 +1015,8 @@ class PluginHost(MigrationMixin):
             await self.schedulers[companion_id].remove(plugin_id)
         runtime.stop_errors.clear()
         runtime.status = "stopping"
+        if isinstance(runtime.plugin, IsolatedPackage):
+            runtime.plugin.withdrawn.cancel("stopping")
         await self.emit(
             companion_id,
             "plugin.disabled",
@@ -1678,6 +1680,13 @@ class PluginHost(MigrationMixin):
 
         return await finish_shutdown(self._close_all())
 
+    def pending_workers(self, cid):
+        for (companion, pid), runtime in self.runtimes.items():
+            if companion == cid and isinstance(runtime.plugin, IsolatedPackage):
+                process = runtime.plugin.process
+                if process is not None and process.returncode is None:
+                    yield pid
+
     async def _close_all(self):
         result = {}
         for store in self.upload_stores.values():
@@ -1720,6 +1729,9 @@ class PluginHost(MigrationMixin):
                         row["stopped"].append(pid)
                     else:
                         row["not_stopped"][pid] = reason.copy()
+            # A failed start or stop can leave a worker awaiting confirmed exit.
+            for pid in self.pending_workers(cid):
+                row["not_stopped"].setdefault(pid, {"error": "worker_exit_pending"})
             if cid in self.memory_resources and not any(
                 companion == cid
                 and runtime.status in {"active", "quiescing", "starting", "stopping"}

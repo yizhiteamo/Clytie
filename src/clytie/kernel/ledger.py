@@ -794,8 +794,9 @@ class Ledger:
         invocation_id=None,
         proactive_limit=None,
         light=False,
+        withdrawn=None,
     ):
-        """取消先提交时返回原因字符串。否则返回 (调用, 是否升级为任务)，主动额度耗尽时调用为 None。"""
+        """取消先提交返回原因，执行者已撤下返回 None。否则返回 (调用, 是否升级)，额度耗尽时调用为 None。"""
         with self.transaction():
             r = self.get("record", trace)
             key = [
@@ -812,6 +813,8 @@ class Ledger:
                 return (r["error"] or {}).get("code") or "cancelled"
             if r["exec_status"] in EXEC_TERMINAL:
                 raise ValueError("record closed")
+            if withdrawn is not None and withdrawn.cancelled:
+                return None
             proactive_day = None
             if proactive_limit is not None:
                 proactive_day = self.clock.now().astimezone(self.clock.local_tz).date().isoformat()

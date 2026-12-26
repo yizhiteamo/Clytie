@@ -9,6 +9,7 @@ import pytest
 import yaml
 
 from clytie.agent.policy import text_parts
+from clytie.agent.service import Capability
 from clytie.backup.coordination import run_sync
 from clytie.clock import SystemClock
 from clytie.kernel.ledger import Ledger
@@ -129,7 +130,8 @@ async def settled(runtime):
     assert not kernel.finalizations and not kernel.tasks
 
 
-async def test_factory_hang_expires_before_registration(tmp_path, monkeypatch):
+@pytest.mark.parametrize("pending", [False, True])
+async def test_factory_hang_expires_before_registration(tmp_path, monkeypatch, pending):
     select(monkeypatch)
     directory = install_probe(tmp_path)
     (directory / "block_factory").touch()
@@ -137,6 +139,7 @@ async def test_factory_hang_expires_before_registration(tmp_path, monkeypatch):
     plan = h.plan_enable("companion_a", "probe-tool")
     assert plan.ok and not (directory / "load").exists()
     starting = asyncio.create_task(h.apply(plan.plan_id))
+    reap = None
     try:
         await wait_for(lambda: (directory / "start").exists() or starting.done())
         assert not starting.done()
@@ -144,17 +147,47 @@ async def test_factory_hang_expires_before_registration(tmp_path, monkeypatch):
         (directory / "continue_start").touch()
         await wait_for(lambda: (directory / "factory").exists() or starting.done())
         assert not starting.done() and not h.registrations("companion_a", "tool")
+        worker = h.runtimes["companion_a", "probe-tool"].plugin
+        if pending:
+            reap = worker.process.reap_worker
+
+            async def fail(**kwargs):
+                raise OSError("fictional failure")
+
+            monkeypatch.setattr(worker.process, "reap_worker", fail)
         h.clock.advance(2)
+        if pending:
+            await wait_for(
+                lambda: any(m == "plugin.worker_exit_pending" for _, m, _ in h.log.entries)
+            )
+            await h.clock.advance_and_drain(5)
         await wait_for(starting.done)
         assert (await starting)["failed"] == ["probe-tool"]
         assert not h.registrations("companion_a", "tool")
         (pid,) = (directory / "load").read_text().splitlines()
         assert int(pid) != os.getpid()
-        with pytest.raises(OSError):
-            process_identity(int(pid))
+        if pending:
+            retry = h.plan_enable("companion_a", "probe-tool")
+            assert (await h.apply(retry.plan_id))["failed"] == ["probe-tool"]
+            for _ in range(2):
+                closing = asyncio.create_task(h.close())
+                await h.clock.advance_and_drain(10)
+                await wait_for(closing.done)
+                assert process_identity(int(pid))["pid"] == worker.pid
+                assert "probe-tool" in (await closing)["companion_a"]["not_stopped"]
+        else:
+            with pytest.raises(OSError):
+                process_identity(int(pid))
     finally:
+        (directory / "continue_start").touch()
         (directory / "release").touch()
-        await h.close()
+        if reap:
+            await reap()
+            await worker.join()
+        result = await h.close()
+    assert not result["companion_a"]["not_stopped"]
+    if pending:
+        await check_exit(worker)
 
 
 async def test_unresponsive_stop_reports_failure_and_reaps_worker(tmp_path, monkeypatch):
@@ -276,6 +309,31 @@ async def test_chat_and_other_process_before_claim_timeout(tmp_path, monkeypatch
         await settled(rt)
 
 
+async def test_worker_lost_after_prepare_does_not_claim(tmp_path, monkeypatch):
+    monkeypatch.setattr(PluginHost, "_offline_tools", frozenset({"probe-tool"}))
+    async with ready_runtime(tmp_path, home_factory=probe_home) as rt:
+        worker = rt.host.runtimes[rt.cid, "probe-tool"].plugin
+        prepare = Capability.prepare
+
+        async def lose_worker(self, *args):
+            plan = await prepare(self, *args)
+            worker.process._process.kill()
+            await wait_for(worker.reader.done)
+            await check_exit(worker)
+            return plan
+
+        monkeypatch.setattr(Capability, "prepare", lose_worker)
+        model = script(rt, request())
+        task = await delivered(rt, await rt.agent.receive(inbound(rt)), "fictional reply")
+        assert not rt.host.is_active(rt.cid, "probe-tool")
+        assert not task["content"]["invocations"]
+        assert task["kind"] == "chat" and task["task_id"] is None
+        assert not any(e.name == "task.started" for e in rt.kernel.events)
+        assert not (rt.home / "plugins/probe-tool/execute").exists()
+        assert tool_message(model.requests[-1]) == "工具暂时不可用"
+        await settled(rt)
+
+
 async def test_exit_keeps_invocation_and_snapshot_but_removes_tool(tmp_path, monkeypatch):
     select(monkeypatch)
     async with ready_runtime(tmp_path, home_factory=probe_home) as rt:
@@ -284,21 +342,44 @@ async def test_exit_keeps_invocation_and_snapshot_but_removes_tool(tmp_path, mon
         retry = request()
         retry["tool_calls"][0]["call_id"] = "second"
         model = script(rt, request("exit"), retry, {"finish": "stop", "text": "tool failed"})
-        trace = await rt.agent.receive(inbound(rt))
-        task = await delivered(rt, trace, "tool failed")
-        await check_exit(probe)
+        # 另一会话已选好工具，首次交出模型请求前，当前会话使同一工具失效。
+        entered, release = asyncio.Event(), asyncio.Event()
+        build = rt.agent.context.build
+
+        async def pause(conversation, *args, **kwargs):
+            context = await build(conversation, *args, **kwargs)
+            if conversation.kind == "group" and "probe" in kwargs["available_tools"]:
+                entered.set()
+                await release.wait()
+            return context
+
+        monkeypatch.setattr(rt.agent.context, "build", pause)
+        overlap = await rt.agent.receive(inbound(rt, scene="public_group", mention=True))
+        try:
+            await wait_for(entered.is_set)
+            trace = await rt.agent.receive(inbound(rt))
+            task = await delivered(rt, trace, "tool failed")
+            await check_exit(probe)
+            first, second, third = model.requests
+        finally:
+            release.set()
         assert (rt.home / "plugins/probe-tool/execute").read_text().splitlines() == [str(probe.pid)]
         (invocation,) = task["content"]["invocations"]
         assert invocation["result"]["status"] == "error"
         assert not rt.host.is_active(rt.cid, "probe-tool")
-        first, second, third = model.requests
         assert "probe" in first.callable_tools and "probe" not in second.callable_tools
         assert "probe: available" in str(second.messages)
         assert tool_message(third) == "这个能力已停用" and "probe" not in third.callable_tools
+        await delivered(rt, overlap, "fictional reply")
+        assert len(model.requests) == 4
+        delayed = model.requests[3]
+        assert "probe: available" in str(delayed.messages)
+        assert "probe" not in delayed.callable_tools and "echo" in delayed.callable_tools
+        assert set(delayed.callable_tools) <= {spec.name for spec in delayed.tools}
         model.turns.append(tool_turn(""))
         other = await rt.agent.receive(inbound(rt, scene="public_group", mention=True))
         await delivered(rt, other, "fictional reply")
-        fresh = model.requests[3]
+        fresh = model.requests[4]
         assert "probe" not in fresh.callable_tools and "probe: disabled" in str(fresh.messages)
         assert tool_message(model.requests[-1]) == "sample"
         assert rt.host.runtimes[rt.cid, "echo-tool"].plugin is echo
@@ -325,15 +406,18 @@ async def test_shutdown_before_claim(tmp_path, monkeypatch, mode):
 
         monkeypatch.setattr(rt.agent, "drain", draining)
         closing = asyncio.create_task(rt.stop("cancel" if mode == "cancel" else "wait"))
-        if mode != "cancel":
-            await wait_for(entered.is_set)
-            assert worker.busy and not closing.done() and not rt.kernel.tokens[trace].cancelled
+        try:
+            if mode != "cancel":
+                await wait_for(entered.is_set)
+                assert worker.busy and not closing.done() and not rt.kernel.tokens[trace].cancelled
+        finally:
             if mode == "wait":
                 (directory / "release").touch()
-            else:
+            elif mode == "escalate":
                 rt.escalated.set()
-        await wait_for(closing.done)
-        assert (await closing)["state"] == "stopped"
+            await wait_for(closing.done)
+            await asyncio.gather(closing, return_exceptions=True)
+        assert closing.result()["state"] == "stopped"
         assert rt.clock.monotonic() == 0
         assert finalization.released and not finalization.failed
         assert rt.storage_owner.status()["finalizers"] == 0

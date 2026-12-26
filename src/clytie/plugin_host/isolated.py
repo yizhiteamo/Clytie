@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
+from clytie.sdk import CancelToken
 from clytie.sdk.types import Denial, Plan, ToolResult
 
 from .processes import ManagedProcess
@@ -69,6 +70,15 @@ class IsolatedTool:
     def __init__(self, package, name):
         self.package, self.name = package, name
 
+    def claim_guard(self, plan, registered):
+        # The storage queue may outlive this registration. Pass only a one-way
+        # signal, never the host or an event-loop callback, to the claim transaction.
+        if registered and plan.run == self.package.run and self.package.process.returncode is None:
+            return self.package.withdrawn
+        withdrawn = CancelToken()
+        withdrawn.cancel("unavailable")
+        return withdrawn
+
     def _call(self, op, value, inv, call_id, cancel=None):
         context = dict(companion_id=inv.companion_id, trace_id=inv.trace_id, task_id=inv.task_id)
         return self.package.request(op, call_id, [self.name, value, context], cancel)
@@ -109,6 +119,7 @@ class IsolatedPackage:
     def __init__(self, runtime, clock, log):
         self.runtime, self.clock, self.log = runtime, clock, log
         self.run = uuid4().hex
+        self.withdrawn = CancelToken()
         self.process = self.reaper = self.reader = None
         self.pending = self.wake = None
         self.identity = None
@@ -159,6 +170,7 @@ class IsolatedPackage:
     def _retire(self, *, graceful=False):
         if self.reaper is not None:
             return
+        self.withdrawn.cancel("unavailable")
         if self.runtime.status == "active":
             self.runtime.status = "quiescing"
             self.log.warning(

@@ -291,6 +291,10 @@ class Capability:
         self.images = FrozenList()
         self.prepared_assets = {}
 
+    def claim_guard(self, plan):
+        registered = any(r is self.reg for r in self.host.registrations(self.cid, "tool"))
+        return self.reg.implementation.claim_guard(plan, registered)
+
     def idempotency_key(self, call, inv):
         if self._isolated:
             return self.host.invoke(
@@ -547,6 +551,26 @@ class Agent:
         from clytie.sdk import PluginUnavailable
 
         from .routing import error
+
+        if method == "generate" and self.host._offline_tools:
+            # Context assembly and route selection can span a worker exit.
+            request = args[0]
+            active = {(r.plugin_id, r.key) for r in self.host.registrations(self.cid, "tool")}
+            missing = {
+                key
+                for key, (pid, _) in self.declarations().items()
+                if pid in self.host._offline_tools and (pid, key) not in active
+            }
+            tools = tuple(spec for spec in request.tools if spec.name not in missing)
+            names = {spec.name for spec in tools}
+            allowed = request.callable_tools
+            if allowed is not None:
+                allowed = tuple(name for name in allowed if name in names)
+            if tools != request.tools or allowed != request.callable_tools:
+                args = (
+                    request.model_copy(update={"tools": tools, "callable_tools": allowed}),
+                    *args[1:],
+                )
 
         selected = (
             [p.asset for m in args[0].messages for p in m.parts if p.type == "image" and p.asset]
