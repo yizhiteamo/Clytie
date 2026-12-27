@@ -162,6 +162,30 @@ async def test_model_deadline_uses_mock_clock_and_cancels_child(tmp_path):
     await finish(agent)
 
 
+async def test_task_deadline_during_model_registration_stops_followup(tmp_path, monkeypatch):
+    agent, channel, model = await make_agent(
+        tmp_path, ECHO, changes={"tasks": {"default_deadline_seconds": 36}}
+    )
+    put = agent.ledger.put
+    parents = []
+
+    def delayed(table, key, row):
+        if table == "record" and row.get("model_calls") == 2 and not parents:
+            parents.append(agent.kernel.tokens[key])
+            agent.clock.advance(36)
+        return put(table, key, row)
+
+    monkeypatch.setattr(agent.ledger, "put", delayed)
+    trace = await agent.receive(event(agent))
+    await agent.drain()
+    record = agent.ledger.get("record", trace)
+    assert len(model.requests) == 1 and not channel.sent
+    assert parents[0].reason == "deadline" and record["exec_status"] == "cancelled"
+    assert all(i["status_reaction"] for i in agent.ledger.intents(trace))
+    assert not agent.kernel.task_slots.running
+    await finish(agent)
+
+
 async def test_pausing_actor_does_not_cancel_started_tool(tmp_path):
     started = asyncio.Event()
     release = asyncio.Event()

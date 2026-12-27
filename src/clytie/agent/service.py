@@ -1777,7 +1777,11 @@ class Agent:
         async def attempt(route, retry=None):
             token.raise_if_cancelled()
             if not prepared and not share_lead:
-                if not await finalization.persist(record_model_call, retry):
+                registered = await finalization.persist(record_model_call, retry)
+                # 续回合登记模型调用时，存储等待可能耗尽委托的剩余时间。
+                if purpose == "reply" and record["deadline"] and self.clock.now() >= limit:
+                    token.cancel(await finalization.persist(self.ledger.expire_task, trace))
+                if not registered:
                     token.raise_if_cancelled()
                     raise ModelUnreachable()
             token.raise_if_cancelled()
