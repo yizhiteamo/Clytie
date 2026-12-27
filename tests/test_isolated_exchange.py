@@ -11,7 +11,8 @@ import pytest
 
 from clytie.agent.service import Capability
 from clytie.backup.coordination import run_sync
-from clytie.plugin_host import exchange
+from clytie.plugin_host import exchange, tool_worker
+from clytie.plugin_host.context import Http
 from clytie.plugin_host.exchange import CAPACITY, LIMIT, Exchange
 from clytie.plugin_host.isolated import IsolatedPackage, ToolFailure
 from clytie.plugin_host.support import HostLog
@@ -127,7 +128,7 @@ def test_material_cannot_carry_assets_or_images(tmp_path):
         package._decode("execute", "call", "ok", dict(data, material=material))
 
 
-async def test_closed_service_errors_and_callback_ownership(tmp_path):
+def callback_pair(tmp_path):
     files = Exchange(tmp_path)
     clock = Clock()
     service = SimpleNamespace(read=AsyncMock(), request=AsyncMock())
@@ -141,9 +142,61 @@ async def test_closed_service_errors_and_callback_ownership(tmp_path):
     state = SimpleNamespace(exchange=files, clock=clock)
     worker = Request(IDENTITY, SimpleNamespace(write=sent.append, flush=lambda: None), state)
 
+    clock.update(package._stamp())
+    return worker, package, service, sent
+
+
+async def worker_http(worker, method="GET", **options):
+    tool_worker._current.set(worker)
+    return await tool_worker.Http().request(method, BASE, **options)
+
+
+async def test_http_budget_includes_send_lock_and_unpack(tmp_path, monkeypatch):
+    worker, package, backend, sent = callback_pair(tmp_path)
+    backend.request.return_value = page(b"ok")
+    package.runtime.ctx.http = Http(backend, package.clock)
+    unpack = package.exchange.unpack
+
+    def delayed_unpack(identity, kind, *args):
+        data = unpack(identity, kind, *args)
+        if kind == "http":
+            package.clock.advance(1)
+        return data
+
+    monkeypatch.setattr(package.exchange, "unpack", delayed_unpack)
+
+    async def invoke(method="GET", **options):
+        async with worker.sending:
+            job = asyncio.create_task(worker_http(worker, method, **options))
+            await wait_for(lambda: worker.active or job.done())
+            # 等发送锁期间，另一回调使执行端可见时钟前进。
+            package.clock.advance(2)
+            worker.state.clock.update(package._stamp())
+        await wait_for(lambda: sent or job.done())
+        package.outstanding = 1
+        await package._serve(*json.loads(sent.pop()))
+        identity, _, reply = json.loads(sent.pop())
+        worker.reply(identity, reply)
+        return await job
+
+    await invoke(timeout_s=5)
+    assert backend.request.await_args.kwargs["timeout_s"] == 2
+    with pytest.raises(TimeoutError):
+        await invoke(timeout_s=3)
+    with pytest.raises(ValueError, match="^fetch_failed$"):
+        await invoke(timeout_s=0)
+    backend.request.assert_awaited_once()
+    await invoke("POST")
+    assert backend.request.await_args.kwargs["timeout_s"] == 30
+
+
+async def test_closed_service_errors_and_callback_ownership(tmp_path):
+    worker, package, service, sent = callback_pair(tmp_path)
+    clock = worker.state.clock
+
     async def invoke(kind):
         job = asyncio.create_task(
-            worker.ask(kind, "ref" if kind == "credential" else ["GET", BASE, None], {})
+            worker.ask(kind, "ref") if kind == "credential" else worker_http(worker)
         )
         await wait_for(lambda: sent or job.done())
         identity, method, request = json.loads(sent.pop())

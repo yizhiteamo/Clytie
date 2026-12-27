@@ -61,8 +61,13 @@ class Credentials:
 
 class Http:
     async def request(self, method, url, *, body=None, **options):
-        return await _current.get().ask(
-            "http", [method, url, body.decode("latin1") if body is not None else None], options
+        request = _current.get()
+        # 等待发送锁时，其他回调可能推进可见时钟。先固定本次预算的起点。
+        sampled_at = request.state.clock.monotonic()
+        return await request.ask(
+            "http",
+            [method, url, body.decode("latin1") if body is not None else None],
+            [sampled_at, options],
         )
 
 

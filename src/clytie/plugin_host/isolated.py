@@ -255,7 +255,7 @@ class IsolatedPackage:
 
     async def _serve(self, identity, kind, envelope):
         try:
-            index, options, *_ = envelope
+            index, control, *_ = envelope
             exchange = self.exchange
             data = await exchange.run(exchange.unpack, identity, kind, envelope)
             ctx = self.runtime.ctx
@@ -265,12 +265,17 @@ class IsolatedPackage:
                     info = await ctx.credentials.read(data)
                 else:
                     method, url, raw = data
-                    result = await ctx.http.request(
-                        method,
-                        url,
-                        body=raw.encode("latin1") if raw is not None else None,
-                        **options,
-                    )
+                    sampled_at, options = control
+                    request_body = raw.encode("latin1") if raw is not None else None
+                    # 插件已扣除前几跳，只补扣本次回调到实际派发之间的时间。
+                    timeout = options.get("timeout_s")
+                    if type(timeout) in (int, float) and timeout > 0 and math.isfinite(timeout):
+                        elapsed = max(0, self.clock.monotonic() - sampled_at)
+                        remaining = timeout - elapsed
+                        if remaining <= 0:
+                            raise TimeoutError
+                        options["timeout_s"] = remaining
+                    result = await ctx.http.request(method, url, body=request_body, **options)
                     info, body = [result.status, dict(result.headers)], result.body
             except CredentialUnavailable as exc:
                 error, info = "credential", exc.code
