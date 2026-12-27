@@ -95,6 +95,9 @@ async def verify_material(host, runtime, frame, result, deadline):
                     asyncio.shield(track(saving)) if track else saving, host.clock, remaining
                 )
             frame.check()
+            # 解码或写入可能先于已到期的计时协程交回结果。
+            if host.clock.monotonic() >= deadline:
+                break
             refs.append(ref.model_copy(update={"media_type": image.media_type}))
             first_frames.append(image.first_frame)
             if address and cache:

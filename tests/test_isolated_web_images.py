@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import threading
+from contextlib import asynccontextmanager
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -544,25 +545,41 @@ async def test_mixed_page_preserves_checked_order_and_failure_categories(tmp_pat
     await compare(tmp_path, monkeypatch, read, max_images=4)
 
 
+@asynccontextmanager
+async def verification_page(tmp_path, monkeypatch, first, second):
+    select_web(monkeypatch, max_images=2)
+
+    async def fetch(method, url, **options):
+        if url == BASE:
+            return page(b'<main>Article<img src="a"><img src="b"></main>', "text/html")
+        return page(first if url == BASE + "a" else second)
+
+    async with owned_kernel(tmp_path) as (kernel, _):
+        _, inv, event = await new_record(kernel)
+        h = web_host(tmp_path, SimpleNamespace(request=fetch), clock=kernel.clock, max_images=2)
+        try:
+            worker = (await enable(h, "web-tools")).plugin
+            assert worker.pid != os.getpid()
+            yield h, worker, kernel, inv, event.message.ref
+        finally:
+            await h.close()
+        await check_exit(worker)
+        await worker.join()
+        assert not worker.io_tasks and not worker.unsettled
+        await wait_for(lambda: kernel.ledger._owner.status()["finalizers"] == 0)
+
+
 @pytest.mark.parametrize("exit_at", [None, "decode", "write"])
 async def test_frame_at_verification_deadline_holds_lease_but_keeps_first_image(
     tmp_path, monkeypatch, exit_at
 ):
     from clytie.plugin_host import material_images
 
-    select_web(monkeypatch, max_images=2)
     png, gif = image_bytes(), image_bytes("GIF", animated=True)
     started, release, finished = threading.Event(), threading.Event(), threading.Event()
-
-    async def fetch(method, url, **options):
-        if url == BASE:
-            return page(b'<main>Article<img src="a"><img src="b"></main>', "text/html")
-        return page(png if url == BASE + "a" else gif)
-
-    async with owned_kernel(tmp_path) as (kernel, _):
+    async with verification_page(tmp_path, monkeypatch, png, gif) as context:
+        h, worker, kernel, inv, _ = context
         ledger, clock = kernel.ledger, kernel.clock
-        _, inv, _ = await new_record(kernel)
-        h = web_host(tmp_path, SimpleNamespace(request=fetch), clock=clock, max_images=2)
         cache = h.asset_store.web_cache
         write = cache._put
 
@@ -587,11 +604,8 @@ async def test_frame_at_verification_deadline_holds_lease_but_keeps_first_image(
 
             monkeypatch.setattr(material_images, "inspect_image", pause_decode)
         monkeypatch.setattr(cache, "_put", pause_frame)
-        job = None
+        job = start_read(h, kernel, inv)
         try:
-            worker = (await enable(h, "web-tools")).plugin
-            assert worker.pid != os.getpid()
-            job = start_read(h, kernel, inv)
             if exit_at:
                 phase = decoding if exit_at == "decode" else started
                 await wait_for(phase.is_set)
@@ -651,10 +665,93 @@ async def test_frame_at_verification_deadline_holds_lease_but_keeps_first_image(
             if exit_at == "decode":
                 resume.set()
             release.set()
-            if job:
-                await asyncio.gather(job, return_exceptions=True)
-            await h.close()
-        await check_exit(worker)
-        await worker.join()
-        assert finished.is_set() and not worker.io_tasks and not worker.unsettled
-        await wait_for(lambda: ledger._owner.status()["finalizers"] == 0)
+            await asyncio.gather(job, return_exceptions=True)
+    assert finished.is_set()
+
+
+@pytest.mark.parametrize(
+    ("stage", "finish"),
+    [("frame", 33.75), ("frame", 34), ("frame", 34.25), ("still", 34.25), ("cancel", 34)],
+)
+async def test_verification_rechecks_deadline_when_timer_resumes_late(
+    tmp_path, monkeypatch, stage, finish
+):
+    first = image_bytes()
+    second = image_bytes(size=(3, 2)) if stage == "still" else image_bytes("GIF", animated=True)
+    async with verification_page(tmp_path, monkeypatch, first, second) as context:
+        h, _, kernel, inv, message = context
+        clock, cache = kernel.clock, h.asset_store.web_cache
+        sleep, read, write = clock.sleep, cache.read, cache._put
+        started, release = threading.Event(), threading.Event()
+        expired, resume = asyncio.Event(), asyncio.Event()
+        frames = []
+
+        async def late_timer(seconds):
+            await sleep(seconds)
+            if seconds == 34:
+                expired.set()
+                await resume.wait()
+
+        def hold():
+            started.set()
+            assert release.wait(PROCESS_WAIT_TIMEOUT)
+
+        def read_still(ref):
+            raw = read(ref)
+            if raw == second:
+                hold()
+            return raw
+
+        def write_frame(raw, mime, origin, source):
+            if source is None:
+                return write(raw, mime, origin, source)
+            hold()
+            ref = write(raw, mime, origin, source)
+            frames.append((source, ref))
+            return ref
+
+        monkeypatch.setattr(clock, "sleep", late_timer)
+        if stage == "still":
+            monkeypatch.setattr(cache, "read", read_still)
+        else:
+            monkeypatch.setattr(cache, "_put", write_frame)
+        job = start_read(h, kernel, inv)
+        cancel = None
+        try:
+            await wait_for(started.is_set)
+            await clock.advance_and_drain(finish)
+            assert expired.is_set() == (finish >= 34) and not job.done()
+            if stage == "cancel":
+                cancel = asyncio.create_task(
+                    kernel.cancel(CID, inv.actor, "test_group", reply_to=message)
+                )
+                token = kernel.tokens[inv.trace_id]
+                await wait_for(lambda: token.cancelled or cancel.done())
+                assert token.reason == "cancelled"
+            release.set()
+            await wait_for(job.done)
+            result = job.result()
+            (row,) = await run_sync(kernel.ledger, kernel.ledger.rows, "invocation")
+            if stage != "still":
+                ((source, frame),) = frames
+                assert source.asset_id[:16] == frame.asset_id[:16]
+            if cancel:
+                assert await cancel == row["status"] == result.status == "cancelled"
+                assert result.material is None and not row.get("web_images")
+                return
+            expected = (False, True) if finish < 34 else (False,)
+            refs = result.material.images
+            assert result.status == row["status"] == "ok" and result.material.text == "Article"
+            assert result.first_frames == tuple(row["material_first_frames"]) == expected
+            assert result.image_urls == (BASE + "a", BASE + "b")[: len(expected)]
+            assert len(refs) == len(expected) and result.rejected_images == 2 - len(expected)
+            assert [r.asset_id for r in refs] == [i["cache"] for i in row["web_images"]]
+            assert read(refs[0]) == first and f"随资料附上 {len(expected)} 张" in result.content
+            if len(refs) == 2:
+                assert refs[1] == frame
+        finally:
+            release.set()
+            resume.set()
+            await asyncio.gather(job, return_exceptions=True)
+            if cancel:
+                await asyncio.gather(cancel, return_exceptions=True)
