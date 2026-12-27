@@ -132,6 +132,7 @@ class IsolatedPackage:
         self.callbacks = set()
         self.http_tasks = set()
         self.serving = set()
+        self.packing = set()
         self.service_cancelled = False
         self.runtime, self.clock, self.log = runtime, clock, log
         self.run = uuid4().hex
@@ -241,6 +242,9 @@ class IsolatedPackage:
             await asyncio.gather(cleanup, return_exceptions=True)
         if self.callbacks:
             await asyncio.gather(*self.callbacks, return_exceptions=True)
+        # 完整结果已交宿主后，核验仍可能由解码派生首帧写入。先等派发结束再收齐 I/O。
+        if self.image_tool and self.runtime.calls:
+            await asyncio.gather(*self.runtime.calls, return_exceptions=True)
         if self.http_tasks or self.io_tasks:
             await asyncio.gather(*self.http_tasks, *self.io_tasks, return_exceptions=True)
         if self.exchange:
@@ -399,6 +403,12 @@ class IsolatedPackage:
                 self.serving.discard(current)
             if self.reaper is not None:
                 return
+            if kind == "http" and images and control[2]:
+                if index in self.revoked:
+                    await self._respond(index, frame(identity, "withdrawn", [index]))
+                    return
+                # 局部撤销可先确认，实际写完和弃包仍由原调用持有。
+                self.track(current, self.packing)
             response_at = self._stamp()
             try:
                 if kind not in {"clock", "put"}:
@@ -411,6 +421,10 @@ class IsolatedPackage:
                 message = exchange.pack(
                     identity, "response", None, index, [self._stamp(), "credential", "unreadable"]
                 )
+            if current in self.packing and self.inflight.get(index) is not current:
+                # 已确认撤销，甚至可能正在复用同一编号，不能再触碰当前调用。
+                await exchange.discard(message)
+                return
             if self.identity != identity or self.pending.done():
                 raise ValueError
             if index in self.revoked:
@@ -427,6 +441,10 @@ class IsolatedPackage:
             await self._respond(index, message)
         except (Exception, asyncio.CancelledError):
             self._retire()
+            # 已撤销的回调可能晚于顶层返回才发现传输故障。
+            scope = _current.get()
+            if scope and asyncio.current_task() in self.packing:
+                scope.finalization.track(self.reaper)
 
     async def _wake(self, identity, index, deadline):
         try:
@@ -480,6 +498,8 @@ class IsolatedPackage:
                         task = self.inflight.get(value)
                         if task in self.serving:
                             task.cancel()
+                        elif task in self.packing:
+                            await self._respond(value, frame(identity, "withdrawn", [value]))
                 elif kind in {"credential", "http", "clock", "put", "sleep"}:
                     index = value[0]
                     if (

@@ -16,6 +16,7 @@ from .process_timeouts import PROCESS_WAIT_TIMEOUT
 from .test_isolated_exchange import execute
 from .test_isolated_tools import check_exit, wait_for
 from .test_isolated_web import BASE, CID, call, page, select_web, web_host
+from .test_isolated_web_images import start_read
 from .test_kernel_service import new_record
 from .test_material_image_host import image_bytes
 from .test_storage_kernel import owned_kernel
@@ -109,6 +110,65 @@ async def test_image_service_cancellation_does_not_strand_group_timer(tmp_path, 
             await asyncio.gather(job, return_exceptions=True)
         await h.close()
     await check_exit(worker)
+
+
+async def test_group_withdraws_response_before_exchange_thread_finishes(tmp_path, monkeypatch):
+    select_web(monkeypatch, max_images=2)
+    held, release = threading.Event(), threading.Event()
+    raw = image_bytes()
+    large = raw.ljust(80_000, b"x")
+
+    async def fetch(method, url, **kwargs):
+        if url == BASE:
+            return page(b'<main>Article<img src="a"><img src="b"></main>', "text/html")
+        if url == BASE + "next":
+            return page(b"Next")
+        return page(raw if url == BASE + "a" else large)
+
+    async with owned_kernel(tmp_path) as (kernel, _):
+        ledger, clock = kernel.ledger, kernel.clock
+        _, inv, _ = await new_record(kernel)
+        h = web_host(tmp_path, SimpleNamespace(request=fetch), clock=clock, max_images=2)
+        worker = (await enable(h, "web-tools")).plugin
+        files = worker.exchange
+        usage = files._usage
+
+        def pause():
+            usage()
+            held.set()
+            assert release.wait(PROCESS_WAIT_TIMEOUT)
+
+        monkeypatch.setattr(files, "_usage", pause)
+        job = start_read(h, kernel, inv)
+        try:
+            await wait_for(
+                lambda: held.is_set() and any(d.ref for d in worker.images.downloads.values())
+            )
+            await clock.advance_and_drain(15)
+            await wait_for(job.done)
+            result = job.result()
+            assert result.status == "ok" and result.material.text == "Article"
+            assert result.image_urls == (BASE + "a",)
+            assert not worker.outstanding and not worker.inflight and len(worker.packing) == 1
+            assert (await call(h, url=BASE + "next")).material.text == "Next"
+            await clock.advance_and_drain(21)
+            assert files.jobs and files.peak_bytes == len(large)
+            assert len(list(files.root.iterdir())) == 1
+            assert ledger._owner.status()["finalizers"] == 1
+            (row,) = await run_sync(ledger, ledger.rows, "invocation")
+            assert row["status"] == "ok" and len(row["web_images"]) == 1
+            release.set()
+            await wait_for(lambda: not ledger._owner.status()["finalizers"])
+            assert not files.jobs and not worker.callbacks and not worker.packing
+            assert not list(files.root.iterdir())
+            assert (await call(h, url=BASE + "next")).material.text == "Next"
+            assert worker.process.returncode is None
+        finally:
+            release.set()
+            await asyncio.gather(job, return_exceptions=True)
+            await h.close()
+        await check_exit(worker)
+        assert not files.root.exists()
 
 
 async def test_overlapping_images_overflow_retires_until_explicit_enable(tmp_path, monkeypatch):

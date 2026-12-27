@@ -457,9 +457,12 @@ async def test_mixed_page_preserves_checked_order_and_failure_categories(tmp_pat
     await compare(tmp_path, monkeypatch, read, max_images=4)
 
 
+@pytest.mark.parametrize("exit_at", [None, "decode", "write"])
 async def test_frame_at_verification_deadline_holds_lease_but_keeps_first_image(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, exit_at
 ):
+    from clytie.plugin_host import material_images
+
     select_web(monkeypatch, max_images=2)
     png, gif = image_bytes(), image_bytes("GIF", animated=True)
     started, release, finished = threading.Event(), threading.Event(), threading.Event()
@@ -485,12 +488,41 @@ async def test_frame_at_verification_deadline_holds_lease_but_keeps_first_image(
             finished.set()
             return ref
 
+        if exit_at == "decode":
+            decoding, resume = threading.Event(), threading.Event()
+            inspect = material_images.inspect_image
+
+            def pause_decode(store, cid, ref, limit, cache):
+                if ref.media_type == "image/gif":
+                    decoding.set()
+                    assert resume.wait(PROCESS_WAIT_TIMEOUT)
+                return inspect(store, cid, ref, limit, cache)
+
+            monkeypatch.setattr(material_images, "inspect_image", pause_decode)
         monkeypatch.setattr(cache, "_put", pause_frame)
         job = None
         try:
             worker = (await enable(h, "web-tools")).plugin
             assert worker.pid != os.getpid()
             job = start_read(h, kernel, inv)
+            if exit_at:
+                phase = decoding if exit_at == "decode" else started
+                await wait_for(phase.is_set)
+                assert not worker.busy
+                exited = asyncio.Event()
+                reap = worker.process.reap_worker
+
+                async def watched_reap(**kwargs):
+                    await reap(**kwargs)
+                    exited.set()
+
+                monkeypatch.setattr(worker.process, "reap_worker", watched_reap)
+                worker.process._process.kill()
+                await check_exit(worker)
+                await wait_for(exited.is_set)
+                await clock.drain()
+                if exit_at == "decode":
+                    resume.set()
             await wait_for(lambda: started.is_set() or job.done())
             assert started.is_set()
             await clock.advance_and_drain(33.75)
@@ -508,11 +540,34 @@ async def test_frame_at_verification_deadline_holds_lease_but_keeps_first_image(
                 ref.asset_id
             ]
             assert not finished.is_set() and ledger._owner.status()["finalizers"] == 1
+            if exit_at:
+                assert worker.io_tasks and "web-tools" in h.pending_workers(CID)
+                assert (await h.apply(h.plan_enable(CID, "web-tools").plan_id))["failed"] == [
+                    "web-tools"
+                ]
+                joining = asyncio.Event()
+                join = worker.join
+
+                async def watched_join():
+                    joining.set()
+                    await join()
+
+                monkeypatch.setattr(worker, "join", watched_join)
+                closing = asyncio.create_task(h.close())
+                await wait_for(joining.is_set)
+                await clock.advance_and_drain(5)
+                await wait_for(closing.done)
+                status = closing.result()[CID]
+                assert "web-tools" in status["not_stopped"] and not status["stopped"]
+                assert worker.unsettled and ledger._owner.status()["finalizers"] == 1
         finally:
+            if exit_at == "decode":
+                resume.set()
             release.set()
             if job:
                 await asyncio.gather(job, return_exceptions=True)
             await h.close()
         await check_exit(worker)
-        assert finished.is_set() and not worker.io_tasks
+        await worker.join()
+        assert finished.is_set() and not worker.io_tasks and not worker.unsettled
         await wait_for(lambda: ledger._owner.status()["finalizers"] == 0)
