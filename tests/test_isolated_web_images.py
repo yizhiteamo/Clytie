@@ -295,6 +295,36 @@ async def test_four_slots_include_writes_and_group_expiry_is_local(
     await compare(tmp_path, monkeypatch, read, max_images=6)
 
 
+async def test_image_slot_notification_wait_counts_against_http(tmp_path, monkeypatch):
+    select_web(monkeypatch, max_images=1)
+    budgets = []
+
+    async def fetch(method, url, **options):
+        if url == BASE:
+            return page(b'<main>Photos<img src="a"></main>', "text/html")
+        budgets.append((h.clock.monotonic(), options["timeout_s"]))
+        return page(image_bytes())
+
+    h = web_host(tmp_path, SimpleNamespace(request=fetch), max_images=1)
+    worker = (await enable(h, "web-tools")).plugin
+    receive = worker.process.worker_line
+
+    async def delay():
+        line = await receive()
+        if line and json.loads(line)[1] == "slot":
+            h.clock.advance(3)
+        return line
+
+    monkeypatch.setattr(worker.process, "worker_line", delay)
+    try:
+        result = await call(h, url=BASE)
+        assert result.image_urls == (BASE + "a",)
+        assert budgets == [(3, 7)]
+    finally:
+        await h.close()
+        await check_exit(worker)
+
+
 @pytest.mark.parametrize("transfer", [0.5, 2])
 async def test_image_http_ends_at_unpack_and_refill_starts_at_slot(tmp_path, monkeypatch, transfer):
     select_web(monkeypatch, max_images=5)

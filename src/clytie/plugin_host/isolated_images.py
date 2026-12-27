@@ -101,7 +101,9 @@ class ImageCall:
         download = self.downloads[branch] = Download(index)
         if branch:
             group = self.restrict(min(self.started + 30, sampled + 15))
-            download.http_deadline = min(group, self.slots[branch] + min(10, timeout))
+            # 解包后已校时。锁前采样固定本图起点，不能因宿主晚处理通知而重置。
+            start = min(sampled, self.slots[branch])
+            download.http_deadline = min(group, start + min(10, timeout))
         return download.http_deadline
 
     def received(self, branch, index):

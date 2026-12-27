@@ -298,9 +298,6 @@ class IsolatedPackage:
 
     async def _http(self, index, data, control):
         images, ctx = self.images, self.runtime.ctx
-        # 已超时但还在清理的请求也计入包的并发上限。
-        if len(self.http_tasks) >= MAX_IN_FLIGHT:
-            raise OSError("fetch_failed")
         method, url, raw = data
         http_deadline = None
         if images:
@@ -315,6 +312,9 @@ class IsolatedPackage:
                 raise TimeoutError
         else:
             sampled_at, options = control
+        # 已超时但还在清理的请求也计入包的并发上限。
+        if len(self.http_tasks) >= MAX_IN_FLIGHT:
+            raise OSError("fetch_failed")
         request_body = raw.encode("latin1") if raw is not None else None
         # 插件已扣除前几跳，只补扣本次回调到实际派发之间的时间。
         timeout = options.get("timeout_s")
@@ -336,11 +336,16 @@ class IsolatedPackage:
         try:
             index, control, *_ = envelope
             exchange = self.exchange
+            current = asyncio.current_task()
             data = await exchange.run(exchange.unpack, identity, kind, envelope, kind == "put")
+            if kind == "put":
+                # 文件仍须按原身份核验并消费。撤销后同一编号可能已属于另一调用。
+                if self.inflight.get(index) is not current:
+                    return
+                self.packing.discard(current)
             images = self.images
             ctx = self.runtime.ctx
             body = error = None
-            current = asyncio.current_task()
             self.serving.add(current)
             try:
                 if index in self.revoked or self.service_cancelled:
@@ -487,7 +492,9 @@ class IsolatedPackage:
                     if type(index) is not int or index in self.inflight:
                         break
                     timely = self.images.received(branch, index)
-                    await self.process.write(frame(identity, "checked", [index, timely]))
+                    await self.process.write(
+                        frame(identity, "checked", [index, timely, self._stamp()])
+                    )
                 elif kind == "withdraw":
                     if type(value) is not int or not 1 <= value <= self.sequence:
                         break
@@ -537,7 +544,11 @@ class IsolatedPackage:
                         operation = self._serve(identity, kind, value)
                     self.sequence = index
                     self.outstanding += 1
-                    task = self.context.run(asyncio.create_task, operation)
+                    if kind == "put":
+                        # 管道中可能紧跟撤销。首次调度前即由原调用持有读入责任。
+                        task = self.context.run(self.track, operation, self.packing)
+                    else:
+                        task = self.context.run(asyncio.create_task, operation)
                     self.inflight[index] = task
                     if kind == "sleep":
                         self.wake = task

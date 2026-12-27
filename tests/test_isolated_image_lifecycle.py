@@ -112,7 +112,10 @@ async def test_image_service_cancellation_does_not_strand_group_timer(tmp_path, 
     await check_exit(worker)
 
 
-async def test_group_withdraws_response_before_exchange_thread_finishes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("put_read", [False, True], ids=["response_write", "put_read"])
+async def test_group_withdraws_response_before_exchange_thread_finishes(
+    tmp_path, monkeypatch, put_read
+):
     select_web(monkeypatch, max_images=2)
     held, release = threading.Event(), threading.Event()
     raw = image_bytes()
@@ -132,9 +135,17 @@ async def test_group_withdraws_response_before_exchange_thread_finishes(tmp_path
         worker = (await enable(h, "web-tools")).plugin
         files = worker.exchange
         usage = files._usage
+        writes = AsyncMock(wraps=h.asset_store.web_cache.put)
+        monkeypatch.setattr(h.asset_store.web_cache, "put", writes)
+        first = True
 
         def pause():
+            nonlocal first
             usage()
+            # 宿主先打开 GET 回包写句柄，随后才打开反向 put 文件读句柄。
+            if first and put_read:
+                first = False
+                return
             held.set()
             assert release.wait(PROCESS_WAIT_TIMEOUT)
 
@@ -153,7 +164,8 @@ async def test_group_withdraws_response_before_exchange_thread_finishes(tmp_path
             assert (await call(h, url=BASE + "next")).material.text == "Next"
             await clock.advance_and_drain(21)
             assert files.jobs and files.peak_bytes == len(large)
-            assert len(list(files.root.iterdir())) == 1
+            (pending,) = files.root.iterdir()
+            assert pending.stat().st_size == (len(large) if put_read else 0)
             assert ledger._owner.status()["finalizers"] == 1
             (row,) = await run_sync(ledger, ledger.rows, "invocation")
             assert row["status"] == "ok" and len(row["web_images"]) == 1
@@ -161,6 +173,8 @@ async def test_group_withdraws_response_before_exchange_thread_finishes(tmp_path
             await wait_for(lambda: not ledger._owner.status()["finalizers"])
             assert not files.jobs and not worker.callbacks and not worker.packing
             assert not list(files.root.iterdir())
+            writes.assert_awaited_once()
+            assert writes.await_args.args[0] == raw
             assert (await call(h, url=BASE + "next")).material.text == "Next"
             assert worker.process.returncode is None
         finally:

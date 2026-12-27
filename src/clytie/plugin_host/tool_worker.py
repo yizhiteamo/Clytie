@@ -184,19 +184,20 @@ class Request:
             )
             if interrupted:
                 raise asyncio.CancelledError
-            if self.images and 200 <= status < 300:
-                branch = control[2]
-                if branch:
-                    # 同一 GET 仅确认一次。解包后立即核对，随后写图只受组截止约束。
-                    self.checking.add(index)
-                    self.send("received", [branch, index])
-                    _, timely = await self.wait(index)
-                    if not timely:
-                        return "timeout", None
-                self.downloads[asyncio.current_task()] = index
-            info = HttpResponse(status=status, headers=headers, body=body)
         elif mode != "inline" or data is not None:
             raise RuntimeError
+        if kind == "http" and self.images and control[2] and error != "cancelled":
+            # 失败的 GET 也在解包后校时，补位不继承前一图的回程耗时。
+            self.checking.add(index)
+            self.send("received", [control[2], index])
+            _, timely, stamp = await self.wait(index)
+            self.state.clock.update(stamp)
+            if not timely and error is None:
+                return "timeout", None
+        if kind == "http" and error is None:
+            if self.images and 200 <= status < 300:
+                self.downloads[asyncio.current_task()] = index
+            info = HttpResponse(status=status, headers=headers, body=body)
         return error, info
 
     async def wait(self, index):
@@ -228,7 +229,7 @@ class Request:
             or (kind == "withdrawn" and index not in self.withdrawing)
             or (kind != "withdrawn" and (kind == "wake") != (index == self.wake_index))
             or (kind == "checked") != (index in self.checking)
-            or (kind == "checked" and (len(envelope) != 2 or type(envelope[1]) is not bool))
+            or (kind == "checked" and (len(envelope) != 3 or type(envelope[1]) is not bool))
         ):
             raise RuntimeError
         self.checking.discard(index)
