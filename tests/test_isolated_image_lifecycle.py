@@ -130,6 +130,58 @@ def hold_transfers(monkeypatch, files, *, skip_first):
     return held, release
 
 
+async def test_page_timeout_keeps_file_until_late_pack_finishes(tmp_path, monkeypatch):
+    select_web(monkeypatch, max_images=1)
+    async with owned_kernel(tmp_path) as (kernel, _):
+        clock, ledger = kernel.clock, kernel.ledger
+        _, inv, _ = await new_record(kernel)
+        entered, resume = asyncio.Event(), asyncio.Event()
+
+        async def fetch(method, url, **options):
+            if url == BASE:
+                clock.advance(19)
+                return page(b"X" * 80_000)
+            entered.set()
+            await resume.wait()
+            return page(b"Next")
+
+        h = web_host(tmp_path, SimpleNamespace(request=fetch), clock=clock, max_images=1)
+        worker = (await enable(h, "web-tools")).plugin
+        files, pid = worker.exchange, worker.pid
+        held, release = hold_transfers(monkeypatch, files, skip_first=False)
+        job = start_read(h, kernel, inv)
+        follow = None
+        try:
+            await wait_for(lambda: held or job.done())
+            assert held and pid != os.getpid()
+            await clock.advance_and_drain(1)
+            await wait_for(job.done)
+            assert job.result().status == "error" and job.result().error.code == "timeout"
+            assert clock.monotonic() == 20 and not worker.inflight and not worker.outstanding
+            await clock.advance_and_drain(16)
+            assert len(files.jobs) == len(list(files.root.iterdir())) == 1
+            assert ledger._owner.status()["finalizers"] == 1
+
+            # 下一次执行已复用编号 1，旧响应只可弃置。
+            follow = asyncio.create_task(call(h, url=BASE + "next"))
+            await wait_for(entered.is_set)
+            current = worker.inflight[1]
+            release.set()
+            await wait_for(lambda: not ledger._owner.status()["finalizers"])
+            assert not files.jobs and not list(files.root.iterdir())
+            assert worker.inflight[1] is current and not current.done()
+            resume.set()
+            await wait_for(follow.done)
+            assert follow.result().material.text == "Next" and worker.pid == pid
+        finally:
+            release.set()
+            resume.set()
+            await asyncio.gather(job, *([follow] if follow else []), return_exceptions=True)
+            await h.close()
+        await check_exit(worker)
+        assert not files.root.exists()
+
+
 @pytest.mark.parametrize("get_read", [True, False], ids=["request_read", "response_write"])
 async def test_image_timeout_refills_while_four_transfers_remain_open(
     tmp_path, monkeypatch, get_read

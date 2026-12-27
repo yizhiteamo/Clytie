@@ -101,10 +101,10 @@ class Http:
             [method, url, body.decode("latin1") if body is not None else None],
             control,
         )
-        # 独立 POST 的回传和解包不占用后续页面的预算。跳转仍沿用原页起点。
+        # 独立 POST 不占用后续页面预算。2B 主页面每跳解包后校时，含关图和非成功响应。
         if not request.cancel.cancelled and (
             (method == "POST" and "timeout_s" not in options)
-            or (request.images and task is request.task and 200 <= response.status < 300)
+            or (request.page and task is request.task and method == "GET")
         ):
             await request.ask("clock", None)
         return response
@@ -119,7 +119,7 @@ class Request:
         self.wake_index = None
         self.sending = asyncio.Lock()
         self.active = set()
-        self.images = self.broken = False
+        self.page = self.images = self.broken = False
         self.branches = {}
         self.downloads = {}
         self.withdrawing = set()
@@ -263,6 +263,7 @@ class Request:
                     )
                     ctx.clock.update(payload["stamp"])
                     ctx.http = Http()
+                    state.page_tool = payload.get("page_tool")
                     state.image_tool = payload.get("image_tool")
                     if state.image_tool:
                         ctx.asset_writer = AssetWriter()
@@ -285,6 +286,7 @@ class Request:
                 name, value, context = payload
                 tool, inv = state.tools[name], SimpleNamespace(**context)
                 if op == "execute":
+                    self.page = name == getattr(state, "page_tool", None)
                     self.images = name == getattr(state, "image_tool", None)
                     if self.images:
                         self.branches[asyncio.current_task()] = 0

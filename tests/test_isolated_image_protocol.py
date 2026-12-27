@@ -81,7 +81,8 @@ async def test_image_limit_and_search_isolation(tmp_path, monkeypatch, setting, 
         assert urls[: len(hops) + 1] == hops + [BASE]
         assert result.status == "ok" and len(result.material.images) == maximum
         if hops:
-            assert worker.sequence == 4 + 1 + 1 + 2 * maximum and not worker.outstanding
+            # 每跳一次 GET 与解包后校时，另有组计时和逐图 GET、写入。
+            assert worker.sequence == 4 * 2 + 1 + 2 * maximum and not worker.outstanding
         assert len(urls) == len(hops) + maximum + 1 and BASE + str(maximum) not in urls
         if maximum:
             assert result.image_urls == tuple(BASE + str(i) for i in range(maximum))

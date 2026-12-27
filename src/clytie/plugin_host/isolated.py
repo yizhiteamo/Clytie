@@ -123,7 +123,7 @@ class IsolatedTool:
 class IsolatedPackage:
     def __init__(self, runtime, clock, log, check=None, host=None):
         self.host = host
-        self.image_tool = self.images = None
+        self.image_tool = self.images = self.page_deadline = None
         self.io_tasks = set()
         self.inflight = {}
         self.revoked = set()
@@ -182,6 +182,8 @@ class IsolatedPackage:
         if isinstance(self.check, ImageTool):
             if self.check.name not in {tool["name"] for tool in tools}:
                 raise ToolFailure()
+            # 取页计时适用于关图配置，写图能力仍只给开图的工具。
+            payload["page_tool"] = self.check.name
             if self.check.limit(ctx.config):
                 self.image_tool = payload["image_tool"] = self.check.name
         self.process, cancelled = await finish_cleanup(
@@ -308,6 +310,8 @@ class IsolatedPackage:
             self._retire()
 
     async def _get_timeout(self, identity, index):
+        if self.images and self.images.downloads[0].get == index:
+            self.images.revoke(index)
         message = self.exchange.pack(
             identity, "response", None, index, [self._stamp(), "timeout", None]
         )
@@ -316,10 +320,10 @@ class IsolatedPackage:
     async def _http(self, index, data, control, http_deadline):
         images, ctx = self.images, self.runtime.ctx
         method, url, raw = data
+        if self.page_deadline is not None and method != "GET":
+            raise RuntimeError
         if images:
             sampled_at, options, branch = control
-            if method != "GET":
-                raise RuntimeError
             if images.expired(branch):
                 raise TimeoutError
         else:
@@ -351,9 +355,17 @@ class IsolatedPackage:
             exchange = self.exchange
             current = asyncio.current_task()
             images = self.images
-            if kind == "http" and images and self.inflight.get(index) is current:
-                sampled, options, branch = control
-                http_deadline = images.begin(branch, index, sampled, options.get("timeout_s"))
+            if kind == "http" and self.inflight.get(index) is current:
+                if images:
+                    sampled, options, branch = control
+                    http_deadline = images.begin(branch, index, sampled, options.get("timeout_s"))
+                if self.page_deadline is not None and http_deadline is None:
+                    # 主页面各跳共用首次取页上限，沿用插件已经扣过的余量。
+                    sampled, options = control[:2]
+                    self.page_deadline = min(
+                        self.page_deadline, sampled + min(20, options["timeout_s"])
+                    )
+                    http_deadline = self.page_deadline
                 if http_deadline is not None:
                     timer = asyncio.create_task(
                         self._expire_get(identity, index, current, http_deadline)
@@ -432,7 +444,9 @@ class IsolatedPackage:
                 if index in self.revoked:
                     await self._respond(index, frame(identity, "withdrawn", [index]))
                     return
-                if error != "cancelled" and self.clock.monotonic() >= http_deadline:
+                if error == "cancelled":
+                    timer.cancel()
+                elif self.clock.monotonic() >= http_deadline:
                     await self._get_timeout(identity, index)
                     return
             response_at = self._stamp()
@@ -457,14 +471,30 @@ class IsolatedPackage:
                 if kind not in {"clock", "put"}:
                     await exchange.discard(message)
                 message = frame(identity, "withdrawn", [index])
+            elif (
+                http_deadline is not None
+                and error != "cancelled"
+                and self.clock.monotonic() >= http_deadline
+            ):
+                # 打包返回时计时协程可能还没恢复。先结算编号，再回收未发送的文件。
+                try:
+                    await self._get_timeout(identity, index)
+                finally:
+                    await exchange.discard(message)
+                return
             elif kind in {"clock", "put"}:
                 if kind == "put" and info and not error and images.expired(control[0]):
                     images.revoke(index)
                     info = None
                 stamp = self._stamp()
-                # 2B 主页面成功响应解包后的校时。各次跳转共用首次取页起点。
-                if kind == "clock" and images and error is None and stamp[1] >= images.started + 20:
-                    images.revoke(images.downloads[0].get)
+                if (
+                    kind == "clock"
+                    and self.page_deadline is not None
+                    and error is None
+                    and stamp[1] >= self.page_deadline
+                ):
+                    if images:
+                        images.revoke(images.downloads[0].get)
                     error = "timeout"
                 message = exchange.pack(identity, "response", None, index, [stamp, error, info])
             await self._respond(index, message)
@@ -571,7 +601,7 @@ class IsolatedPackage:
                         operation = self._serve(identity, kind, value)
                     self.sequence = index
                     self.outstanding += 1
-                    if kind == "put" or (kind == "http" and self.images and value[1][2]):
+                    if kind == "put" or (kind == "http" and self.page_deadline is not None):
                         # 管道中可能紧跟撤销。首次调度前即由原调用持有读入责任。
                         task = self.context.run(self.track, operation, self.packing)
                     else:
@@ -652,6 +682,8 @@ class IsolatedPackage:
                 self.images = ImageCall(self)
             except PermissionError:
                 raise ToolFailure() from None
+        if op == "execute" and isinstance(self.check, ImageTool) and payload[0] == self.check.name:
+            self.page_deadline = math.inf  # 由首个取页 GET 的采样值确定。
         self.context = copy_context()
         self.pending = asyncio.get_running_loop().create_future()
         self.identity, self.sequence, self.outstanding = identity, 0, 0
@@ -733,6 +765,7 @@ class IsolatedPackage:
                 self.wake = None
             if self.images:
                 self.images.downloads.clear()
+            self.page_deadline = None
             self.identity = self.pending = self.context = self.images = None
             self.inflight.clear()
             self.revoked.clear()
