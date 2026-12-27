@@ -3,6 +3,8 @@
 import asyncio
 from uuid import uuid4
 
+import pytest
+
 from clytie.agent.policy import text_parts
 from clytie.kernel.ledger import SCHEMA_VERSION
 from clytie.kernel.migration import LedgerRuntime
@@ -162,7 +164,10 @@ async def test_model_deadline_uses_mock_clock_and_cancels_child(tmp_path):
     await finish(agent)
 
 
-async def test_task_deadline_during_model_registration_stops_followup(tmp_path, monkeypatch):
+@pytest.mark.parametrize("queued", [False, True])
+async def test_task_deadline_during_model_registration_stops_followup(
+    tmp_path, monkeypatch, queued
+):
     agent, channel, model = await make_agent(
         tmp_path, ECHO, changes={"tasks": {"default_deadline_seconds": 36}}
     )
@@ -172,14 +177,29 @@ async def test_task_deadline_during_model_registration_stops_followup(tmp_path, 
     def delayed(table, key, row):
         if table == "record" and row.get("model_calls") == 2 and not parents:
             parents.append(agent.kernel.tokens[key])
-            agent.clock.advance(36)
+            if not queued:
+                agent.clock.advance(36)
         return put(table, key, row)
 
+    if queued:
+        attempt = agent._model_attempt
+
+        async def schedule(*args, **kwargs):
+            if parents:
+                # 登记已通过，下一次事件循环先到截止，再轮到模型协程。
+                asyncio.get_running_loop().call_soon(agent.clock.advance, 36)
+            return await attempt(*args, **kwargs)
+
+        monkeypatch.setattr(agent, "_model_attempt", schedule)
     monkeypatch.setattr(agent.ledger, "put", delayed)
     trace = await agent.receive(event(agent))
     await agent.drain()
     record = agent.ledger.get("record", trace)
     assert len(model.requests) == 1 and not channel.sent
+    assert record["model_calls"] == 2
+    assert [r["timing"] for r in agent.ledger.rows("audit") if r["kind"] == "model.usage"] == [
+        "on_time"
+    ]
     assert parents[0].reason == "deadline" and record["exec_status"] == "cancelled"
     assert all(i["status_reaction"] for i in agent.ledger.intents(trace))
     assert not agent.kernel.task_slots.running

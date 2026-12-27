@@ -58,6 +58,7 @@ class Kernel:
         self.observe, self.task_completed = observe, task_completed
         self.log = log or HostLog()
         self.subscribers, self.events, self.tokens, self.tasks = [], [], {}, {}
+        self._execution_stops = {}
         self.bus = event_bus or EventBus(clock, self.log, lambda cid, e: self.subscribers)
         self.queue = ConversationQueue(
             clock, maximum=self.config.get("agent", {}).get("max_concurrent_chats", 3)
@@ -655,6 +656,7 @@ class Kernel:
             if expiring:
                 stop_execution()
 
+        self._execution_stops[task] = stop_execution
         try:
             done, _ = await asyncio.wait(
                 {task, deadline, cancelled}, return_when=asyncio.FIRST_COMPLETED
@@ -706,6 +708,7 @@ class Kernel:
                 await cancel_invocation()
             raise
         finally:
+            self._execution_stops.pop(task)
             self.tasks.pop(trace, None)
             deadline.cancel()
             cancelled.cancel()
@@ -862,13 +865,15 @@ class Kernel:
                     active.cancel("cancelled")
         active_task = self.record_tasks.get(trace) or self.tasks.get(trace)
         if active_task is not None:
+            # 独立执行器可能在用户宽限结束前已转入后台清理。保留同一次强停保护。
+            stop = self._execution_stops.get(active_task, active_task.cancel)
             timer = asyncio.create_task(self.clock.sleep(self.grace))
             try:
                 done, _ = await asyncio.wait(
                     {active_task, timer}, return_when=asyncio.FIRST_COMPLETED
                 )
                 if active_task not in done:
-                    active_task.cancel()
+                    stop()
             finally:
                 timer.cancel()
                 await asyncio.gather(timer, return_exceptions=True)

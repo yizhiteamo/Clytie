@@ -1773,13 +1773,14 @@ class Agent:
             purpose == "reply" and record and record.get("requester") and self.model_outage.enabled
         )
         delays = iter(self.model_outage.delays() if can_retry else ())
+        task_reply = bool(purpose == "reply" and record and record["deadline"])
 
         async def attempt(route, retry=None):
             token.raise_if_cancelled()
             if not prepared and not share_lead:
                 registered = await finalization.persist(record_model_call, retry)
                 # 续回合登记模型调用时，存储等待可能耗尽委托的剩余时间。
-                if purpose == "reply" and record["deadline"] and self.clock.now() >= limit:
+                if task_reply and self.clock.now() >= limit:
                     token.cancel(await finalization.persist(self.ledger.expire_task, trace))
                 if not registered:
                     token.raise_if_cancelled()
@@ -1796,6 +1797,7 @@ class Agent:
                 record_model_call,
                 snapshot,
                 route,
+                task_reply=task_reply,
             )
 
         retry = None
@@ -1847,14 +1849,21 @@ class Agent:
         record_model_call,
         snapshot,
         route,
+        *,
+        task_reply,
     ):
         trace, messages, limit = request.trace_id, request.messages, request.budget.deadline
         share_lead = purpose == "feed_share_lead"
         child = token.child()
         duration_ms = None
+        expired_before_dispatch = False
 
         async def call():
-            nonlocal duration_ms
+            nonlocal duration_ms, expired_before_dispatch
+            # 登记后到协程真正运行之间仍会让出事件循环。未派发时不记录模型用量。
+            if task_reply and self.clock.now() >= limit:
+                expired_before_dispatch = True
+                raise asyncio.CancelledError
             started = self.clock.monotonic()
             result = None
             try:
@@ -1951,6 +1960,10 @@ class Agent:
             done, _ = await asyncio.wait(
                 {task, timer, cancelled, *interrupts}, return_when=asyncio.FIRST_COMPLETED
             )
+            if expired_before_dispatch:
+                result_observed = True
+                token.cancel(await finalization.persist(self.ledger.expire_task, trace))
+                token.raise_if_cancelled()
             # 分享不等待取消宽限期。finally 立即取消调用，迟到结果只补记用量。
             if share_lead:
                 if any(waiter in done for waiter in interrupts) or task.cancelled():

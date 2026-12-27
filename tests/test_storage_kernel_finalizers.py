@@ -174,8 +174,10 @@ async def test_cancel_during_invocation_registration_finishes_without_executing(
         assert capability.executed == 0
 
 
-@pytest.mark.parametrize("local_timeout", [False, True])
-async def test_tool_ignoring_cancellation_retains_slot_through_late_audit(tmp_path, local_timeout):
+@pytest.mark.parametrize("local_timeout,user_cancel", [(False, False), (True, False), (True, True)])
+async def test_tool_ignoring_cancellation_retains_slot_through_late_audit(
+    tmp_path, local_timeout, user_cancel
+):
     async with owned_kernel(tmp_path) as (kernel, _):
         if local_timeout:
             invocation = await accepted_task(kernel)
@@ -183,39 +185,63 @@ async def test_tool_ignoring_cancellation_retains_slot_through_late_audit(tmp_pa
             _, invocation, _ = await new_record(kernel)
         kernel.reactions.enabled = False
         entered, released = asyncio.Event(), asyncio.Event()
+        cleaning = asyncio.Event()
         from clytie.storage.finalization import current_finalizer
 
         class Late(Capability):
             async def execute(self, plan, inv, cancel):
                 assert current_finalizer(kernel.ledger._owner) is None
+                self.child = cancel
                 entered.set()
                 try:
                     await released.wait()
                 except asyncio.CancelledError:
+                    cleaning.set()
                     await released.wait()
                 return await super().execute(plan, inv, cancel)
 
+        tool = Late(kernel.clock)
         execution = asyncio.create_task(
             kernel.execute(
                 invocation.trace_id,
                 "echo-tool",
                 ToolCall(call_id="call", tool="echo", arguments={}),
-                Late(kernel.clock),
+                tool,
                 invocation,
                 light=local_timeout,
                 timeout_s=2 if local_timeout else None,
             )
         )
         await entered.wait()
+        request = None
         try:
             if local_timeout:
-                await kernel.clock.advance_and_drain(2 + kernel.grace - 1)
+                if user_cancel:
+                    executor = kernel.tasks[invocation.trace_id]
+                    await kernel.clock.advance_and_drain(2)
+                    await spin(lambda: tool.child.cancelled)
+                    await kernel.clock.advance_and_drain(1)
+                    request = asyncio.create_task(
+                        kernel.cancel(invocation.companion_id, invocation.actor, "test_group")
+                    )
+                    await spin(lambda: kernel.clock.pending_sleep_count == 2)
+                    await kernel.clock.advance_and_drain(kernel.grace - 2)
+                else:
+                    await kernel.clock.advance_and_drain(2 + kernel.grace - 1)
                 assert not execution.done()
                 await kernel.clock.advance_and_drain(1)
                 await spin(execution.done)
                 assert (await execution).error.code == "deadline"
-                assert not kernel.tokens[invocation.trace_id].cancelled
-                await kernel.seal(invocation.trace_id, "ok")
+                if user_cancel:
+                    await spin(cleaning.is_set)
+                    await kernel.clock.advance_and_drain(1)
+                    await spin(request.done)
+                    assert await request == "cancelled"
+                    assert tool.child.reason == "deadline"
+                    assert not executor.done() and not kernel.task_slots.running
+                else:
+                    assert not kernel.tokens[invocation.trace_id].cancelled
+                    await kernel.seal(invocation.trace_id, "ok")
             else:
                 execution.cancel()
                 with pytest.raises(asyncio.CancelledError):
@@ -226,6 +252,9 @@ async def test_tool_ignoring_cancellation_retains_slot_through_late_audit(tmp_pa
             assert rows[-1]["status"] == "cancelled"
         finally:
             released.set()
+            if request and not request.done():
+                request.cancel()
+                await asyncio.gather(request, return_exceptions=True)
         await spin(lambda: kernel.ledger._owner.status()["finalizers"] == 0)
         assert await run_sync(kernel.ledger, kernel.ledger.rows, "invocation") == rows
         audits = await run_sync(kernel.ledger, kernel.ledger.rows, "audit")
