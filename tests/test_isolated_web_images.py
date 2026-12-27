@@ -295,6 +295,86 @@ async def test_four_slots_include_writes_and_group_expiry_is_local(
     await compare(tmp_path, monkeypatch, read, max_images=6)
 
 
+@pytest.mark.parametrize("transfer", [0.5, 2])
+async def test_image_http_ends_at_unpack_and_refill_starts_at_slot(tmp_path, monkeypatch, transfer):
+    select_web(monkeypatch, max_images=5)
+    first, second, last = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    held = asyncio.Event()
+    budgets, writes = {}, []
+    early, refill = image_bytes(), image_bytes(size=(2, 2))
+
+    async with owned_kernel(tmp_path) as (kernel, _):
+        clock = kernel.clock
+        _, inv, _ = await new_record(kernel)
+
+        async def fetch(method, url, **options):
+            if url == BASE:
+                tags = "".join(f'<img src="{i}">' for i in range(5))
+                return page(f"<main>Photos{tags}</main>".encode(), "text/html")
+            key = int(url.removeprefix(BASE))
+            budgets[key] = clock.monotonic(), options["timeout_s"]
+            if key == 0:
+                await first.wait()
+                return page(b"", "application/x-missing").model_copy(update={"status": 404})
+            if key == 1:
+                await second.wait()
+                return page(early, "application/x-delay")
+            await last.wait()
+            return page(refill if key == 4 else b"")
+
+        h = web_host(tmp_path, SimpleNamespace(request=fetch), clock=clock, max_images=5)
+        worker = (await enable(h, "web-tools")).plugin
+        prepare, put = worker.exchange.prepare, h.asset_store.web_cache.put
+
+        async def delay(*args):
+            message = await prepare(*args)
+            if b"application/x-missing" in message:
+                clock.advance(3)
+            if b"application/x-delay" in message:
+                clock.advance(transfer)
+            return message
+
+        async def record(raw, *args):
+            if raw == early:
+                held.set()
+                await last.wait()
+            writes.append(raw)
+            return await put(raw, *args)
+
+        monkeypatch.setattr(worker.exchange, "prepare", delay)
+        monkeypatch.setattr(h.asset_store.web_cache, "put", record)
+        job = start_read(h, kernel, inv)
+        try:
+            await wait_for(lambda: len(budgets) == 4)
+            await clock.advance_and_drain(1)
+            first.set()
+            await wait_for(lambda: len(budgets) == 5)
+            assert budgets[4] == (4, 10)
+            await clock.advance_and_drain(5)
+            second.set()
+            if transfer < 1:
+                await wait_for(held.is_set)
+            await wait_for(lambda: clock.monotonic() == 9 + transfer)
+            await clock.advance_and_drain(12 - clock.monotonic())
+            last.set()
+            await wait_for(job.done)
+            result = job.result()
+            expected = [early, refill] if transfer < 1 else [refill]
+            assert result.status == "ok" and result.material.text == "Photos"
+            assert result.image_urls == (
+                (BASE + "1", BASE + "4") if transfer < 1 else (BASE + "4",)
+            )
+            assert [h.asset_store.web_cache.read(r) for r in result.material.images] == expected
+            assert sorted(writes) == sorted(expected)
+        finally:
+            first.set()
+            second.set()
+            last.set()
+            await asyncio.gather(job, return_exceptions=True)
+            await h.close()
+            await check_exit(worker)
+
+
 async def test_direct_image_reuses_large_get_and_checks_limit_before_eviction(
     tmp_path, monkeypatch
 ):

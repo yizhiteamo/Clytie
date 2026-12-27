@@ -298,12 +298,13 @@ class IsolatedPackage:
         if len(self.http_tasks) >= MAX_IN_FLIGHT:
             raise OSError("fetch_failed")
         method, url, raw = data
+        http_deadline = None
         if images:
             sampled_at, options, branch = control
             if method != "GET":
                 raise RuntimeError
             try:
-                images.begin(branch, index, sampled_at)
+                http_deadline = images.begin(branch, index, sampled_at, options.get("timeout_s"))
             except ValueError as exc:
                 raise RuntimeError from exc
             if images.expired(branch):
@@ -314,8 +315,11 @@ class IsolatedPackage:
         # 插件已扣除前几跳，只补扣本次回调到实际派发之间的时间。
         timeout = options.get("timeout_s")
         if type(timeout) in (int, float) and timeout > 0 and math.isfinite(timeout):
-            elapsed = max(0, self.clock.monotonic() - sampled_at)
-            remaining = timeout - elapsed
+            now = self.clock.monotonic()
+            if http_deadline is not None:
+                remaining = http_deadline - now
+            else:
+                remaining = timeout - max(0, now - sampled_at)
             if remaining <= 0:
                 raise TimeoutError
             options["timeout_s"] = remaining
@@ -458,7 +462,15 @@ class IsolatedPackage:
                     or self.pending.done()
                 ):
                     break
-                if kind == "withdraw":
+                if kind == "slot" and self.images:
+                    self.images.slot(value)
+                elif kind == "received" and self.images:
+                    branch, index = value
+                    if type(index) is not int or index in self.inflight:
+                        break
+                    timely = self.images.received(branch, index)
+                    await self.process.write(frame(identity, "checked", [index, timely]))
+                elif kind == "withdraw":
                     if type(value) is not int or not 1 <= value <= self.sequence:
                         break
                     if value not in self.revoked:

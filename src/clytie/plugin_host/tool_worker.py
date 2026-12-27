@@ -91,7 +91,11 @@ class Http:
         control = [sampled_at, options]
         if request.images:
             request.downloads.pop(task, None)
-            control.append(request.branches.setdefault(task, len(request.branches)))
+            if task not in request.branches:
+                # 插件已取得位置。先通知宿主，不能等拿到发送锁才开始计时。
+                request.branches[task] = len(request.branches)
+                request.send("slot", request.branches[task])
+            control.append(request.branches[task])
         response = await request.ask(
             "http",
             [method, url, body.decode("latin1") if body is not None else None],
@@ -119,6 +123,7 @@ class Request:
         self.branches = {}
         self.downloads = {}
         self.withdrawing = set()
+        self.checking = set()
 
     def send(self, kind, value):
         self.write(frame(self.identity, kind, value))
@@ -180,6 +185,14 @@ class Request:
             if interrupted:
                 raise asyncio.CancelledError
             if self.images and 200 <= status < 300:
+                branch = control[2]
+                if branch:
+                    # 同一 GET 仅确认一次。解包后立即核对，随后写图只受组截止约束。
+                    self.checking.add(index)
+                    self.send("received", [branch, index])
+                    _, timely = await self.wait(index)
+                    if not timely:
+                        return "timeout", None
                 self.downloads[asyncio.current_task()] = index
             info = HttpResponse(status=status, headers=headers, body=body)
         elif mode != "inline" or data is not None:
@@ -214,8 +227,11 @@ class Request:
             or index not in self.callbacks
             or (kind == "withdrawn" and index not in self.withdrawing)
             or (kind != "withdrawn" and (kind == "wake") != (index == self.wake_index))
+            or (kind == "checked") != (index in self.checking)
+            or (kind == "checked" and (len(envelope) != 2 or type(envelope[1]) is not bool))
         ):
             raise RuntimeError
+        self.checking.discard(index)
         self.withdrawing.discard(index)
         value = None if kind == "withdrawn" else envelope[1] if kind == "wake" else envelope
         self.callbacks.pop(index).set_result(value)
@@ -326,7 +342,7 @@ async def serve():
                 raise RuntimeError
             request = Request(identity, output, state)
             request.task = asyncio.create_task(request.run(state, value))
-        elif kind in {"response", "wake", "withdrawn"} and request:
+        elif kind in {"response", "wake", "withdrawn", "checked"} and request:
             request.reply(identity, value, kind)
         elif request and request.identity == identity and not request.done:
             if kind == "cancel":

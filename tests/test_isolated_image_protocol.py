@@ -23,7 +23,17 @@ from .host_helpers import enable
 from .process_timeouts import PROCESS_WAIT_TIMEOUT
 from .test_isolated_exchange import IDENTITY, callback_pair, worker_http
 from .test_isolated_tools import check_exit, wait_for
-from .test_isolated_web import BASE, CID, call, citations, page, select_web, web_config, web_host
+from .test_isolated_web import (
+    BASE,
+    CID,
+    call,
+    citations,
+    page,
+    redirect,
+    select_web,
+    web_config,
+    web_host,
+)
 from .test_material_image_host import image_bytes
 
 PID = "web-tools"
@@ -36,11 +46,14 @@ async def test_image_limit_and_search_isolation(tmp_path, monkeypatch, setting, 
     select_web(monkeypatch, max_images=maximum)
     raw = image_bytes()
     urls = []
+    hops = [BASE + f"hop{i}" for i in range(3)] if maximum == 20 else []
 
     async def fetch(method, url, **options):
         if method == "POST":
             return citations(published_at="2000-01-01")
         urls.append(url)
+        if url in hops:
+            return redirect((hops + [BASE])[hops.index(url) + 1])
         if url == BASE:
             tags = "".join(f'<img src="{n}">' for n in range(21))
             return page(f"<main>Article{tags}</main>".encode(), "text/html")
@@ -64,9 +77,12 @@ async def test_image_limit_and_search_isolation(tmp_path, monkeypatch, setting, 
                 result = await call(h, name, query="test")
                 assert result.material.sources and not result.material.images and not result.assets
             assert not urls and not h.asset_store.web_cache.root.exists()
-        result = await call(h, url=BASE)
+        result = await call(h, url=hops[0] if hops else BASE)
+        assert urls[: len(hops) + 1] == hops + [BASE]
         assert result.status == "ok" and len(result.material.images) == maximum
-        assert len(urls) == maximum + 1 and BASE + str(maximum) not in urls
+        if hops:
+            assert worker.sequence == 4 + 1 + 1 + 2 * maximum and not worker.outstanding
+        assert len(urls) == len(hops) + maximum + 1 and BASE + str(maximum) not in urls
         if maximum:
             assert result.image_urls == tuple(BASE + str(i) for i in range(maximum))
         else:
@@ -130,11 +146,19 @@ async def test_image_grant_requires_live_registered_execute_and_exact_get():
                 ImageCall(package)
             setattr(target, key, original)
         images = ImageCall(package)
+        images.slot(1)
+        with pytest.raises(ValueError):
+            images.slot(1)
 
         def download(branch, index):
-            images.begin(branch, index, 0)
+            if branch not in images.slots:
+                images.slot(branch)
+            images.begin(branch, index, 0, 10)
             frame.downloads[asyncio.current_task()] = raw, BASE + str(branch)
             images.downloaded(branch, index)
+            assert images.received(branch, index)
+            with pytest.raises(ValueError):
+                images.received(branch, index)
 
         download(1, 1)
         download(2, 2)

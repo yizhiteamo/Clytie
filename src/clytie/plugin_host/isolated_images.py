@@ -24,6 +24,7 @@ class ImageTool:
 @dataclass
 class Download:
     get: int
+    http_deadline: float | None = None
     data: tuple[bytes, str] | None = None
     put: int | None = None
     ref: AssetRef | None = None
@@ -38,6 +39,7 @@ class ImageCall:
         self.frame = current_frame(*self.key)
         self.limit = package.check.limit(runtime.ctx.config)
         self.downloads: dict[int, Download] = {}
+        self.slots = {}
         self.deadline = self.started = None
         self.check()
 
@@ -83,7 +85,12 @@ class ImageCall:
                 download.revoked = True
                 download.data = download.ref = None
 
-    def begin(self, branch, index, sampled):
+    def slot(self, branch):
+        if type(branch) is not int or branch != len(self.slots) + 1 or branch > self.limit:
+            raise ValueError("invalid image slot")
+        self.slots[branch] = self.package.clock.monotonic()
+
+    def begin(self, branch, index, sampled, timeout):
         if type(branch) is not int or not 0 <= branch <= self.limit:
             raise ValueError("invalid branch")
         previous = self.downloads.get(branch)
@@ -91,9 +98,24 @@ class ImageCall:
             raise ValueError("closed branch")
         if self.started is None:
             self.started = sampled
+        download = self.downloads[branch] = Download(index)
         if branch:
-            self.restrict(min(self.started + 30, sampled + 15))
-        self.downloads[branch] = Download(index)
+            group = self.restrict(min(self.started + 30, sampled + 15))
+            download.http_deadline = min(group, self.slots[branch] + min(10, timeout))
+        return download.http_deadline
+
+    def received(self, branch, index):
+        if type(branch) is not int or type(index) is not int:
+            raise ValueError("invalid image receipt")
+        download = self.downloads[branch]
+        deadline = download.http_deadline
+        if download.get != index or deadline is None or download.revoked:
+            raise ValueError("unexpected image receipt")
+        download.http_deadline = None
+        if self.package.clock.monotonic() >= deadline:
+            self.revoke(index)
+            return False
+        return True
 
     def downloaded(self, branch, index):
         from clytie.agent.vision import image_format
@@ -121,6 +143,7 @@ class ImageCall:
             or type(get) is not int
             or not download
             or download.get != get
+            or download.http_deadline is not None
             or download.data is None
             or download.revoked
             or origin != self.key[1]
