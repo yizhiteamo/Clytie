@@ -317,7 +317,8 @@ def tool_image_limit(host, cid, pid):
 
 
 class Http:
-    def __init__(self, backend, clock, image_limit=None):
+    def __init__(self, backend, clock, image_limit=None, *, isolated=None):
+        self._isolated = isolated
         self._backend, self._clock = backend, clock
         self._image_limit = image_limit
 
@@ -350,21 +351,18 @@ class Http:
             max_bytes = min(max_bytes, media_limit)
         if timeout_s <= 0 or max_bytes < 0:
             raise ValueError("invalid HTTP budget")
-        result = HttpResponse.model_validate(
-            await timed(
-                self._backend.request(
-                    method,
-                    url,
-                    headers=headers,
-                    body=body,
-                    timeout_s=timeout_s,
-                    max_bytes=max_bytes,
-                    follow_redirects=follow_redirects,
-                ),
-                self._clock,
-                timeout_s,
-            )
+        operation = self._backend.request(
+            method,
+            url,
+            headers=headers,
+            body=body,
+            timeout_s=timeout_s,
+            max_bytes=max_bytes,
+            follow_redirects=follow_redirects,
         )
+        if self._isolated is not None:
+            operation = self._isolated.plugin.track_http(operation)
+        result = HttpResponse.model_validate(await timed(operation, self._clock, timeout_s))
         if len(result.body) > max_bytes:
             raise ResponseTooLarge("HTTP response exceeds max_bytes")
         if frame and frame.active and 200 <= result.status < 300:
@@ -487,7 +485,8 @@ def build_context(host, runtime, config, backends, *, permissions=None, migratio
                 and requires_sdk_at_least(manifest, "0.31")
             ):
                 image_limit = partial(tool_image_limit, host, runtime.companion_id, manifest.id)
-            backend = Http(backend, host.clock, image_limit)
+            isolated = runtime if manifest.id in host._offline_tools else None
+            backend = Http(backend, host.clock, image_limit, isolated=isolated)
         elif name == "model":
             backend = Model(backend, host.log)
         elif name == "asset_writer":

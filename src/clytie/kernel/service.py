@@ -361,14 +361,24 @@ class Kernel:
                     token.cancel(await finalization.persist(self.ledger.expire_task, trace))
 
             scope = state["isolated"] = ToolCallScope(token, r["deadline"], finalization, expire)
+
+        async def preparation_failure(exc):
+            if exc.code == "tool_busy" and not scope.waiter.cancelled:
+                # 初次读记录后可能已有取消提交，而通知尚未送达。
+                current = await finalization.read(self.ledger.get, "record", trace)
+                if current["cancelled"]:
+                    token.cancel(cancellation_reason(current))
+                await scope.budget(self.clock)
+            if scope.waiter.cancelled:
+                return cancelled_result(scope.waiter.reason)
+            return exc.result(call.call_id)
+
         key = capability.idempotency_key(call, invocation)
         if scope:
             try:
                 key = await key
             except ToolFailure as exc:
-                if scope.waiter.cancelled:
-                    return cancelled_result(scope.waiter.reason)
-                return exc.result(call.call_id)
+                return await preparation_failure(exc)
         complete_key = [
             self.ledger.companion_id,
             plugin_id,
@@ -384,9 +394,7 @@ class Kernel:
         except ToolFailure as exc:
             if not scope:
                 raise
-            if scope.waiter.cancelled:
-                return cancelled_result(scope.waiter.reason)
-            return exc.result(call.call_id)
+            return await preparation_failure(exc)
         if isinstance(plan, Denial):
             return plan
         if scope and scope.waiter.cancelled:

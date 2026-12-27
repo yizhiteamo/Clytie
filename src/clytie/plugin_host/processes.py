@@ -185,6 +185,7 @@ class ManagedProcess:
         self._watch = asyncio.create_task(self._watch_exit())
         self._stop_lock = asyncio.Lock()
         self._read_lock = asyncio.Lock()
+        self._drain_lock = asyncio.Lock()
 
     @property
     def returncode(self):
@@ -209,7 +210,10 @@ class ManagedProcess:
         if not isinstance(data, bytes):
             raise TypeError("process input must be bytes")
         self._process.stdin.write(data)
-        await self._process.stdin.drain()
+        # Python 3.10 的管道只支持一个 drain 等待者。
+        # 先整帧写入，避免取消通知排在其他回调的等待之后。
+        async with self._drain_lock:
+            await self._process.stdin.drain()
 
     async def read_line(self, cancel):
         cancel.raise_if_cancelled()
