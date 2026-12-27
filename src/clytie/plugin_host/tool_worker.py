@@ -101,11 +101,8 @@ class Http:
             [method, url, body.decode("latin1") if body is not None else None],
             control,
         )
-        # 独立 POST 不占用后续页面预算。2B 主页面每跳解包后校时，含关图和非成功响应。
-        if not request.cancel.cancelled and (
-            (method == "POST" and "timeout_s" not in options)
-            or (request.page and task is request.task and method == "GET")
-        ):
+        # 独立 POST 不占用后续页面预算。
+        if method == "POST" and "timeout_s" not in options and not request.cancel.cancelled:
             await request.ask("clock", None)
         return response
 
@@ -143,6 +140,16 @@ class Request:
             raise RuntimeError from exc
         finally:
             self.active.discard(current)
+        # 2B 主页面每跳解包后、映射普通错误前校时，开图和关图共用首次取页截止。
+        if (
+            kind == "http"
+            and self.page
+            and current is self.task
+            and data[0] == "GET"
+            and error in (None, "value", "network")
+            and not self.cancel.cancelled
+        ):
+            await self.ask("clock", None)
         if error == "cache":
             raise ServiceUnavailable(info)
         if error == "write":

@@ -193,12 +193,16 @@ def start_read(h, kernel, inv):
         (20, "disabled"),
         (19.875, "login"),
         (20 + 1 / 64, "login"),
+        (19.875, "blocked_address"),
+        (20, "blocked_address"),
+        (19.875, "dns_failed"),
+        (21, "dns_failed"),
     ],
 )
 async def test_page_deadline_includes_final_transfer_after_redirect(
     tmp_path, monkeypatch, received_at, response
 ):
-    limit = 0 if response == "disabled" else 1
+    limit = 0 if response in ("disabled", "blocked_address") else 1
     select_web(monkeypatch, max_images=limit)
     calls, raw = [], image_bytes()
     async with owned_kernel(tmp_path) as (kernel, _):
@@ -212,6 +216,10 @@ async def test_page_deadline_includes_final_transfer_after_redirect(
                 return redirect("article")
             if url == BASE + "article":
                 clock.advance(16)
+                if response == "blocked_address":
+                    raise ValueError(response)
+                if response == "dns_failed":
+                    raise OSError(response)
                 if response == "direct":
                     return page(raw, "image/png")
                 if response == "login":
@@ -246,7 +254,11 @@ async def test_page_deadline_includes_final_transfer_after_redirect(
                 assert cache.read(ref) == raw
             else:
                 assert result.status == "error"
-                assert result.error.code == ("timeout" if received_at >= 20 else "needs_login")
+                expected = "needs_login" if response == "login" else response
+                if received_at >= 20:
+                    expected = "timeout"
+                (row,) = await run_sync(kernel.ledger, kernel.ledger.rows, "invocation")
+                assert result.error.code == row["result"]["error"]["code"] == expected
                 assert result.material is None and len(calls) == 2
                 put.assert_not_awaited()
         finally:
