@@ -346,9 +346,11 @@ class IsolatedPackage:
             if self.reaper is not None:
                 return
             try:
-                message = await exchange.run(
-                    exchange.pack, identity, "response", body, index, [self._stamp(), error, info]
-                )
+                if kind != "clock":
+                    control = [self._stamp(), error, info]
+                    message = await exchange.run(
+                        exchange.pack, identity, "response", body, index, control
+                    )
             except ValueError:
                 if kind != "credential":
                     raise
@@ -357,6 +359,11 @@ class IsolatedPackage:
                 )
             if self.identity != identity or self.pending.done():
                 raise ValueError
+            if kind == "clock":
+                # 时钟应答没有正文。取样后直接写管道，避免线程池排队占用新页的预算。
+                message = exchange.pack(
+                    identity, "response", None, index, [self._stamp(), error, info]
+                )
             # write 在首次让出前已把完整帧交给管道。drain 尚未返回时，
             # 对端已能读到回复、发起下一跳或结束调用。
             self.outstanding -= 1

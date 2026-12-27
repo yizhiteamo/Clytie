@@ -188,8 +188,18 @@ async def test_http_budget_includes_send_lock_and_unpack(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="^fetch_failed$"):
         await invoke(timeout_s=0)
     backend.request.assert_awaited_once()
+
+    # POST 回传期间每次投递到线程池都要排队。新页应从最后一次等待结束后计时。
+    run = package.exchange.run
+
+    async def queued(func, *args):
+        package.clock.advance(0.25)
+        return await run(func, *args)
+
+    monkeypatch.setattr(package.exchange, "run", queued)
     await invoke("POST")
     assert backend.request.await_args.kwargs["timeout_s"] == 30
+    assert worker.state.clock.monotonic() == package.clock.monotonic()
 
 
 async def test_closed_service_errors_and_callback_ownership(tmp_path):
