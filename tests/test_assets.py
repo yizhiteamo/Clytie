@@ -5,6 +5,7 @@ import queue
 import subprocess
 import sys
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -179,6 +180,40 @@ async def test_concurrent_companions_do_not_lose_registration(store):
     assert len({ref.asset_id for ref in refs}) == 1
     for index in range(5):
         assert (await store.bind(f"companion_{index}").info(refs[0].asset_id)).origin == str(index)
+
+
+async def test_windows_handle_change_time_is_checked_only_across_the_read(store, monkeypatch):
+    ref = await store.bind("companion_a").put(b"one", "text/plain", "tool")
+    local_os = SimpleNamespace(**vars(os))
+    local_os.name = "nt"
+    monkeypatch.setattr("clytie.assets.store.os", local_os)
+    resolved = store.resolve(store.snapshot(), "companion_a", ref.asset_id)
+    info = resolved.path.lstat()
+    created = getattr(info, "st_birthtime_ns", info.st_ctime_ns)
+    changed = created + 1
+
+    def fstat(fd):
+        value = os.fstat(fd)
+        return SimpleNamespace(
+            st_dev=value.st_dev,
+            st_ino=value.st_ino,
+            st_size=value.st_size,
+            st_mtime_ns=value.st_mtime_ns,
+            st_birthtime_ns=created,
+            st_ctime_ns=changed,
+        )
+
+    local_os.fstat = fstat
+    assert store.read_resolved(resolved) == b"one"
+    chunks = store.iter_resolved(resolved)
+    assert next(chunks) == b"one"
+    changed += 1
+    with pytest.raises(AssetError, match="asset_identity_changed"):
+        list(chunks)
+
+    created += 1
+    with pytest.raises(AssetError, match="asset_identity_changed"):
+        store.read_resolved(resolved)
 
 
 async def test_streaming_copy_checks_identity_after_chunks(store, tmp_path):

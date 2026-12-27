@@ -45,7 +45,11 @@ def model_image_access(cid, pid, selected, *, appearance=None):
 
 
 def _identity(value):
-    return (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
+    # Windows 上 lstat 和 fstat 的 ctime 可能分别是创建时间和变更时间。
+    timestamp = value.st_ctime_ns
+    if os.name == "nt":
+        timestamp = getattr(value, "st_birthtime_ns", timestamp)
+    return (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, timestamp)
 
 
 def _regular(path):
@@ -273,7 +277,8 @@ class AssetStore:
                 path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
             )
             with os.fdopen(descriptor, "rb") as stream:
-                if _identity(os.fstat(stream.fileno())) != resolved.identity:
+                before = os.fstat(stream.fileno())
+                if _identity(before) != resolved.identity:
                     raise AssetError("asset_identity_changed")
                 digest, size = hashlib.sha256(), 0
                 read = reader or (lambda source, size: source.read(size))
@@ -283,7 +288,9 @@ class AssetStore:
                     digest.update(chunk)
                     size += len(chunk)
                     yield chunk
-                if _identity(os.fstat(stream.fileno())) != resolved.identity:
+                # 同一句柄的原始 ctime 仍能检测读取期间的元数据变更。
+                after = os.fstat(stream.fileno())
+                if _identity(after) != resolved.identity or after.st_ctime_ns != before.st_ctime_ns:
                     raise AssetError("asset_identity_changed")
             if _identity(_regular(self._safe(row.path))) != resolved.identity:
                 raise AssetError("asset_identity_changed")
