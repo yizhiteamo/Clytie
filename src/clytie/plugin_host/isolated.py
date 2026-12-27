@@ -35,6 +35,7 @@ class ToolFailure(Exception):
 
 
 _current = ContextVar("isolated_call", default=None)
+MAX_IN_FLIGHT = 10
 
 
 class ToolCallScope:
@@ -123,6 +124,9 @@ class IsolatedPackage:
         self.check = check
         self.exchange = None
         self.callbacks = set()
+        self.http_tasks = set()
+        self.serving = set()
+        self.service_cancelled = False
         self.runtime, self.clock, self.log = runtime, clock, log
         self.run = uuid4().hex
         self.withdrawn = CancelToken()
@@ -226,6 +230,8 @@ class IsolatedPackage:
             await asyncio.gather(cleanup, return_exceptions=True)
         if self.callbacks:
             await asyncio.gather(*self.callbacks, return_exceptions=True)
+        if self.http_tasks:
+            await asyncio.gather(*self.http_tasks, return_exceptions=True)
         if self.exchange:
             try:
                 await self.exchange.close()
@@ -253,6 +259,16 @@ class IsolatedPackage:
     def _stamp(self):
         return [self.clock.now().isoformat(), self.clock.monotonic()]
 
+    def track_http(self, operation):
+        # 单页超时立即交回。后端实际结束前，原调用的凭证和包的停机责任仍在。
+        task = asyncio.ensure_future(operation)
+        self.http_tasks.add(task)
+        task.add_done_callback(self.http_tasks.discard)
+        scope = _current.get()
+        if scope:
+            scope.finalization.track(task)
+        return task
+
     async def _serve(self, identity, kind, envelope):
         try:
             index, control, *_ = envelope
@@ -260,10 +276,19 @@ class IsolatedPackage:
             data = await exchange.run(exchange.unpack, identity, kind, envelope)
             ctx = self.runtime.ctx
             body = error = None
+            current = asyncio.current_task()
+            self.serving.add(current)
             try:
+                if self.service_cancelled:
+                    raise asyncio.CancelledError
                 if kind == "credential":
-                    info = await ctx.credentials.read(data)
+                    info, interrupted = await finish_cleanup(ctx.credentials.read(data))
+                    if interrupted:
+                        raise asyncio.CancelledError
                 else:
+                    # 已超时但还在清理的请求也计入包的并发上限。
+                    if len(self.http_tasks) >= MAX_IN_FLIGHT:
+                        raise OSError("fetch_failed")
                     method, url, raw = data
                     sampled_at, options = control
                     request_body = raw.encode("latin1") if raw is not None else None
@@ -277,6 +302,17 @@ class IsolatedPackage:
                         options["timeout_s"] = remaining
                     result = await ctx.http.request(method, url, body=request_body, **options)
                     info, body = [result.status, dict(result.headers)], result.body
+            except asyncio.CancelledError:
+                if self.reaper is not None:
+                    return
+                if identity != self.identity or self.pending.done():
+                    raise ValueError
+                # 服务自行取消时只结束本次调用的同伴，不取消原令牌或旧请求的清理。
+                if not self.service_cancelled:
+                    self.service_cancelled = True
+                    for sibling in self.serving - {current}:
+                        sibling.cancel()
+                error, info = "cancelled", None
             except CredentialUnavailable as exc:
                 error, info = "credential", exc.code
             except TimeoutError:
@@ -301,6 +337,10 @@ class IsolatedPackage:
                     "invalid_payload",
                 }:
                     info = "fetch_failed"
+            finally:
+                self.serving.discard(current)
+            if self.reaper is not None:
+                return
             try:
                 message = await exchange.run(
                     exchange.pack, identity, "response", body, index, [self._stamp(), error, info]
@@ -348,7 +388,7 @@ class IsolatedPackage:
                         or type(index) is not int
                         or index != self.sequence + 1
                         or index > 64
-                        or self.outstanding >= 10
+                        or self.outstanding >= MAX_IN_FLIGHT
                     ):
                         break
                     self.sequence = index
@@ -434,6 +474,7 @@ class IsolatedPackage:
         self.context = copy_context()
         self.pending = asyncio.get_running_loop().create_future()
         self.identity, self.sequence, self.outstanding = identity, 0, 0
+        self.service_cancelled = False
 
         sent = asyncio.Event()
 

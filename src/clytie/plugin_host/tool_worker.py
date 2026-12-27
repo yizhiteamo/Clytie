@@ -99,6 +99,8 @@ class Request:
             self.active.discard(current)
         if error == "credential":
             raise CredentialUnavailable(info)
+        if error == "cancelled":
+            raise asyncio.CancelledError
         if error == "timeout":
             raise TimeoutError
         if error == "value":

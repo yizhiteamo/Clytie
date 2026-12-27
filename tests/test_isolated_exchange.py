@@ -11,7 +11,7 @@ import pytest
 
 from clytie.agent.service import Capability
 from clytie.backup.coordination import run_sync
-from clytie.plugin_host import exchange, tool_worker
+from clytie.plugin_host import credentials, exchange, tool_worker
 from clytie.plugin_host.context import Http
 from clytie.plugin_host.exchange import CAPACITY, LIMIT, Exchange
 from clytie.plugin_host.isolated import IsolatedPackage, ToolFailure
@@ -24,7 +24,7 @@ from clytie.sdk.types import ToolCall
 from .host_helpers import enable
 from .process_timeouts import PROCESS_WAIT_TIMEOUT
 from .test_isolated_tools import check_exit, wait_for
-from .test_isolated_web import BASE, CID, call, page, select_web, web_host
+from .test_isolated_web import BASE, CID, call, citations, page, select_web, web_host
 from .test_kernel_service import new_record
 from .test_storage_kernel import owned_kernel
 
@@ -259,7 +259,7 @@ async def execute(kernel, host, inv, tool):
     )
 
 
-@pytest.mark.parametrize("fault", ["read_cancel", "write_exit"])
+@pytest.mark.parametrize("fault", ["read_cancel", "write_exit", "credential_exit"])
 async def test_file_handle_outlives_waiter_but_not_finalization(tmp_path, monkeypatch, fault):
     select_web(monkeypatch)
     async with owned_kernel(tmp_path) as (kernel, _):
@@ -274,16 +274,32 @@ async def test_file_handle_outlives_waiter_but_not_finalization(tmp_path, monkey
         try:
             worker = (await enable(host, "web-tools")).plugin
             files = worker.exchange
-            usage = files._usage
+            # 在真实文件句柄仍打开时暂停宿主工作线程。
+            tool = "read_url"
+            if fault == "credential_exit":
+                tool = "search_web"
+                local_os = SimpleNamespace(**vars(os))
+                stream = None
 
-            def while_open():
-                usage()
-                opened.set()
-                assert release.wait(PROCESS_WAIT_TIMEOUT)
+                def pause(*args, **kwargs):
+                    nonlocal stream
+                    stream = os.fdopen(*args, **kwargs)
+                    opened.set()
+                    assert release.wait(PROCESS_WAIT_TIMEOUT)
+                    return stream
 
-            # 两种路径都在文件句柄仍打开时暂停宿主工作线程。
-            monkeypatch.setattr(files, "_usage", while_open)
-            job = asyncio.create_task(execute(kernel, host, inv, "read_url"))
+                local_os.fdopen = pause
+                monkeypatch.setattr(credentials, "os", local_os)
+            else:
+                usage = files._usage
+
+                def while_open():
+                    usage()
+                    opened.set()
+                    assert release.wait(PROCESS_WAIT_TIMEOUT)
+
+                monkeypatch.setattr(files, "_usage", while_open)
+            job = asyncio.create_task(execute(kernel, host, inv, tool))
             await wait_for(lambda: opened.is_set() or job.done())
             assert opened.is_set()
             if fault == "read_cancel":
@@ -297,12 +313,16 @@ async def test_file_handle_outlives_waiter_but_not_finalization(tmp_path, monkey
                 assert (await job).error.code == "tool_failed"
                 expected = "error"
             await check_exit(worker)
-            assert worker.unsettled and files.jobs and len(list(files.root.iterdir())) == 1
+            if fault == "credential_exit":
+                assert not stream.closed and worker.callbacks
+            else:
+                assert files.jobs and len(list(files.root.iterdir())) == 1
+                backend.request.assert_awaited_once()
+            assert worker.unsettled
             assert ledger._owner.status()["finalizers"] == 1
             await wait_for(lambda: not kernel.tasks)
             (row,) = await run_sync(ledger, ledger.rows, "invocation")
             assert row["status"] == expected and row["result"]["material"] is None
-            backend.request.assert_awaited_once()
         finally:
             release.set()
             if job:
@@ -310,7 +330,75 @@ async def test_file_handle_outlives_waiter_but_not_finalization(tmp_path, monkey
             await host.close()
         assert not worker.unsettled and not files.root.exists()
         assert not worker.callbacks and not files.jobs
+        if fault == "credential_exit":
+            assert stream.closed
+            backend.request.assert_not_awaited()
         await wait_for(lambda: ledger._owner.status()["finalizers"] == 0)
+
+
+@pytest.mark.parametrize("failure", ["page_timeout", "service_cancel"])
+async def test_search_settles_while_http_cleanup_is_pending(tmp_path, monkeypatch, failure):
+    select_web(monkeypatch)
+    slow, other, cleaning, release = (asyncio.Event() for _ in range(4))
+
+    async def request(method, url, **options):
+        if method == "POST":
+            return citations(2)
+        if url == BASE:
+            return page(b"next call")
+        if url == BASE + "0":
+            other.set()
+            if failure == "service_cancel":
+                await slow.wait()
+                raise asyncio.CancelledError
+            return page(b'<time datetime="2000-01-01"></time>', "text/html")
+        slow.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cleaning.set()
+            await release.wait()
+        return page(b"late")
+
+    async with owned_kernel(tmp_path) as (kernel, _):
+        kernel.reactions.enabled = False
+        _, inv, _ = await new_record(kernel)
+        host = web_host(tmp_path, SimpleNamespace(request=request), clock=kernel.clock)
+        ledger = kernel.ledger
+        close = job = None
+        try:
+            worker = (await enable(host, "web-tools")).plugin
+            job = asyncio.create_task(execute(kernel, host, inv, "find_web_images"))
+            await wait_for(lambda: slow.is_set() and other.is_set())
+            if failure == "page_timeout":
+                await kernel.clock.advance_and_drain(5)
+            await wait_for(job.done)
+            if failure == "service_cancel":
+                with pytest.raises(asyncio.CancelledError):
+                    await job
+                assert not kernel.tokens[inv.trace_id].cancelled
+            else:
+                result = await job
+                assert result.status == "ok"
+                assert [s.published_at for s in result.material.sources] == ["2000-01-01", None]
+            (row,) = await run_sync(ledger, ledger.rows, "invocation")
+            if failure == "service_cancel":
+                assert row["status"] == row["error"]["code"] == "cancelled"
+            else:
+                assert row["status"] == "ok"
+            assert cleaning.is_set() and ledger._owner.status()["finalizers"] == 1
+            assert (await call(host, url=BASE)).material.text == "next call"
+            close = asyncio.create_task(host.close())
+            await check_exit(worker)
+            assert worker.unsettled and not close.done()
+            assert ledger._owner.status()["finalizers"] == 1
+        finally:
+            release.set()
+            if job:
+                await asyncio.gather(job, return_exceptions=True)
+            await (close or host.close())
+        await wait_for(lambda: not ledger._owner.status()["finalizers"])
+        assert not worker.unsettled and not worker.callbacks and not worker.exchange.root.exists()
 
 
 async def test_unresponsive_search_uses_grace_before_reaping(tmp_path, monkeypatch):
