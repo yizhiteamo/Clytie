@@ -461,9 +461,12 @@ class IsolatedPackage:
                 if kind == "put" and info and not error and images.expired(control[0]):
                     images.revoke(index)
                     info = None
-                message = exchange.pack(
-                    identity, "response", None, index, [self._stamp(), error, info]
-                )
+                stamp = self._stamp()
+                # 2B 主页面成功响应解包后的校时。各次跳转共用首次取页起点。
+                if kind == "clock" and images and error is None and stamp[1] >= images.started + 20:
+                    images.revoke(images.downloads[0].get)
+                    error = "timeout"
+                message = exchange.pack(identity, "response", None, index, [stamp, error, info])
             await self._respond(index, message)
         except (Exception, asyncio.CancelledError):
             self._retire()

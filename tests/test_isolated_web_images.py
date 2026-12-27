@@ -6,6 +6,7 @@ import os
 import threading
 from io import BytesIO
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from PIL import Image
@@ -180,6 +181,62 @@ def start_read(h, kernel, inv):
             timeout_s=reg.declaration["timeout_s"],
         )
     )
+
+
+@pytest.mark.parametrize(("received_at", "direct"), [(19.875, False), (20, False), (21, True)])
+async def test_page_deadline_includes_final_transfer_after_redirect(
+    tmp_path, monkeypatch, received_at, direct
+):
+    select_web(monkeypatch, max_images=1)
+    calls, raw = [], image_bytes()
+    async with owned_kernel(tmp_path) as (kernel, _):
+        clock = kernel.clock
+        _, inv, _ = await new_record(kernel)
+
+        async def fetch(method, url, **options):
+            calls.append((url, options["timeout_s"]))
+            if url == BASE:
+                clock.advance(3)
+                return redirect("article")
+            if url == BASE + "article":
+                clock.advance(16)
+                if direct:
+                    return page(raw, "image/png")
+                return page(b'<main>News<img src="photo"></main>', "text/html")
+            return page(raw)
+
+        h = web_host(tmp_path, SimpleNamespace(request=fetch), clock=clock, max_images=1)
+        worker = (await enable(h, "web-tools")).plugin
+        send, cache = worker.process.write, h.asset_store.web_cache
+        put = AsyncMock(wraps=cache.put)
+
+        async def transfer(message):
+            # 末跳后端已在第 19 秒返回，延迟的是交给工具的响应。
+            if clock.monotonic() == 19:
+                clock.advance(received_at - 19)
+            await send(message)
+
+        monkeypatch.setattr(worker.process, "write", transfer)
+        monkeypatch.setattr(cache, "put", put)
+        try:
+            assert worker.pid != os.getpid()
+            job = start_read(h, kernel, inv)
+            await wait_for(job.done)
+            result = job.result()
+            assert clock.monotonic() == received_at
+            assert calls[:2] == [(BASE, 20), (BASE + "article", 17)]
+            if received_at < 20:
+                assert result.status == "ok" and result.material.text == "News"
+                assert calls[2:] == [(BASE + "photo", 10)]
+                (ref,) = result.material.images
+                assert cache.read(ref) == raw
+            else:
+                assert result.status == "error" and result.error.code == "timeout"
+                assert result.material is None and len(calls) == 2
+                put.assert_not_awaited()
+        finally:
+            await h.close()
+            await check_exit(worker)
 
 
 @pytest.mark.parametrize(("page_at", "refill_at", "deadline"), [(1, 6.5, 16.5), (19, 25, 30)])
