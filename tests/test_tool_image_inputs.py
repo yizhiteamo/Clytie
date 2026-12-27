@@ -36,7 +36,7 @@ def tool_turn(numbers=None, *, call_id="select"):
     }
 
 
-async def assembled(path, *, approved=True, parameters=None):
+def picture_plugins(path, *, approved=True, parameters=None):
     declaration = json.loads((ROOT / "plugins/echo-tool/plugin.json").read_text("utf-8"))[
         "contributes"
     ]["tools"][0]
@@ -77,13 +77,17 @@ async def assembled(path, *, approved=True, parameters=None):
             ]
         },
     )
-    settings = {
+    return {
         "picture-tool": {
             "enabled": True,
             "approved_permissions": ["media.inbound.read"] if approved else [],
         },
         "picture-service": {"enabled": True},
     }
+
+
+async def assembled(path, *, approved=True, parameters=None):
+    settings = picture_plugins(path, approved=approved, parameters=parameters)
     agent, channel, model = await make_agent(
         path,
         changes={
