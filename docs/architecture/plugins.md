@@ -110,7 +110,9 @@ plugins/<id>/
 
 `appearance.read`、`media.inbound.read`、`audio.upload` 和 `video.upload` 是需要确认的权限：启用插件时确认，插件升级后新增时也要确认，确认记录写在伴侣配置 `plugins.<id>.approved_permissions` 中，没有确认的不授予（image-input-spec §6，2026-12-02）。
 
-官方插件默认在伴侣进程内运行，权限通过 `ctx` 的接口范围控制。[插件运行架构设计](plugin-runtime-architecture.md)按包验证可信插件的故障隔离。[普通工具试点](plugin-isolation-pilot-spec.md)已完成，[2A 网页文本工具规格](plugin-isolation-web-text-spec.md)只覆盖关闭取图的离线装配。第三方插件开放前，需要另行设计签名、审核和进程隔离（SDK 的可序列化约束就是为此预留）。
+官方插件默认在伴侣进程内运行，权限通过 `ctx` 的接口范围控制。[插件运行架构设计](plugin-runtime-architecture.md)按包验证可信插件的故障隔离。[普通工具试点](plugin-isolation-pilot-spec.md)和关闭取图的 [2A 网页文本工具](plugin-isolation-web-text-spec.md)已完成离线验证。[2B 网页图片规格](plugin-isolation-web-images-spec.md#2-装配与权限)将写图限制在离线装配明确选中的单页读图工具，写入仅限网页缓存。
+
+第三方插件开放前，需要另行设计签名、审核和进程隔离（SDK 的可序列化约束就是为此预留）。
 
 ## 6. 依赖与生命周期
 
