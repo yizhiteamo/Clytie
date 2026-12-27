@@ -317,7 +317,8 @@ def tool_image_limit(host, cid, pid):
 
 
 class Http:
-    def __init__(self, backend, clock, image_limit=None):
+    def __init__(self, backend, clock, image_limit=None, *, isolated=False):
+        self._isolated = isolated
         self._backend, self._clock = backend, clock
         self._image_limit = image_limit
 
@@ -363,6 +364,7 @@ class Http:
                 ),
                 self._clock,
                 timeout_s,
+                join_cancelled=self._isolated,
             )
         )
         if len(result.body) > max_bytes:
@@ -487,7 +489,9 @@ def build_context(host, runtime, config, backends, *, permissions=None, migratio
                 and requires_sdk_at_least(manifest, "0.31")
             ):
                 image_limit = partial(tool_image_limit, host, runtime.companion_id, manifest.id)
-            backend = Http(backend, host.clock, image_limit)
+            backend = Http(
+                backend, host.clock, image_limit, isolated=manifest.id in host._offline_tools
+            )
         elif name == "model":
             backend = Model(backend, host.log)
         elif name == "asset_writer":

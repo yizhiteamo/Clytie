@@ -176,6 +176,13 @@ class PluginHost(MigrationMixin):
                     submit=partial(submit, pid), result=partial(outcome, pid)
                 )
             permissions = set(manifest.data["permissions"]) if manifest else set()
+            if pid in self._offline_tools and permissions & {"network", "network.public"}:
+                from .http import HttpBackend
+
+                if not callable(getattr(result.get("http"), "request", None)) or isinstance(
+                    result["http"], HttpBackend
+                ):
+                    raise ToolFailure()
             if permissions & {"network", "network.public"} and "http" not in result:
                 from .http import HttpBackend
 
@@ -758,7 +765,7 @@ class PluginHost(MigrationMixin):
         isolated = plugin_id in self._offline_tools
         previous = self.runtimes.get(key)
         if previous and isinstance(previous.plugin, IsolatedPackage):
-            if previous.plugin.process and previous.plugin.process.returncode is None:
+            if previous.plugin.unsettled:
                 return False
             if previous.status == "quiescing":
                 await self._stop(*key, reason="worker_exit")
@@ -817,7 +824,12 @@ class PluginHost(MigrationMixin):
                 layouts = [{"role": None, "config": override}]
             else:
                 if isolated:
-                    cls = partial(IsolatedPackage, runtime, self.clock, self.log)
+                    check = (
+                        self._offline_tools[plugin_id]
+                        if isinstance(self._offline_tools, dict)
+                        else None
+                    )
+                    cls = partial(IsolatedPackage, runtime, self.clock, self.log, check)
                 else:
                     cls, runtime.module_name = self._load_class(manifest)
                 if key in self.unit_configs:
@@ -1683,8 +1695,7 @@ class PluginHost(MigrationMixin):
     def pending_workers(self, cid):
         for (companion, pid), runtime in self.runtimes.items():
             if companion == cid and isinstance(runtime.plugin, IsolatedPackage):
-                process = runtime.plugin.process
-                if process is not None and process.returncode is None:
+                if runtime.plugin.unsettled:
                     yield pid
 
     async def _close_all(self):

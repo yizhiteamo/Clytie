@@ -3,17 +3,18 @@
 import asyncio
 import json
 import math
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
-from clytie.sdk import CancelToken
+from clytie.sdk import CancelToken, CredentialUnavailable
+from clytie.sdk.immutable import thaw
 from clytie.sdk.types import Denial, Plan, ToolResult
 
+from .exchange import LIMIT, Exchange, frame
 from .processes import ManagedProcess
 from .support import finish_cleanup, timed
-from .tool_worker import LIMIT, frame
 
 
 class ToolFailure(Exception):
@@ -118,7 +119,10 @@ class IsolatedTool:
 
 
 class IsolatedPackage:
-    def __init__(self, runtime, clock, log):
+    def __init__(self, runtime, clock, log, check=None):
+        self.check = check
+        self.exchange = None
+        self.callbacks = set()
         self.runtime, self.clock, self.log = runtime, clock, log
         self.run = uuid4().hex
         self.withdrawn = CancelToken()
@@ -129,6 +133,14 @@ class IsolatedPackage:
     @property
     def busy(self):
         return self.pending is not None
+
+    @property
+    def unsettled(self):
+        if self.process and self.process.returncode is None:
+            return True
+        return self.reaper is not None and (
+            not self.reaper.done() or self.reaper.cancelled() or self.reaper.exception() is not None
+        )
 
     @property
     def pid(self):
@@ -143,14 +155,19 @@ class IsolatedPackage:
         contributions = data["contributes"]
         if (
             data["category"] != "tool"
-            or data["permissions"]
-            or ctx.config
+            or (not self.check and (data["permissions"] or ctx.config))
             or set(contributions) != {"tools"}
             or not contributions["tools"]
         ):
             raise ToolFailure()
         tools = [dict(name=d["name"], factory=d["factory"]) for d in contributions["tools"]]
         payload = dict(id=manifest.id, entry=data["entry"], contributes={"tools": tools}, config={})
+        if self.check and (
+            set(data["permissions"]) != {"network.public", "assets.write"}
+            or self.runtime.granted_permissions != set(data["permissions"])
+            or not self.check(ctx.config)
+        ):
+            raise ToolFailure()
         self.process, cancelled = await finish_cleanup(
             ManagedProcess.start_worker(
                 Path(__file__).with_name("tool_worker.py"),
@@ -160,10 +177,21 @@ class IsolatedPackage:
                 withdrawn=self.withdrawn,
             )
         )
-        self.reader = asyncio.create_task(self._listen())
         try:
             if cancelled:
                 raise asyncio.CancelledError
+            if self.check:
+                self.exchange, cancelled = await finish_cleanup(asyncio.to_thread(Exchange))
+                if cancelled:
+                    raise asyncio.CancelledError
+                zone = self.clock.local_tz
+                payload.update(
+                    config=thaw(ctx.config),
+                    credentials=hasattr(ctx, "credentials"),
+                    stamp=self._stamp(),
+                    zone=getattr(zone, "key", None) or zone.utcoffset(None).total_seconds(),
+                )
+            self.reader = asyncio.create_task(self._listen())
             if await self.request("start", None, payload) != [d["name"] for d in tools]:
                 raise ToolFailure()
         except BaseException:
@@ -183,6 +211,8 @@ class IsolatedPackage:
             )
         if self.busy and not self.pending.done():
             self.pending.set_result(("broken", None))
+        for task in self.callbacks:
+            task.cancel()
         self.reaper = asyncio.create_task(self._reap(graceful))
 
     async def _reap(self, graceful):
@@ -194,6 +224,14 @@ class IsolatedPackage:
             self.log.error("plugin.worker_exit_pending", plugin_id=self.runtime.manifest.id)
             await self.process.wait_exit()
             await asyncio.gather(cleanup, return_exceptions=True)
+        if self.callbacks:
+            await asyncio.gather(*self.callbacks, return_exceptions=True)
+        if self.exchange:
+            try:
+                await self.exchange.close()
+            except (OSError, ValueError):
+                self.log.error("plugin.exchange_cleanup_failed", plugin_id=self.runtime.manifest.id)
+                raise
 
     async def stop(self):
         if self.process is None:
@@ -209,13 +247,79 @@ class IsolatedPackage:
     async def join(self):
         if self.reaper is not None:
             await timed(asyncio.shield(self.reaper), self.clock, 5)
-            await self.reader
+            if self.reader:
+                await self.reader
+
+    def _stamp(self):
+        return [self.clock.now().isoformat(), self.clock.monotonic()]
+
+    async def _serve(self, identity, kind, envelope):
+        try:
+            index, options, *_ = envelope
+            exchange = self.exchange
+            data = await exchange.run(exchange.unpack, identity, kind, envelope)
+            ctx = self.runtime.ctx
+            body = error = None
+            try:
+                if kind == "credential":
+                    info = await ctx.credentials.read(data)
+                else:
+                    method, url, raw = data
+                    result = await ctx.http.request(
+                        method,
+                        url,
+                        body=raw.encode("latin1") if raw is not None else None,
+                        **options,
+                    )
+                    info, body = [result.status, dict(result.headers)], result.body
+            except CredentialUnavailable as exc:
+                error, info = "credential", exc.code
+            except TimeoutError:
+                error, info = "timeout", None
+            except ValueError as exc:
+                error, info = "value", str(exc)
+                if "max_bytes" in info:
+                    info = "max_bytes"
+                elif info not in {
+                    "blocked_address",
+                    "HTTP redirect limit exceeded",
+                    "HTTP redirect scheme downgrade forbidden",
+                }:
+                    info = "fetch_failed"
+            except OSError as exc:
+                error, info = "network", str(exc)
+                if info not in {
+                    "dns_failed",
+                    "tls_failed",
+                    "connection_refused",
+                    "connection_reset",
+                    "invalid_payload",
+                }:
+                    info = "fetch_failed"
+            try:
+                message = await exchange.run(
+                    exchange.pack, identity, "response", body, index, [self._stamp(), error, info]
+                )
+            except ValueError:
+                if kind != "credential":
+                    raise
+                message = exchange.pack(
+                    identity, "response", None, index, [self._stamp(), "credential", "unreadable"]
+                )
+            if self.identity != identity or self.pending.done():
+                raise ValueError
+            # write 在首次让出前已把完整帧交给管道。drain 尚未返回时，
+            # 对端已能读到回复、发起下一跳或结束调用。
+            self.outstanding -= 1
+            await self.process.write(message)
+        except (Exception, asyncio.CancelledError):
+            self._retire()
 
     async def _wake(self, identity, index, seconds):
         try:
             await self.clock.sleep(seconds)
             if self.identity == identity and not self.pending.done():
-                await self.process.write(frame(identity, "wake", index))
+                await self.process.write(frame(identity, "wake", [index, self._stamp()]))
         except (OSError, ValueError):
             self._retire()
 
@@ -223,9 +327,31 @@ class IsolatedPackage:
         try:
             while line := await self.process.worker_line():
                 identity, kind, value = json.loads(line)
-                if identity != self.identity or not self.busy or self.pending.done():
+                if (
+                    not line.endswith(b"\n")
+                    or self.reaper
+                    or identity != self.identity
+                    or not self.busy
+                    or self.pending.done()
+                ):
                     break
-                if kind == "sleep":
+                if kind in {"credential", "http"}:
+                    index = value[0]
+                    if (
+                        not self.exchange
+                        or identity[2] != "execute"
+                        or type(index) is not int
+                        or index != self.sequence + 1
+                        or index > 64
+                        or self.outstanding >= 10
+                    ):
+                        break
+                    self.sequence = index
+                    self.outstanding += 1
+                    task = self.context.run(asyncio.create_task, self._serve(identity, kind, value))
+                    self.callbacks.add(task)
+                    task.add_done_callback(self.callbacks.discard)
+                elif kind == "sleep":
                     index, seconds = value
                     if (
                         type(index) is not int
@@ -241,8 +367,18 @@ class IsolatedPackage:
                     self.sequence = index
                     self.wake = asyncio.create_task(self._wake(identity, index, seconds))
                 else:
+                    if kind == "broken" or self.outstanding:
+                        break
                     self.pending.set_result((kind, value))
-        except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            OverflowError,
+            RecursionError,
+            KeyError,
+            IndexError,
+        ):
             pass
         finally:
             self._retire()
@@ -263,7 +399,11 @@ class IsolatedPackage:
                 return Plan.model_validate(value)
             if op == "execute":
                 result = ToolResult.model_validate(value)
-                if result.call_id == call_id and not result.assets and result.material is None:
+                if (
+                    result.call_id == call_id
+                    and not result.assets
+                    and (result.material is None or self.exchange and not result.material.images)
+                ):
                     return result
         raise ValueError("invalid tool response")
 
@@ -285,16 +425,35 @@ class IsolatedPackage:
         if self.busy:
             raise ToolFailure("tool_busy")
         identity = [self.run, uuid4().hex, op, call_id]
-        try:
-            message = frame(identity, "call", payload)
-        except (ValueError, TypeError, RecursionError):
-            raise ToolFailure() from None
+        transfer = self.exchange if call_id is not None else None
+        self.context = copy_context()
         self.pending = asyncio.get_running_loop().create_future()
-        self.identity, self.sequence = identity, 0
+        self.identity, self.sequence, self.outstanding = identity, 0, 0
+
+        sent = asyncio.Event()
 
         async def exchange():
+            if op == "start" and self.exchange:
+                message = await self.exchange.run(
+                    self.exchange.pack, identity, "call", payload, 0, str(self.exchange.root)
+                )
+            elif transfer:
+                message = await transfer.run(
+                    transfer.pack, identity, "call", payload, 0, self._stamp()
+                )
+            else:
+                # 第一阶段的超长入参在发送前拒绝，通道仍可复用。
+                try:
+                    message = frame(identity, "call", payload)
+                except (ValueError, TypeError, RecursionError):
+                    raise ToolFailure() from None
             await self.process.write(message)
+            sent.set()
             kind, value = await asyncio.shield(self.pending)
+            if transfer and kind in {"ok", "denied"}:
+                if value[0] != 0 or value[1] is not None:
+                    raise ValueError
+                value = await transfer.run(transfer.unpack, identity, kind, value)
             result = self._decode(op, call_id, kind, value)
             if scope and op == "execute":
                 scope.decoded = result
@@ -305,9 +464,12 @@ class IsolatedPackage:
 
         async def control():
             await cancel.wait()
-            if not preparing and not self.pending.done():
-                await self.process.write(frame(identity, "cancel", cancel.reason))
-                await asyncio.shield(self.pending)
+            if not preparing:
+                await sent.wait()
+                if not self.pending.done():
+                    await self.process.write(frame(identity, "cancel", cancel.reason))
+                # 收到文件引用尚未取得完整结果，辅助入口仍受原时限保护。
+                await asyncio.wait([operation])
 
         operation = asyncio.create_task(exchange())
         waits = [operation]
@@ -325,12 +487,12 @@ class IsolatedPackage:
                 if preparing and not operation.done():
                     self._retire()
                     raise ToolFailure()
-            return await operation
+            return await asyncio.shield(operation)
         except asyncio.CancelledError:
-            if not self.pending.done():
+            if not self.pending.done() or (transfer and not operation.done()):
                 self._retire()
             raise
-        except (ValueError, OSError, TypeError, RecursionError) as exc:
+        except (ValueError, OSError, TypeError, RecursionError, KeyError, IndexError) as exc:
             self._retire()
             raise ToolFailure(
                 "tool_timeout" if isinstance(exc, TimeoutError) else "tool_failed"
@@ -341,7 +503,7 @@ class IsolatedPackage:
             if self.wake:
                 self.wake.cancel()
                 self.wake = None
-            self.identity = self.pending = None
+            self.identity = self.pending = self.context = None
             if scope and self.reaper is not None and not self.reaper.done():
                 scope.finalization.track(self.reaper)
             if scope and preparing:
