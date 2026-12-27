@@ -172,11 +172,13 @@ async def test_http_budget_includes_send_lock_and_unpack(tmp_path, monkeypatch):
             # 等发送锁期间，另一回调使执行端可见时钟前进。
             package.clock.advance(2)
             worker.state.clock.update(package._stamp())
-        await wait_for(lambda: sent or job.done())
-        package.outstanding = 1
-        await package._serve(*json.loads(sent.pop()))
-        identity, _, reply = json.loads(sent.pop())
-        worker.reply(identity, reply)
+        while not job.done():
+            await wait_for(lambda: sent or job.done())
+            if sent:
+                package.outstanding = 1
+                await package._serve(*json.loads(sent.pop()))
+                identity, _, reply = json.loads(sent.pop())
+                worker.reply(identity, reply)
         return await job
 
     await invoke(timeout_s=5)

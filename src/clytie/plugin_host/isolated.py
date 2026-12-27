@@ -281,7 +281,11 @@ class IsolatedPackage:
             try:
                 if self.service_cancelled:
                     raise asyncio.CancelledError
-                if kind == "credential":
+                if kind == "clock":
+                    if data is not None or control is not None:
+                        raise RuntimeError
+                    info = None
+                elif kind == "credential":
                     info, interrupted = await finish_cleanup(ctx.credentials.read(data))
                     if interrupted:
                         raise asyncio.CancelledError
@@ -380,7 +384,7 @@ class IsolatedPackage:
                     or self.pending.done()
                 ):
                     break
-                if kind in {"credential", "http"}:
+                if kind in {"credential", "http", "clock"}:
                     index = value[0]
                     if (
                         not self.exchange

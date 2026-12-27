@@ -64,11 +64,15 @@ class Http:
         request = _current.get()
         # 等待发送锁时，其他回调可能推进可见时钟。先固定本次预算的起点。
         sampled_at = request.state.clock.monotonic()
-        return await request.ask(
+        response = await request.ask(
             "http",
             [method, url, body.decode("latin1") if body is not None else None],
             [sampled_at, options],
         )
+        # 独立 POST 的回传和解包不占用后续页面的预算。跳转仍沿用原页起点。
+        if method == "POST" and "timeout_s" not in options and not request.cancel.cancelled:
+            await request.ask("clock", None)
+        return response
 
 
 class Request:

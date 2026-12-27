@@ -280,6 +280,9 @@ async def test_concurrent_probes_preserve_order_across_dst_and_midnight(tmp_path
             write = worker.process.write
 
             async def delayed(message):
+                # 搜索回复的传输发生在各候选页面开始计时之前。
+                if b"application/json" in message and json.loads(message)[1] == "response":
+                    h.clock.advance(5.25)
                 await write(message)
                 if full.is_set():
                     await following.wait()
@@ -291,6 +294,8 @@ async def test_concurrent_probes_preserve_order_across_dst_and_midnight(tmp_path
         async def fetch(method, url, **options):
             if method == "POST":
                 h.clock.advance(2)
+                if not isinstance(worker, IsolatedPackage):
+                    h.clock.advance(5.25)
                 return citations(10)
             index, *hops = url.removeprefix(BASE).split("/")
             i = int(index)
@@ -339,6 +344,7 @@ async def test_concurrent_probes_preserve_order_across_dst_and_midnight(tmp_path
                 job.cancel()
             await asyncio.gather(job, return_exceptions=True)
         result = job.result()
+        assert h.clock.monotonic() == 7.25
         assert request.await_count == 41
         post, *probes = request.await_args_list
         assert "from 2026-01-01 through 2026-06-30" in json.loads(post.kwargs["body"])["input"]
