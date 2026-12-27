@@ -179,11 +179,15 @@ class Request:
         self.state.clock.update(stamp)
         if kind == "http" and error is None:
             status, headers = info
-            body, interrupted = await finish_cleanup(
-                exchange.run(exchange.unpack, self.identity, "response", envelope, True)
-            )
-            if interrupted:
-                raise asyncio.CancelledError
+            # 内联正文只需还原字节。排队等待文件线程会占住已到期的下载位置。
+            if mode == "inline" and isinstance(data, str) and not exchange.closing:
+                body = exchange.unpack(self.identity, "response", envelope, True)
+            else:
+                body, interrupted = await finish_cleanup(
+                    exchange.run(exchange.unpack, self.identity, "response", envelope, True)
+                )
+                if interrupted:
+                    raise asyncio.CancelledError
         elif mode != "inline" or data is not None:
             raise RuntimeError
         if kind == "http" and self.images and control[2] and error != "cancelled":

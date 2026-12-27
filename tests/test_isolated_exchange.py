@@ -245,8 +245,11 @@ async def test_http_budget_includes_send_lock_and_unpack(tmp_path, monkeypatch):
 
     # POST 回传期间每次投递到线程池都要排队。新页应从最后一次等待结束后计时。
     run = package.exchange.run
+    queued_responses = []
 
     async def queued(func, *args):
+        if func == package.exchange.unpack and args[1] == "response":
+            queued_responses.append(args[2][2])
         package.clock.advance(0.25)
         return await run(func, *args)
 
@@ -254,6 +257,12 @@ async def test_http_budget_includes_send_lock_and_unpack(tmp_path, monkeypatch):
     await invoke("POST")
     assert backend.request.await_args.kwargs["timeout_s"] == 30
     assert worker.state.clock.monotonic() == package.clock.monotonic()
+    assert (await invoke()).body == b"ok"
+    assert not queued_responses
+
+    backend.request.return_value = page(b"x" * LIMIT)
+    assert (await invoke()).body == b"x" * LIMIT
+    assert queued_responses == ["file"] and not list(tmp_path.iterdir())
 
 
 async def test_empty_clock_skips_file_queue_but_file_clock_still_expires(tmp_path, monkeypatch):
