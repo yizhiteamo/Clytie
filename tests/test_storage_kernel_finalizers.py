@@ -9,7 +9,7 @@ from clytie.backup.coordination import run_sync
 from clytie.sdk.types import Receipt, ToolCall
 from clytie.storage.owner import StorageBusy
 
-from .test_kernel_service import Capability, new_record, reply
+from .test_kernel_service import Capability, accepted_task, new_record, reply
 from .test_storage_kernel import owned_kernel
 
 
@@ -172,9 +172,13 @@ async def test_cancel_during_invocation_registration_finishes_without_executing(
         assert capability.executed == 0
 
 
-async def test_tool_ignoring_cancellation_retains_slot_through_late_audit(tmp_path):
+@pytest.mark.parametrize("local_timeout", [False, True])
+async def test_tool_ignoring_cancellation_retains_slot_through_late_audit(tmp_path, local_timeout):
     async with owned_kernel(tmp_path) as (kernel, _):
-        record, invocation, _ = await new_record(kernel)
+        if local_timeout:
+            invocation = await accepted_task(kernel)
+        else:
+            _, invocation, _ = await new_record(kernel)
         kernel.reactions.enabled = False
         entered, released = asyncio.Event(), asyncio.Event()
         from clytie.storage.finalization import current_finalizer
@@ -191,22 +195,37 @@ async def test_tool_ignoring_cancellation_retains_slot_through_late_audit(tmp_pa
 
         execution = asyncio.create_task(
             kernel.execute(
-                record["trace_id"],
+                invocation.trace_id,
                 "echo-tool",
                 ToolCall(call_id="call", tool="echo", arguments={}),
                 Late(kernel.clock),
                 invocation,
+                light=local_timeout,
+                timeout_s=2 if local_timeout else None,
             )
         )
         await entered.wait()
-        execution.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await execution
-        assert kernel.ledger._owner.status()["finalizers"] == 1
-        rows = await run_sync(kernel.ledger, kernel.ledger.rows, "invocation")
-        assert rows[0]["status"] == "cancelled"
-        released.set()
+        try:
+            if local_timeout:
+                await kernel.clock.advance_and_drain(2 + kernel.grace - 1)
+                assert not execution.done()
+                await kernel.clock.advance_and_drain(1)
+                await spin(execution.done)
+                assert (await execution).error.code == "deadline"
+                assert not kernel.tokens[invocation.trace_id].cancelled
+                await kernel.seal(invocation.trace_id, "ok")
+            else:
+                execution.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await execution
+            assert kernel.ledger._owner.status()["finalizers"] == 1
+            rows = await run_sync(kernel.ledger, kernel.ledger.rows, "invocation")
+            assert len(rows) == (2 if local_timeout else 1)
+            assert rows[-1]["status"] == "cancelled"
+        finally:
+            released.set()
         await spin(lambda: kernel.ledger._owner.status()["finalizers"] == 0)
+        assert await run_sync(kernel.ledger, kernel.ledger.rows, "invocation") == rows
         audits = await run_sync(kernel.ledger, kernel.ledger.rows, "audit")
         assert len([item for item in audits if item["kind"] == "late_result"]) == 1
 
@@ -430,6 +449,107 @@ async def test_deadline_and_caller_cancel_do_not_duplicate_late_finalization(tmp
         assert rows[0]["error"]["code"] == "deadline"
         audits = await run_sync(kernel.ledger, kernel.ledger.rows, "audit")
         assert len([item for item in audits if item["kind"] == "late_result"]) == 1
+
+
+async def test_queued_light_result_crosses_both_deadlines(tmp_path, monkeypatch):
+    from clytie.kernel.ledger import Ledger
+
+    async with owned_kernel(tmp_path) as (kernel, _):
+        inv = await accepted_task(kernel)
+        ledger, trace = kernel.ledger, inv.trace_id
+        entered, release = threading.Event(), threading.Event()
+        finish = Ledger.finish_invocation
+
+        def delayed(self, *args, **kwargs):
+            entered.set()
+            assert release.wait(5)
+            return finish(self, *args, **kwargs)
+
+        monkeypatch.setattr(Ledger, "finish_invocation", delayed)
+        call = ToolCall(tool="lookup", call_id="second", arguments={})
+        pending = asyncio.create_task(
+            kernel.execute(
+                trace, "local-tool", call, Capability(kernel.clock), inv, light=True, timeout_s=2
+            )
+        )
+        try:
+            await spin(entered.is_set)
+            kernel.clock.advance(10)
+        finally:
+            release.set()
+        result = await pending
+        assert result.error.code == "deadline" and "超时" in result.content
+        assert kernel.tokens[trace].reason == "deadline"
+        assert (await run_sync(ledger, ledger.get, "record", trace))["cancelled"]
+        _, second = await run_sync(ledger, ledger.rows, "invocation")
+        assert second["result"] == result.model_dump(mode="json")
+        audits = await run_sync(ledger, ledger.rows, "audit")
+        (late,) = [item for item in audits if item["kind"] == "late_result"]
+        assert late["content"]["status"] == "ok"
+        await kernel.seal(trace, "cancelled")
+        assert not kernel.task_slots.running
+
+
+@pytest.mark.parametrize("cancel_first", [True, False])
+async def test_light_deadline_uses_committed_cancellation_order(
+    tmp_path, monkeypatch, cancel_first
+):
+    from .test_isolated_calls import delay_cancel_notice
+
+    async with owned_kernel(tmp_path) as (kernel, _):
+        inv = await accepted_task(kernel)
+        trace, ledger = inv.trace_id, kernel.ledger
+        tool = Capability(kernel.clock, block=True)
+        call = ToolCall(tool="lookup", call_id="second", arguments={})
+        pending = asyncio.create_task(
+            kernel.execute(trace, "local-tool", call, tool, inv, light=True, timeout_s=2)
+        )
+        cancel = None
+        try:
+            await spin(lambda: tool.executed)
+            parent = kernel.tokens[trace]
+            if not cancel_first:
+                record = await run_sync(ledger, ledger.get, "record", trace)
+                other = inv.actor.model_copy(update={"role": "member", "actor_id": "other"})
+                assert (
+                    await kernel.cancel(inv.companion_id, other, "test_group", record["task_id"])
+                    == "denied"
+                )
+                original = kernel._cancel_target_in_transaction
+
+                def rollback(*args):
+                    assert original(*args)["cancelled"]
+                    raise OSError("rollback")
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(kernel, "_cancel_target_in_transaction", rollback)
+                    with pytest.raises(OSError, match="rollback"):
+                        await kernel.cancel(inv.companion_id, inv.actor, "test_group")
+                await kernel.clock.advance_and_drain(2)
+                await spin(pending.done)
+                assert not parent.cancelled and kernel.task_slots.running == {trace}
+            committed, notify = delay_cancel_notice(kernel, monkeypatch)
+            cancel = asyncio.create_task(kernel.cancel(inv.companion_id, inv.actor, "test_group"))
+            await spin(committed.is_set)
+            assert not parent.cancelled
+            if cancel_first:
+                await kernel.clock.advance_and_drain(2)
+                await spin(pending.done)
+                assert parent.reason == "cancelled"
+            result = await pending
+            notify.set()
+            assert await cancel == "cancelled"
+            first, second = await run_sync(ledger, ledger.rows, "invocation")
+            assert first["status"] == "ok" and second["result"] == result.model_dump(mode="json")
+            assert result.status == "cancelled"
+            assert result.error.code == ("cancelled" if cancel_first else "deadline")
+            assert not kernel.task_slots.running
+        finally:
+            if cancel:
+                notify.set()
+            if not pending.done():
+                pending.cancel()
+            await asyncio.gather(*(t for t in (pending, cancel) if t), return_exceptions=True)
 
 
 async def test_executor_cancelled_error_is_persisted_before_releasing_slot(tmp_path):

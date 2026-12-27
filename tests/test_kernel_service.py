@@ -7,6 +7,7 @@ import pytest
 
 from clytie.kernel.ledger import Ledger
 from clytie.kernel.service import Kernel, record_scope
+from clytie.plugin_host.material_images import tool_deadline
 from clytie.sdk.testing import MockClock
 from clytie.sdk.types import (
     Actor,
@@ -281,6 +282,81 @@ async def test_deadline_uses_first_tool_and_produces_cancelled_deadline(tmp_path
     capped = any(entry[1] == "task.timeout_capped" for entry in kernel.log.entries)
     assert capped == (limit < 3600)
     kernel.ledger.close()
+
+
+async def accepted_task(kernel, total=10):
+    kernel.reactions.enabled = False
+    _, inv, _ = await new_record(kernel)
+    call = ToolCall(tool="local", call_id="first", arguments={})
+    first = await kernel.execute(
+        inv.trace_id, "local-tool", call, Capability(kernel.clock), inv, timeout_s=total
+    )
+    assert first.status == "ok"
+    return inv
+
+
+@pytest.mark.parametrize(
+    ("light", "timeout", "dispatch", "finish", "budget", "expected"),
+    [
+        (True, 3, 1, 1.875, 2, "ok"),  # 领取前的准备不计时，领取后才开始扣减。
+        (True, 3, 3, 0, None, "local"),
+        (True, 3, 1, 2, 2, "local"),  # 成功返回和计时器在同一轮就绪。
+        (True, 7, 1, 6, 6, "task"),  # 第 3 秒领取，两个截止都是第 10 秒。
+        (True, None, 1, 2, 6, "ok"),
+        (False, 2, 1, 2, 6, "ok"),
+    ],
+)
+async def test_followup_tool_deadlines(
+    tmp_path, light, timeout, dispatch, finish, budget, expected
+):
+    kernel, _, clock = setup(tmp_path, config={"tasks": {"default_deadline_seconds": 1}})
+    ledger = kernel.ledger
+    seen = []
+
+    class Followup(Capability):
+        async def prepare(self, call, inv):
+            clock.advance(3)
+            return await super().prepare(call, inv)
+
+        async def execute(self, plan, inv, cancel):
+            seen.append(tool_deadline.get() - clock.monotonic())
+            clock.advance(finish)
+            return await super().execute(plan, inv, cancel)
+
+    async def after_claim():
+        clock.advance(dispatch)
+
+    try:
+        inv = await accepted_task(kernel)
+        trace = inv.trace_id
+        before = ledger.get("record", trace)
+        call = ToolCall(tool="followup", call_id="next", arguments={})
+        result = await kernel.execute(
+            trace,
+            "local-tool",
+            call,
+            Followup(clock),
+            inv,
+            light=light,
+            timeout_s=timeout,
+            on_accepted=after_claim,
+        )
+        assert seen == ([] if budget is None else [budget])
+        first, second = ledger.rows("invocation")
+        assert first["status"] == "ok" and second["result"] == result.model_dump(mode="json")
+        assert result.status == ("ok" if expected == "ok" else "cancelled")
+        if expected != "ok":
+            assert result.error.code == "deadline"
+            assert ("超时" in result.content) == (expected == "local")
+        record = ledger.get("record", trace)
+        assert record["deadline"] == before["deadline"] and record["task_id"] == before["task_id"]
+        assert record["cancelled"] == kernel.tokens[trace].cancelled == (expected == "task")
+        assert kernel.task_slots.running == {trace}
+        await kernel.seal(trace, "cancelled" if record["cancelled"] else "ok")
+        assert not kernel.task_slots.running
+    finally:
+        await kernel.bus.drain()
+        ledger.close()
 
 
 async def test_execute_success_delivery_pending_can_be_cancelled(tmp_path):

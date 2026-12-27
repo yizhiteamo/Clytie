@@ -30,7 +30,7 @@ from .test_isolated_tools import (
     wait_for,
 )
 from .test_kernel_service import Capability as LocalTool
-from .test_kernel_service import new_record, setup
+from .test_kernel_service import accepted_task, new_record, setup
 from .test_storage_kernel import owned_kernel
 
 
@@ -513,6 +513,42 @@ async def test_worker_failure_respects_committed_cancellation(tmp_path, monkeypa
             (directory / "release").touch()
             await asyncio.gather(*(t for t in (task, cancel) if t), return_exceptions=True)
             await h.close()
+    assert ledger._owner.status()["finalizers"] == 0
+
+
+async def test_light_timeout_reaches_worker_and_keeps_task_and_key(tmp_path, monkeypatch):
+    select(monkeypatch)
+    directory = install_probe(tmp_path)
+    async with owned_kernel(tmp_path) as (kernel, _):
+        ledger = kernel.ledger
+        inv = await accepted_task(kernel)
+        trace = inv.trace_id
+        h = host(tmp_path, clock=kernel.clock)
+        try:
+            worker = (await enable(h, "probe-tool")).plugin
+            (reg,) = h.registrations("companion_a", "tool")
+
+            async def run():
+                return await invoke_worker(kernel, h, reg, inv, "cancel", light=True, timeout_s=2)
+
+            task = asyncio.create_task(run())
+            await wait_for((directory / "execute").exists)
+            await kernel.clock.advance_and_drain(2)
+            await wait_for(task.done)
+            result = await task
+            assert (directory / "cancelled").read_text(encoding="ascii") == "deadline"
+            assert result.status == "cancelled" and result.error.code == "deadline"
+            assert "超时" in result.content and worker.process.returncode is None
+            assert not kernel.tokens[trace].cancelled and kernel.task_slots.running == {trace}
+            assert (await run())["result"] == result.model_dump(mode="json")
+            assert (directory / "execute").read_text(encoding="ascii").splitlines() == [
+                str(worker.pid)
+            ]
+            await kernel.seal(trace, "ok")
+            assert not kernel.task_slots.running
+        finally:
+            await h.close()
+        await check_exit(worker)
     assert ledger._owner.status()["finalizers"] == 0
 
 

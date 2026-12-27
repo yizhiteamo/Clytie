@@ -8,7 +8,7 @@ from datetime import datetime, time, timedelta, timezone
 from uuid import uuid4
 
 from clytie.plugin_host.material_images import HostedToolResult
-from clytie.sdk.types import FeedStats, ProactiveOutcome
+from clytie.sdk.types import FeedStats, ProactiveOutcome, ToolResult
 from clytie.storage.owner import before_storage_commit
 
 from .projection import capability_origin, redact, visible
@@ -98,6 +98,16 @@ def dump(value):
 
 def cancellation_reason(record):
     return (record["error"] or {}).get("code") or "cancelled"
+
+
+def cancelled_tool(call_id, reason="cancelled", *, local=False):
+    return ToolResult(
+        call_id=call_id,
+        status="cancelled",
+        content="本次工具调用超时。" if local else "",
+        data={},
+        error={"code": reason, "message": ""},
+    )
 
 
 def material_image_first_frames(row):
@@ -894,13 +904,15 @@ class Ledger:
     def expire_task(self, trace):
         """与授权取消在同一条记录上裁决。只登记首因，不提前结算调用或回合。"""
         with self.transaction():
-            record = self.get("record", trace)
-            if record["cancelled"]:
-                return cancellation_reason(record)
-            if record["exec_status"] not in EXEC_TERMINAL:
-                record.update(cancelled=True, error={"code": "deadline", "message": ""})
-                self.put("record", trace, record)
-            return "deadline"
+            return self._expire_task(self.get("record", trace))
+
+    def _expire_task(self, record):
+        if record["cancelled"]:
+            return cancellation_reason(record)
+        if record["exec_status"] not in EXEC_TERMINAL:
+            record.update(cancelled=True, error={"code": "deadline", "message": ""})
+            self.put("record", record["trace_id"], record)
+        return "deadline"
 
     def start_invocation(self, invocation_id):
         with self.transaction():
@@ -918,8 +930,16 @@ class Ledger:
             self.put("record", r["trace_id"], r)
         return True
 
-    def finish_invocation(self, invocation_id, result, *, worker_failed=False):
-        """返回是否首次结算。隔离执行者故障前取消已提交时，返回取消原因。"""
+    def _audit_late_result(self, inv, result):
+        if isinstance(result, HostedToolResult) or (result.material and result.material.images):
+            # Only delivery products still need references after a late page read.
+            content = result.model_dump(mode="json", include={"status", "assets"})
+        else:
+            content = dump(result)
+        self.audit("late_result", trace_id=inv["trace_id"], content=content)
+
+    def finish_invocation(self, invocation_id, result, *, worker_failed=False, deadline=None):
+        """返回是否首次结算。取消改判时返回整条记录的原因或单次超时结果。"""
         with self.transaction():
             inv = self.get("invocation", invocation_id)
             first_frames = ()
@@ -934,27 +954,23 @@ class Ledger:
                     first_frames=sum(first_frames),
                 )
             if inv["status"] in EXEC_TERMINAL:
-                if isinstance(result, HostedToolResult) or (
-                    result.material and result.material.images
-                ):
-                    # Only delivery products still need references after a late page read.
-                    content = result.model_dump(mode="json", include={"status", "assets"})
-                else:
-                    content = dump(result)
-                self.audit("late_result", trace_id=inv["trace_id"], content=content)
+                self._audit_late_result(inv, result)
                 return False
             reason = None
-            if worker_failed:
+            local = False
+            if worker_failed or deadline is not None:
                 record = self.get("record", inv["trace_id"])
                 if record["cancelled"]:
                     reason = cancellation_reason(record)
-                    result = result.model_copy(
-                        update={
-                            "status": "cancelled",
-                            "content": "",
-                            "error": {"code": reason, "message": ""},
-                        }
-                    )
+                elif deadline is not None and self.clock.now() >= deadline:
+                    # 在结果写入的事务里复核，排队期间可能已经到期。
+                    local = deadline < datetime.fromisoformat(record["deadline"])
+                    reason = "deadline" if local else self._expire_task(record)
+                if reason:
+                    if deadline is not None and result.status == "ok":
+                        self._audit_late_result(inv, result)
+                    result = cancelled_tool(inv["call_id"], reason, local=local)
+                    first_frames = ()
             inv.update(
                 status=result.status,
                 result=dump(result),
@@ -970,7 +986,7 @@ class Ledger:
                 inv["web_shareable"] = result.shareable
                 inv["result"]["material"]["images"] = []
             self.put("invocation", invocation_id, inv)
-        return reason or True
+        return result if local else reason or True
 
     def _register(self, r, intents, *, reaction=None):
         if (r["exec_status"] in EXEC_TERMINAL or r["cancelled"]) and reaction is None:

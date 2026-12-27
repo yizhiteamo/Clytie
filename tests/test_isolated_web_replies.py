@@ -42,6 +42,7 @@ from .test_isolated_web import (
 )
 from .test_kernel_service import Capability as LocalTool
 from .test_kernel_service import new_record, setup
+from .test_material_image_host import image_bytes
 from .test_plugin_credentials import CREDENTIAL_FILE
 from .test_storage_agent_lifecycle import echo_home, inbound, ready_runtime
 from .test_task_ack import tool_turn
@@ -52,13 +53,15 @@ BUDGET = 256
 DEADLINE = 12
 
 
-def web_home(tmp_path):
+def web_home(tmp_path, *, deadline=None, max_images=None):
     home = echo_home(tmp_path)
     path = home / "companions/companion_a/companion.yaml"
     config = yaml.safe_load(path.read_text(encoding="utf-8"))
     config["plugins"]["web-tools"] = web_config()
+    if max_images is not None:
+        config["plugins"]["web-tools"]["config"]["read_url"]["max_images"] = max_images
     config["context"] = {"material_budget_chars": BUDGET}
-    config["tasks"] = {"max_concurrent": 1, "default_deadline_seconds": DEADLINE}
+    config["tasks"] = {"max_concurrent": 1, "default_deadline_seconds": deadline or DEADLINE}
     config["tool_scopes"] = {"find_web_images": {"group": []}}
     write_yaml(path, config)
     path = home / "clytie.local.yaml"
@@ -84,10 +87,12 @@ def inject_web(monkeypatch, http, *, isolated=True):
 
 
 @asynccontextmanager
-async def web_runtime(tmp_path, monkeypatch, http, *, isolated=True):
+async def web_runtime(tmp_path, monkeypatch, http, *, isolated=True, **home_options):
     with monkeypatch.context() as patch:
         inject_web(patch, http, isolated=isolated)
-        async with ready_runtime(tmp_path, home_factory=web_home) as rt:
+        async with ready_runtime(
+            tmp_path, home_factory=lambda p: web_home(p, **home_options)
+        ) as rt:
             plugin = rt.host.runtimes[rt.cid, "web-tools"].plugin
             assert isinstance(plugin, IsolatedPackage) is isolated
             yield rt
@@ -291,6 +296,77 @@ async def test_candidate_search_enforces_scope_and_uses_one_background_slot(
         assert MARKER not in str((model.requests, task, rt.host.log.entries))
         for table in ("invocation", "record", "audit", "intent", "attempt"):
             assert MARKER not in str(await run_sync(ledger, ledger.rows, table))
+
+
+@pytest.mark.parametrize("total", [60, 36])
+async def test_read_timeout_after_search_resumes_only_with_task_time_left(
+    tmp_path, monkeypatch, total
+):
+    budgets = []
+    release = asyncio.Event()
+    reading = asyncio.Event()
+
+    async def request(method, url, **options):
+        budgets.append((method, tool_deadline.get() - rt.clock.monotonic()))
+        if method == "POST":
+            return citations(published_at="2026-01-01")
+        assert options["timeout_s"] == 20
+        return page(image_bytes(), "image/png")
+
+    async with web_runtime(
+        tmp_path,
+        monkeypatch,
+        SimpleNamespace(request=request),
+        isolated=False,
+        deadline=total,
+        max_images=1,
+    ) as rt:
+        kernel, ledger = rt.kernel, rt.kernel.ledger
+        cache = rt.host.asset_store.web_cache
+        put = cache.put
+
+        async def pause(*args, **kwargs):
+            nonlocal child
+            child = current_frame(rt.cid, "web-tools").call.cancel
+            reading.set()
+            await release.wait()
+            return await put(*args, **kwargs)
+
+        child = None
+        monkeypatch.setattr(cache, "put", pause)
+        search = tool_round("find_web_images", {"query": "fictional"})
+        read = tool_round("read_url", {"url": BASE + "0"})
+        read["tool_calls"][0]["call_id"] = "second-page"
+        model = script(rt, search, read, reply("ready"))
+        trace = await rt.agent.receive(inbound(rt))
+        try:
+            await wait_for(lambda: reading.is_set() or trace not in kernel.queued)
+            assert reading.is_set() and budgets == [("POST", total), ("GET", 35)]
+            parent = kernel.tokens[trace]
+            deadline = rt.clock.now() + timedelta(seconds=total)
+            await rt.clock.advance_and_drain(35)
+            await wait_for(lambda: child.cancelled)
+            assert child.reason == "deadline" and not parent.cancelled
+            assert kernel.task_slots.running == {trace}
+            await rt.clock.advance_and_drain(1)
+        finally:
+            release.set()
+        await settled(rt)
+        first, second = await run_sync(ledger, ledger.rows, "invocation")
+        record = await run_sync(ledger, ledger.get, "record", trace)
+        assert record["deadline"] == deadline.isoformat()
+        assert first["tool"] == "find_web_images" and first["status"] == "ok"
+        assert second["tool"] == "read_url" and second["status"] == "cancelled"
+        assert second["error"]["code"] == "deadline" and not second.get("web_images")
+        assert not second["result"]["material"]
+        if total == 60:
+            await delivered(rt, trace, "ready")
+            assert not parent.cancelled and not record["cancelled"] and len(model.requests) == 3
+            assert "超时" in tool_message(model.requests[-1]) == second["result"]["content"]
+        else:
+            assert parent.reason == "deadline" and len(model.requests) == 2
+            assert record["exec_status"] == "cancelled" and record["delivery_status"] == "none"
+            assert all(i["status_reaction"] for i in await run_sync(ledger, ledger.intents, trace))
 
 
 async def test_read_finishes_in_grace_but_cannot_extend_prior_task_deadline(tmp_path, monkeypatch):
