@@ -1,6 +1,7 @@
 """用真实执行者验证独立取消、在途写入和交换容量故障。"""
 
 import asyncio
+import os
 import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -8,7 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from clytie.backup.coordination import run_sync
-from clytie.plugin_host.exchange import CAPACITY
+from clytie.plugin_host.exchange import CAPACITY, LIMIT
 
 from .host_helpers import enable
 from .manifest_reuse import reuse_repository_manifests  # noqa: F401
@@ -112,12 +113,96 @@ async def test_image_service_cancellation_does_not_strand_group_timer(tmp_path, 
     await check_exit(worker)
 
 
+def hold_transfers(monkeypatch, files, *, skip_first):
+    held, release = [], threading.Event()
+    usage = files._usage
+
+    def pause():
+        nonlocal skip_first
+        usage()
+        if skip_first:
+            skip_first = False
+            return
+        held.append(True)
+        assert release.wait(PROCESS_WAIT_TIMEOUT)
+
+    monkeypatch.setattr(files, "_usage", pause)
+    return held, release
+
+
+@pytest.mark.parametrize("get_read", [True, False], ids=["request_read", "response_write"])
+async def test_image_timeout_refills_while_four_transfers_remain_open(
+    tmp_path, monkeypatch, get_read
+):
+    select_web(monkeypatch, max_images=5)
+    raw = image_bytes()
+    large = raw.ljust(80_000, b"x")
+    suffix = "x" * 80_000 if get_read else ""
+    tags = "".join(f'<img src="{i}/{suffix}">' for i in range(4))
+    article = page(f'<main>Article{tags}<img src="4"></main>'.encode(), "text/html")
+    sent = []
+
+    async def fetch(method, url, **options):
+        if url == BASE:
+            return article
+        if url == BASE + "next":
+            return page(b"Next")
+        key = url.removeprefix(BASE).partition("/")[0]
+        sent.append((key, clock.monotonic(), options["timeout_s"]))
+        return page(raw if key == "4" else large)
+
+    async with owned_kernel(tmp_path) as (kernel, _):
+        ledger, clock = kernel.ledger, kernel.clock
+        _, inv, _ = await new_record(kernel)
+        h = web_host(tmp_path, SimpleNamespace(request=fetch), clock=clock, max_images=5)
+        worker = (await enable(h, "web-tools")).plugin
+        files, pid = worker.exchange, worker.pid
+        # 长路径使主页面也要经交换文件传递，先放行页面本身。
+        held, release = hold_transfers(monkeypatch, files, skip_first=get_read)
+        job = start_read(h, kernel, inv)
+        try:
+            await wait_for(lambda: job.done() or len(held) == 4 and worker.wake in worker.serving)
+            assert pid != os.getpid() and len(held) == 4 and not job.done()
+            initial = [] if get_read else [(str(i), 0, 10) for i in range(4)]
+            assert sorted(sent) == initial
+            await clock.advance_and_drain(10)
+            await wait_for(job.done)
+            result = job.result()
+            assert sorted(sent) == [*initial, ("4", 10, 5)]
+            assert result.status == "ok" and result.material.text == "Article"
+            assert result.image_urls == (BASE + "4",) and "有 4 张图没能加载" in result.content
+            (ref,) = result.material.images
+            assert h.asset_store.web_cache.read(ref) == raw
+            (row,) = await run_sync(ledger, ledger.rows, "invocation")
+            assert row["status"] == "ok" and [r["cache"] for r in row["web_images"]] == [
+                ref.asset_id
+            ]
+            assert not worker.outstanding and not worker.inflight
+            assert (await call(h, url=BASE + "next")).material.text == "Next"
+            await clock.advance_and_drain(26)
+            sizes = [path.stat().st_size for path in files.root.iterdir()]
+            assert len(sizes) == len(files.jobs) == 4
+            assert min(sizes) > LIMIT if get_read else max(sizes) == 0
+            assert ledger._owner.status()["finalizers"] == 1
+            release.set()
+            await wait_for(lambda: not ledger._owner.status()["finalizers"])
+            assert not files.jobs and not list(files.root.iterdir()) and not worker.callbacks
+            assert sorted(sent) == [*initial, ("4", 10, 5)]
+            assert (await call(h, url=BASE + "next")).material.text == "Next"
+            assert worker.pid == pid and worker.process.returncode is None
+        finally:
+            release.set()
+            await asyncio.gather(job, return_exceptions=True)
+            await h.close()
+        await check_exit(worker)
+        assert not files.root.exists()
+
+
 @pytest.mark.parametrize("put_read", [False, True], ids=["response_write", "put_read"])
 async def test_group_withdraws_response_before_exchange_thread_finishes(
     tmp_path, monkeypatch, put_read
 ):
     select_web(monkeypatch, max_images=2)
-    held, release = threading.Event(), threading.Event()
     raw = image_bytes()
     large = raw.ljust(80_000, b"x")
 
@@ -134,27 +219,13 @@ async def test_group_withdraws_response_before_exchange_thread_finishes(
         h = web_host(tmp_path, SimpleNamespace(request=fetch), clock=clock, max_images=2)
         worker = (await enable(h, "web-tools")).plugin
         files = worker.exchange
-        usage = files._usage
         writes = AsyncMock(wraps=h.asset_store.web_cache.put)
         monkeypatch.setattr(h.asset_store.web_cache, "put", writes)
-        first = True
-
-        def pause():
-            nonlocal first
-            usage()
-            # 宿主先打开 GET 回包写句柄，随后才打开反向 put 文件读句柄。
-            if first and put_read:
-                first = False
-                return
-            held.set()
-            assert release.wait(PROCESS_WAIT_TIMEOUT)
-
-        monkeypatch.setattr(files, "_usage", pause)
+        # 宿主先打开 GET 回包写句柄，随后才打开反向 put 文件读句柄。
+        held, release = hold_transfers(monkeypatch, files, skip_first=put_read)
         job = start_read(h, kernel, inv)
         try:
-            await wait_for(
-                lambda: held.is_set() and any(d.ref for d in worker.images.downloads.values())
-            )
+            await wait_for(lambda: held and any(d.ref for d in worker.images.downloads.values()))
             await clock.advance_and_drain(15)
             await wait_for(job.done)
             result = job.result()

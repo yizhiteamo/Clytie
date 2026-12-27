@@ -296,18 +296,30 @@ class IsolatedPackage:
         self.outstanding -= 1
         await self.process.write(message)
 
-    async def _http(self, index, data, control):
+    async def _expire_get(self, identity, index, task, deadline):
+        # 后端已有自己的超时。交换线程不能强停，到期先结算该次 GET。
+        try:
+            remaining = deadline - self.clock.monotonic()
+            if remaining > 0:
+                await self.clock.sleep(remaining)
+            if self.inflight.get(index) is task and task not in self.serving and not self.reaper:
+                await self._get_timeout(identity, index)
+        except (OSError, ValueError):
+            self._retire()
+
+    async def _get_timeout(self, identity, index):
+        message = self.exchange.pack(
+            identity, "response", None, index, [self._stamp(), "timeout", None]
+        )
+        await self._respond(index, message)
+
+    async def _http(self, index, data, control, http_deadline):
         images, ctx = self.images, self.runtime.ctx
         method, url, raw = data
-        http_deadline = None
         if images:
             sampled_at, options, branch = control
             if method != "GET":
                 raise RuntimeError
-            try:
-                http_deadline = images.begin(branch, index, sampled_at, options.get("timeout_s"))
-            except ValueError as exc:
-                raise RuntimeError from exc
             if images.expired(branch):
                 raise TimeoutError
         else:
@@ -333,17 +345,25 @@ class IsolatedPackage:
         return [result.status, dict(result.headers)], result.body
 
     async def _serve(self, identity, kind, envelope):
+        timer = http_deadline = None
         try:
             index, control, *_ = envelope
             exchange = self.exchange
             current = asyncio.current_task()
-            data = await exchange.run(exchange.unpack, identity, kind, envelope, kind == "put")
-            if kind == "put":
-                # 文件仍须按原身份核验并消费。撤销后同一编号可能已属于另一调用。
-                if self.inflight.get(index) is not current:
-                    return
-                self.packing.discard(current)
             images = self.images
+            if kind == "http" and images and self.inflight.get(index) is current:
+                sampled, options, branch = control
+                http_deadline = images.begin(branch, index, sampled, options.get("timeout_s"))
+                if http_deadline is not None:
+                    timer = asyncio.create_task(
+                        self._expire_get(identity, index, current, http_deadline)
+                    )
+            data = await exchange.run(exchange.unpack, identity, kind, envelope, kind == "put")
+            # 文件仍须按原身份核验并消费。撤销后同一编号可能已属于另一调用。
+            if current in self.packing and self.inflight.get(index) is not current:
+                return
+            if kind == "put":
+                self.packing.discard(current)
             ctx = self.runtime.ctx
             body = error = None
             self.serving.add(current)
@@ -364,7 +384,7 @@ class IsolatedPackage:
                     if interrupted:
                         raise asyncio.CancelledError
                 else:
-                    info, body = await self._http(index, data, control)
+                    info, body = await self._http(index, data, control, http_deadline)
             except asyncio.CancelledError:
                 if self.reaper is not None:
                     return
@@ -408,12 +428,13 @@ class IsolatedPackage:
                 self.serving.discard(current)
             if self.reaper is not None:
                 return
-            if kind == "http" and images and control[2]:
+            if http_deadline is not None:
                 if index in self.revoked:
                     await self._respond(index, frame(identity, "withdrawn", [index]))
                     return
-                # 局部撤销可先确认，实际写完和弃包仍由原调用持有。
-                self.track(current, self.packing)
+                if error != "cancelled" and self.clock.monotonic() >= http_deadline:
+                    await self._get_timeout(identity, index)
+                    return
             response_at = self._stamp()
             try:
                 if kind not in {"clock", "put"}:
@@ -450,6 +471,9 @@ class IsolatedPackage:
             scope = _current.get()
             if scope and asyncio.current_task() in self.packing:
                 scope.finalization.track(self.reaper)
+        finally:
+            if timer is not None:
+                timer.cancel()
 
     async def _wake(self, identity, index, deadline):
         try:
@@ -544,7 +568,7 @@ class IsolatedPackage:
                         operation = self._serve(identity, kind, value)
                     self.sequence = index
                     self.outstanding += 1
-                    if kind == "put":
+                    if kind == "put" or (kind == "http" and self.images and value[1][2]):
                         # 管道中可能紧跟撤销。首次调度前即由原调用持有读入责任。
                         task = self.context.run(self.track, operation, self.packing)
                     else:
