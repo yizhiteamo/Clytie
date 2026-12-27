@@ -197,7 +197,9 @@
 文本识别（"取消""停"）在 A3.2 接入，规则见 `agent-spec.md` 第 6 节。A3.1 的内部入口已经支持 `reply_to`，平台插件把引用信息放在 `Message.reply_to` 中传入。
 
 **截止时间**：
-- task 记录：升级为 task 时计算一次，之后不变：`deadline = 升级时间 + 工具的 timeout_s`（不含之前的排队时间）。工具没有声明时，用 `tasks.default_deadline_seconds`。两者都不能超过实例配置的 `limits.max_task_seconds`：工具声明超过上限时截断到上限并记 WARN；伴侣配置超过上限属于配置错误，校验时拒绝。
+- 委托的总截止在[拿到委托名额](background-tasks-spec.md#32-委托名额)时确定一次，排队不计时。从拿到名额时起算，采用接单工具的 `timeout_s`，未声明时用 `tasks.default_deadline_seconds`。两者都受实例配置 `limits.max_task_seconds` 限制。工具声明超过上限时截断并记 WARN，伴侣配置超过上限时拒绝通过校验。
+- 已有委托中，只有显式声明 `timeout_s` 的后续轻量工具另算本次截止，取 `invocation.claimed_at + min(timeout_s, limits.max_task_seconds)`。取键和准备不计入。执行和下游剩余预算取两个截止中的较早者，派发、接纳结果和交回前复核。委托先到期或同时到期，按整条记录处理。
+- 仅本次调用先到期时，只取消本次子令牌。结果和账本均记为 `cancelled`，错误码为 `deadline`，`content` 给模型简短的超时说明。按账本事务保留先提交的有效取消，不覆盖已成立的调用终态。沿用一次宽限和迟到审计，迟到结果不能提供图片。委托仍持有名额，只有整条记录未取消且总截止未到，才可继续本回合。
 - chat 记录和主动消息没有执行截止时间，交付只受第 6、7 节的窗口限制。
 
 ## 9. 调度器
