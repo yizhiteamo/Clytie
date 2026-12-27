@@ -370,7 +370,15 @@ class IsolatedPackage:
                     timer = asyncio.create_task(
                         self._expire_get(identity, index, current, http_deadline)
                     )
-            data = await exchange.run(exchange.unpack, identity, kind, envelope, kind == "put")
+            # 空载校时无需读盘，等待线程池可能让已解包的页面错过截止。
+            if (
+                kind == "clock"
+                and not exchange.closing
+                and envelope == [index, None, "inline", None]
+            ):
+                data = exchange.unpack(identity, kind, envelope)
+            else:
+                data = await exchange.run(exchange.unpack, identity, kind, envelope, kind == "put")
             # 文件仍须按原身份核验并消费。撤销后同一编号可能已属于另一调用。
             if current in self.packing and self.inflight.get(index) is not current:
                 return

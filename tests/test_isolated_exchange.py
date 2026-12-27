@@ -256,6 +256,29 @@ async def test_http_budget_includes_send_lock_and_unpack(tmp_path, monkeypatch):
     assert worker.state.clock.monotonic() == package.clock.monotonic()
 
 
+async def test_empty_clock_skips_file_queue_but_file_clock_still_expires(tmp_path, monkeypatch):
+    _, package, _, sent = callback_pair(tmp_path)
+    files = package.exchange
+    run = files.run
+
+    async def queued(func, *args):
+        package.clock.advance(0.25)
+        return await run(func, *args)
+
+    monkeypatch.setattr(files, "run", queued)
+    package.page_deadline = 20
+    package.clock.advance(19.875)
+    package.outstanding = 2
+    await package._serve(IDENTITY, "clock", [1, None, "inline", None])
+    ref = files.write([IDENTITY, "clock", 2], b"null")
+    await package._serve(IDENTITY, "clock", [2, None, "file", ref])
+
+    first, second = (json.loads(line)[2] for line in sent)
+    assert first[0] == 1 and first[1][0][1] == 19.875 and first[1][1] is None
+    assert second[0] == 2 and second[1][1] == "timeout"
+    assert not package.outstanding and not list(tmp_path.iterdir())
+
+
 async def test_closed_service_errors_and_callback_ownership(tmp_path):
     worker, package, service, sent = callback_pair(tmp_path)
     clock = worker.state.clock
