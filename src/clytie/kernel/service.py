@@ -509,7 +509,10 @@ class Kernel:
             )
             deadline_at = min(task_deadline, limit) if task_deadline else limit
 
+        reply = None
+
         async def execute_capability():
+            nonlocal reply
             if first and queued:
                 denial = (recheck() if recheck is not None else None) or access_denial()
                 if denial is not None:
@@ -547,6 +550,9 @@ class Kernel:
                     data={},
                     error={"code": "invalid_light_result", "message": ""},
                 )
+            # 只有执行者实际交回的结果才算迟到，不能把本体合成的错误当成回复。
+            if result.status != "cancelled":
+                reply = result
             return result
 
         with record_scope(trace):
@@ -557,23 +563,42 @@ class Kernel:
         settled = False
         task_cancelled = False
         timeout_result = None
+        stopped = False
+        loop = asyncio.get_running_loop()
+        cancel_child = child.cancel
+
+        def stop_execution():
+            nonlocal stopped
+            if not stopped and not task.done():
+                stopped = True
+                task.cancel()
+
+        def finish_timed(identifier, result, **options):
+            finished = self.ledger.finish_invocation(identifier, result, **options)
+            if isinstance(finished, ToolResult):
+                # 事务已提交。按存储顺序投递，避免后续父取消先于等待者恢复。
+                loop.call_soon_threadsafe(cancel_child, "deadline")
+            return finished
 
         async def finish(result):
             if timeout_result is not None:
                 # 单次截止已在宽限开始时结算，只审计实际迟到的结果。
-                if result.status != "cancelled":
+                if result is reply:
                     await finalization.persist(self.ledger.finish_invocation, claim_id, result)
                 return timeout_result
             options = {}
             if timed_light:
                 options["deadline"] = deadline_at
+                options["audit_late"] = result is reply
             elif scope and scope.worker_failed:
                 options["worker_failed"] = True
             finished = await finalization.persist(
-                self.ledger.finish_invocation, claim_id, result, **options
+                finish_timed if timed_light else self.ledger.finish_invocation,
+                claim_id,
+                result,
+                **options,
             )
             if isinstance(finished, ToolResult):
-                child.cancel("deadline")
                 return finished
             if isinstance(finished, str):
                 token.cancel(finished)
@@ -592,13 +617,12 @@ class Kernel:
             else:
                 await expire()
 
-        async def cancel_invocation(*, stop=True):
+        async def cancel_invocation():
             nonlocal settled
             if settled:
                 return None
             settled = True
-            if stop and not task.done():
-                task.cancel()
+            stop_execution()
 
             async def finalize():
                 result = await finish(cancelled_result(child.reason or "cancelled"))
@@ -606,15 +630,18 @@ class Kernel:
                 async def late():
                     try:
                         value = await task
+                        if timed_light and value is not reply:
+                            return
                     except asyncio.CancelledError:
                         # Cancellation can interrupt handoff after the channel validated the reply.
                         if not scope or scope.decoded is None:
                             return
                         value = scope.decoded
+                        if timed_light and value.status == "cancelled":
+                            return
                     except Exception:
                         return
-                    if timeout_result is None or value.status != "cancelled":
-                        await finalization.persist(self.ledger.finish_invocation, claim_id, value)
+                    await finalization.persist(self.ledger.finish_invocation, claim_id, value)
 
                 finalization.track(background(late()))
                 return result
@@ -625,10 +652,8 @@ class Kernel:
         async def wait_grace(expiring):
             await self.clock.sleep(self.grace)
             # 存储排队不能延长执行者的宽限。首因仍等真实事务返回。
-            if expiring and not task.done():
-                task.cancel()
-                return True
-            return False
+            if expiring:
+                stop_execution()
 
         try:
             done, _ = await asyncio.wait(
@@ -646,15 +671,13 @@ class Kernel:
                         try:
                             _, interrupted = await finish_cleanup(expire_execution())
                         except Exception:
-                            finalization.track(task).cancel()
+                            finalization.track(task)
+                            stop_execution()
                             raise
                         if interrupted:
                             raise asyncio.CancelledError
                     done, _ = await asyncio.wait({task, grace}, return_when=asyncio.FIRST_COMPLETED)
-                    if grace in done and grace.result():
-                        # 宽限已强制取消过一次，不能再打断执行者的清理。
-                        return await cancel_invocation(stop=False)
-                    if task not in done:
+                    if stopped or task not in done:
                         return await cancel_invocation()
                 finally:
                     grace.cancel()

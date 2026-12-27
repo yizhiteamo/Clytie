@@ -938,7 +938,9 @@ class Ledger:
             content = dump(result)
         self.audit("late_result", trace_id=inv["trace_id"], content=content)
 
-    def finish_invocation(self, invocation_id, result, *, worker_failed=False, deadline=None):
+    def finish_invocation(
+        self, invocation_id, result, *, worker_failed=False, deadline=None, audit_late=True
+    ):
         """返回是否首次结算。取消改判时返回整条记录的原因或单次超时结果。"""
         with self.transaction():
             inv = self.get("invocation", invocation_id)
@@ -954,7 +956,8 @@ class Ledger:
                     first_frames=sum(first_frames),
                 )
             if inv["status"] in EXEC_TERMINAL:
-                self._audit_late_result(inv, result)
+                if audit_late:
+                    self._audit_late_result(inv, result)
                 return False
             reason = None
             local = False
@@ -967,7 +970,7 @@ class Ledger:
                     local = deadline < datetime.fromisoformat(record["deadline"])
                     reason = "deadline" if local else self._expire_task(record)
                 if reason:
-                    if deadline is not None and result.status == "ok":
+                    if deadline is not None and audit_late and result.status != "cancelled":
                         self._audit_late_result(inv, result)
                     result = cancelled_tool(inv["call_id"], reason, local=local)
                     first_frames = ()

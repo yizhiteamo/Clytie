@@ -6,7 +6,9 @@ import threading
 import pytest
 
 from clytie.backup.coordination import run_sync
-from clytie.sdk.types import Receipt, ToolCall
+from clytie.kernel.delivery import OwnedFinalization
+from clytie.kernel.ledger import Ledger
+from clytie.sdk.types import Receipt, ToolCall, ToolResult
 from clytie.storage.owner import StorageBusy
 
 from .test_kernel_service import Capability, accepted_task, new_record, reply
@@ -395,11 +397,16 @@ async def test_cancelled_queue_future_does_not_release_running_worker_responsibi
         assert kernel.ledger._owner.status()["finalizers"] == 0
 
 
-async def test_deadline_and_caller_cancel_do_not_duplicate_late_finalization(tmp_path):
+@pytest.mark.parametrize("local", [False, True])
+async def test_deadline_and_caller_cancel_do_not_duplicate_late_finalization(tmp_path, local):
     async with owned_kernel(tmp_path) as (kernel, _):
-        record, invocation, _ = await new_record(kernel)
+        if local:
+            invocation = await accepted_task(kernel)
+        else:
+            _, invocation, _ = await new_record(kernel)
         kernel.reactions.enabled = False
         entered, returned = asyncio.Event(), asyncio.Event()
+        cleaning = asyncio.Event()
         writing, release_write = threading.Event(), threading.Event()
 
         class Late(Capability):
@@ -408,28 +415,30 @@ async def test_deadline_and_caller_cancel_do_not_duplicate_late_finalization(tmp
                 try:
                     await returned.wait()
                 except asyncio.CancelledError:
+                    cleaning.set()
                     await returned.wait()
                 return await super().execute(plan, inv, cancel)
 
         def intercept(resources, _):
             original = resources.ledger.finish_invocation
 
-            def finish(identifier, result):
+            def finish(identifier, result, **kwargs):
                 if result.status == "cancelled":
                     writing.set()
                     assert release_write.wait(5)
-                return original(identifier, result)
+                return original(identifier, result, **kwargs)
 
             resources.ledger.finish_invocation = finish
 
         await kernel.ledger._owner.execute(intercept)
         execution = asyncio.create_task(
             kernel.execute(
-                record["trace_id"],
+                invocation.trace_id,
                 "echo-tool",
                 ToolCall(call_id="call", tool="echo", arguments={}),
                 Late(kernel.clock),
                 invocation,
+                light=local,
                 timeout_s=1,
             )
         )
@@ -437,7 +446,11 @@ async def test_deadline_and_caller_cancel_do_not_duplicate_late_finalization(tmp
         await kernel.clock.advance_and_drain(1)
         await kernel.clock.advance_and_drain(5)
         await spin(writing.is_set)
+        await spin(cleaning.is_set)
         execution.cancel()
+        if local:
+            # 单次截止在宽限开始时提交，外层取消仍须等待该写入。
+            release_write.set()
         with pytest.raises(asyncio.CancelledError):
             await execution
         release_write.set()
@@ -445,15 +458,17 @@ async def test_deadline_and_caller_cancel_do_not_duplicate_late_finalization(tmp
         returned.set()
         await spin(lambda: kernel.ledger._owner.status()["finalizers"] == 0)
         rows = await run_sync(kernel.ledger, kernel.ledger.rows, "invocation")
-        assert rows[0]["status"] == "cancelled"
-        assert rows[0]["error"]["code"] == "deadline"
+        assert len(rows) == (2 if local else 1)
+        assert rows[-1]["status"] == "cancelled"
+        assert rows[-1]["error"]["code"] == "deadline"
         audits = await run_sync(kernel.ledger, kernel.ledger.rows, "audit")
-        assert len([item for item in audits if item["kind"] == "late_result"]) == 1
+        assert [a["content"]["status"] for a in audits if a["kind"] == "late_result"] == ["ok"]
+        if local:
+            await kernel.seal(invocation.trace_id, "cancelled")
 
 
-async def test_queued_light_result_crosses_both_deadlines(tmp_path, monkeypatch):
-    from clytie.kernel.ledger import Ledger
-
+@pytest.mark.parametrize("reply", ["ok", "error", "exception"])
+async def test_queued_light_result_crosses_both_deadlines(tmp_path, monkeypatch, reply):
     async with owned_kernel(tmp_path) as (kernel, _):
         inv = await accepted_task(kernel)
         ledger, trace = kernel.ledger, inv.trace_id
@@ -466,10 +481,25 @@ async def test_queued_light_result_crosses_both_deadlines(tmp_path, monkeypatch)
             return finish(self, *args, **kwargs)
 
         monkeypatch.setattr(Ledger, "finish_invocation", delayed)
+
+        class Reply(Capability):
+            async def execute(self, plan, inv, cancel):
+                if reply == "exception":
+                    raise OSError
+                if reply == "error":
+                    return ToolResult(
+                        call_id=plan.data["call_id"],
+                        status="error",
+                        content="fictional",
+                        data={},
+                        error={"code": "OSError", "message": ""},
+                    )
+                return await super().execute(plan, inv, cancel)
+
         call = ToolCall(tool="lookup", call_id="second", arguments={})
         pending = asyncio.create_task(
             kernel.execute(
-                trace, "local-tool", call, Capability(kernel.clock), inv, light=True, timeout_s=2
+                trace, "local-tool", call, Reply(kernel.clock), inv, light=True, timeout_s=2
             )
         )
         try:
@@ -484,9 +514,52 @@ async def test_queued_light_result_crosses_both_deadlines(tmp_path, monkeypatch)
         _, second = await run_sync(ledger, ledger.rows, "invocation")
         assert second["result"] == result.model_dump(mode="json")
         audits = await run_sync(ledger, ledger.rows, "audit")
-        (late,) = [item for item in audits if item["kind"] == "late_result"]
-        assert late["content"]["status"] == "ok"
+        late = [item["content"]["status"] for item in audits if item["kind"] == "late_result"]
+        assert late == ([] if reply == "exception" else [reply])
         await kernel.seal(trace, "cancelled")
+        assert not kernel.task_slots.running
+
+
+async def test_light_deadline_precedes_parent_cancel_while_commit_notice_is_pending(
+    tmp_path, monkeypatch
+):
+    async with owned_kernel(tmp_path) as (kernel, _):
+        inv = await accepted_task(kernel)
+        trace = inv.trace_id
+        committed, resume = asyncio.Event(), asyncio.Event()
+        persist = OwnedFinalization.persist
+
+        async def delayed(self, *args, **kwargs):
+            result = await persist(self, *args, **kwargs)
+            if kwargs.get("deadline") is not None:
+                committed.set()
+                await resume.wait()
+            return result
+
+        class Waiting(Capability):
+            async def execute(self, plan, inv, cancel):
+                self.child = cancel
+                return await super().execute(plan, inv, cancel)
+
+        monkeypatch.setattr(OwnedFinalization, "persist", delayed)
+        tool = Waiting(kernel.clock, block=True)
+        call = ToolCall(tool="lookup", call_id="second", arguments={})
+        pending = asyncio.create_task(
+            kernel.execute(trace, "local-tool", call, tool, inv, light=True, timeout_s=2)
+        )
+        await spin(lambda: tool.executed)
+        parent = kernel.tokens[trace]
+        await kernel.clock.advance_and_drain(2)
+        await spin(committed.is_set)
+        cancel = asyncio.create_task(kernel.cancel(inv.companion_id, inv.actor, "test_group"))
+        try:
+            await spin(lambda: parent.cancelled)
+        finally:
+            resume.set()
+        result, outcome = await asyncio.gather(pending, cancel)
+        _, second = await run_sync(kernel.ledger, kernel.ledger.rows, "invocation")
+        assert parent.reason == outcome == "cancelled"
+        assert tool.child.reason == result.error.code == second["error"]["code"] == "deadline"
         assert not kernel.task_slots.running
 
 
