@@ -15,8 +15,10 @@ if __name__ == "__main__":
     sys.path[:0] = [str(Path(__file__).resolve().parents[2]), *sys.argv[1:]]
 
 from clytie.plugin_host.exchange import LIMIT, Exchange, frame
+from clytie.plugin_host.support import finish_cleanup
 from clytie.sdk import CancelToken, CredentialUnavailable
-from clytie.sdk.types import HttpResponse
+from clytie.sdk.context import ServiceUnavailable
+from clytie.sdk.types import AssetRef, HttpResponse
 
 _current = ContextVar("worker_request")
 
@@ -43,15 +45,36 @@ class Clock:
             loop.call_soon(lambda: None if future.done() else future.set_result(None))
             return await future
         request = _current.get()
-        if request.done or request.wake is not None:
-            raise RuntimeError
-        request.wake = asyncio.get_running_loop().create_future()
-        request.sequence += 1
-        request.send("sleep", [request.sequence, seconds])
+        sampled = self.monotonic() if request.state.exchange else None
+        async with request.sending:
+            if request.wake or request.done or request.sequence >= 64:
+                raise RuntimeError
+            request.cancel.raise_if_cancelled()
+            index = request.sequence + 1
+            request.send("sleep", [index, sampled, seconds])
+            request.sequence = index
+            request.wake_index = index
+            request.wake = asyncio.current_task()
         try:
-            await request.wake
+            stamp = await request.wait(index)
+            self.update(stamp)
         finally:
-            request.wake = None
+            request.wake = request.wake_index = None
+
+
+class WriteFailed(Exception):
+    pass
+
+
+class AssetWriter:
+    async def put(self, data, media_type, origin):
+        request = _current.get()
+        task = asyncio.current_task()
+        if not request.images or task not in request.downloads:
+            raise RuntimeError
+        control = [request.branches[task], request.downloads.pop(task), media_type, origin]
+        ref = await request.ask("put", bytes(data), control)
+        return AssetRef.model_validate(ref) if ref else None
 
 
 class Credentials:
@@ -64,13 +87,21 @@ class Http:
         request = _current.get()
         # 等待发送锁时，其他回调可能推进可见时钟。先固定本次预算的起点。
         sampled_at = request.state.clock.monotonic()
+        task = asyncio.current_task()
+        control = [sampled_at, options]
+        if request.images:
+            request.downloads.pop(task, None)
+            control.append(request.branches.setdefault(task, len(request.branches)))
         response = await request.ask(
             "http",
             [method, url, body.decode("latin1") if body is not None else None],
-            [sampled_at, options],
+            control,
         )
         # 独立 POST 的回传和解包不占用后续页面的预算。跳转仍沿用原页起点。
-        if method == "POST" and "timeout_s" not in options and not request.cancel.cancelled:
+        if not request.cancel.cancelled and (
+            (method == "POST" and "timeout_s" not in options)
+            or (request.images and task is request.task and 200 <= response.status < 300)
+        ):
             await request.ask("clock", None)
         return response
 
@@ -81,8 +112,13 @@ class Request:
         self.cancel = CancelToken()
         self.sequence, self.wake, self.done = 0, None, False
         self.callbacks = {}
+        self.wake_index = None
         self.sending = asyncio.Lock()
         self.active = set()
+        self.images = self.broken = False
+        self.branches = {}
+        self.downloads = {}
+        self.withdrawing = set()
 
     def send(self, kind, value):
         self.write(frame(self.identity, kind, value))
@@ -96,11 +132,16 @@ class Request:
         self.active.add(current)
         try:
             error, info = await self._exchange(kind, data, control)
-        except (ValueError, OSError) as exc:
+        except Exception as exc:
             # 传输失败不得被插件当作可忽略的单页失败。
+            self.broken = True
             raise RuntimeError from exc
         finally:
             self.active.discard(current)
+        if error == "cache":
+            raise ServiceUnavailable(info)
+        if error == "write":
+            raise WriteFailed
         if error == "credential":
             raise CredentialUnavailable(info)
         if error == "cancelled":
@@ -121,33 +162,63 @@ class Request:
             self.cancel.raise_if_cancelled()
             if self.done or self.sequence >= 64:
                 raise RuntimeError
-            self.sequence += 1
-            index = self.sequence
-            message = await exchange.run(exchange.pack, self.identity, kind, data, index, control)
-            future = asyncio.get_running_loop().create_future()
-            self.callbacks[index] = future
+            index = self.sequence + 1
+            message = await exchange.prepare(self.identity, kind, data, index, control)
+            if self.cancel.cancelled:
+                await exchange.discard(message)
+                self.cancel.raise_if_cancelled()
             self.write(message)
-        envelope = await future
+            self.sequence = index
+        envelope = await self.wait(index)
         _, (stamp, error, info), mode, data = envelope
         self.state.clock.update(stamp)
         if kind == "http" and error is None:
             status, headers = info
-            body = await exchange.run(exchange.unpack, self.identity, "response", envelope, True)
+            body, interrupted = await finish_cleanup(
+                exchange.run(exchange.unpack, self.identity, "response", envelope, True)
+            )
+            if interrupted:
+                raise asyncio.CancelledError
+            if self.images and 200 <= status < 300:
+                self.downloads[asyncio.current_task()] = index
             info = HttpResponse(status=status, headers=headers, body=body)
         elif mode != "inline" or data is not None:
             raise RuntimeError
         return error, info
 
-    def reply(self, identity, envelope):
+    async def wait(self, index):
+        future = self.callbacks[index] = asyncio.get_running_loop().create_future()
+        try:
+            return await asyncio.shield(future)
+        except asyncio.CancelledError:
+            # 在途回复可能抢在撤销之前进入管道。消费它，但不再交给插件。
+            if not future.done():
+                self.withdrawing.add(index)
+                self.send("withdraw", index)
+
+            async def drain():
+                reply = await future
+                if reply and len(reply) == 4 and reply[2] == "file":
+                    files = self.state.exchange
+                    await files.run(files.unpack, self.identity, "response", reply, True)
+
+            await finish_cleanup(drain())
+            raise
+
+    def reply(self, identity, envelope, kind="response"):
         index = envelope[0]
         if (
             identity != self.identity
             or self.done
             or type(index) is not int
             or index not in self.callbacks
+            or (kind == "withdrawn" and index not in self.withdrawing)
+            or (kind != "withdrawn" and (kind == "wake") != (index == self.wake_index))
         ):
             raise RuntimeError
-        self.callbacks.pop(index).set_result(envelope)
+        self.withdrawing.discard(index)
+        value = None if kind == "withdrawn" else envelope[1] if kind == "wake" else envelope
+        self.callbacks.pop(index).set_result(value)
 
     async def run(self, state, payload):
         from clytie.plugin_host import Manifest, PluginHost
@@ -175,6 +246,9 @@ class Request:
                     )
                     ctx.clock.update(payload["stamp"])
                     ctx.http = Http()
+                    state.image_tool = payload.get("image_tool")
+                    if state.image_tool:
+                        ctx.asset_writer = AssetWriter()
                     if payload["credentials"]:
                         ctx.credentials = Credentials()
                 await state.plugin.start(ctx)
@@ -194,6 +268,9 @@ class Request:
                 name, value, context = payload
                 tool, inv = state.tools[name], SimpleNamespace(**context)
                 if op == "execute":
+                    self.images = name == getattr(state, "image_tool", None)
+                    if self.images:
+                        self.branches[asyncio.current_task()] = 0
                     result = await tool.execute(Plan.model_validate(value), inv, self.cancel)
                 else:
                     call = ToolCall.model_validate(value)
@@ -201,6 +278,8 @@ class Request:
                         result = tool.idempotency_key(call, inv)
                     else:
                         result = await tool.prepare(call, inv)
+                if self.broken or self.callbacks:
+                    raise RuntimeError
                 validate_result("tool", op, result)
                 kind = "denied" if isinstance(result, Denial) else "ok"
                 data = result if isinstance(result, str) else result.model_dump(mode="json")
@@ -213,10 +292,14 @@ class Request:
             # 等已有读取结束再交还执行位置，宽限仍由内核控制。
             if self.active:
                 await asyncio.gather(*self.active, return_exceptions=True)
-            self.send("cancelled", None)
+            self.send("broken" if self.broken else "cancelled", None)
+        except WriteFailed:
+            self.send("broken" if self.broken else "failed", None)
         except Exception:
             self.send("broken" if state.exchange else "failed", None)
         finally:
+            self.branches.clear()
+            self.downloads.clear()
             self.done = True
 
 
@@ -243,19 +326,13 @@ async def serve():
                 raise RuntimeError
             request = Request(identity, output, state)
             request.task = asyncio.create_task(request.run(state, value))
-        elif kind == "response" and request:
-            request.reply(identity, value)
+        elif kind in {"response", "wake", "withdrawn"} and request:
+            request.reply(identity, value, kind)
         elif request and request.identity == identity and not request.done:
             if kind == "cancel":
                 request.cancel.cancel(value)
                 if request.wake and not request.wake.done():
                     request.wake.cancel()
-            elif kind == "wake" and request.wake and not request.wake.done():
-                index, stamp = value
-                if index != request.sequence:
-                    raise RuntimeError
-                state.clock.update(stamp)
-                request.wake.set_result(None)
             else:
                 raise RuntimeError
         elif kind != "cancel":
