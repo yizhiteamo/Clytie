@@ -16,6 +16,7 @@ from clytie.api.model_page import models_view
 from clytie.assets.store import _model_grant
 from clytie.config import load_home
 from clytie.memory.scheduler import RecollectionModel
+from clytie.plugin_host import invocations
 from clytie.sdk import CancelToken, PluginUnavailable, __version__
 from clytie.sdk.testing.samples import sample_request
 from clytie.sdk.types import ChatMessage, ImagePart, ModelTurn, Receipt
@@ -397,6 +398,81 @@ async def test_mixed_failure_and_cooling_first_retry(runtime):
     assert len(audits(agent, "model.retry")) == 1
 
 
+async def register_spare(agent, spare):
+    # 委托的真实返回在宿主校验处确定，保留 invoke 和注册表。
+    manifest(agent.host.home, "spare-0")
+    agent.host.refresh()
+    agent.config["model"]["fallbacks"] = [binding("test", "spare-0")]
+    agent.host.unit_configs[agent.cid, "spare-0"] = [
+        {"role": "model", "account": "model:2", "config": {"variant": "test", "shared": "common"}}
+    ]
+    await enable(agent.host, "spare-0", agent.cid)
+    [unit] = [
+        r.implementation for r in agent.host.registrations(agent.cid, "model") if r.key == "model:2"
+    ]
+    unit.features, unit.generate = spare.features, spare.generate
+    agent.routing = Routing(agent)
+    agent.routing.configure()
+
+
+@pytest.mark.parametrize("outcome", ["expired", "raised", "synthetic", "received"])
+async def test_task_usage_follows_last_real_backend(runtime, monkeypatch, outcome):
+    from .test_agent_acceptance import ECHO
+
+    agent, channel, primary = runtime
+    notices = []
+    agent.forward_model_route = notices.append
+
+    async def fail(req, cancel):
+        agent.clock.advance(1)
+        if outcome == "synthetic":
+            raise PluginUnavailable("unavailable")
+        return ModelTurn(**failure("invalid_response"), usage={"input_tokens": 123})
+
+    async def fallback(req, cancel):
+        if outcome in {"raised", "synthetic"}:
+            raise ValueError("fictional failure")
+        agent.clock.advance(1)
+        remaining = (req.budget.deadline - agent.clock.now()).total_seconds()
+        asyncio.get_running_loop().call_soon(agent.clock.advance, remaining)
+        return ModelTurn(text="fictional answer", finish="stop", usage={"input_tokens": 456})
+
+    primary.turns.extend([ECHO, fail])
+    spare = ScriptModel(fallback)
+    await register_spare(agent, spare)
+    dispatch = invocations.dispatch
+
+    async def queued(host, unit, reg, point, args, method, *rest):
+        if point == "model" and reg.key == "model:2" and outcome == "expired":
+            agent.clock.advance((args[0].budget.deadline - agent.clock.now()).total_seconds())
+        return await dispatch(host, unit, reg, point, args, method, *rest)
+
+    monkeypatch.setattr(invocations, "dispatch", queued)
+    row = await reply(agent)
+    assert row["model_calls"] == len(primary.requests) == 2
+    assert len(spare.requests) == int(outcome != "expired")
+    assert not notices and not audits(agent, "model.route_changed")
+    assert not audits(agent, "model.late_result")
+    if outcome == "synthetic":
+        [first] = audits(agent, "model.usage")
+        assert first["finish"] == "tool_calls" and row["exec_status"] == "error"
+        return
+    _, last = audits(agent, "model.usage")
+    assert last["timing"] == "on_time"
+    if outcome == "received":
+        assert (last["backend"], last["input_tokens"], last["duration_ms"]) == (
+            "model:2",
+            456,
+            2000,
+        )
+        assert last["fallback_from"] == [dict(backend="model", code="invalid_response")]
+    else:
+        assert (last["backend"], last["input_tokens"], last["duration_ms"]) == ("model", 123, 1000)
+        assert last["finish"] == "error" and not last["fallback_from"]
+    if outcome != "raised":
+        assert row["exec_status"] == "cancelled" and not channel.sent
+
+
 async def test_tool_cursor_usage_and_prefix(runtime):
     agent, channel, primary = runtime
 
@@ -410,10 +486,12 @@ async def test_tool_cursor_usage_and_prefix(runtime):
 
     primary.turns.extend([tool(1), failure("invalid_response")])
     spare = ScriptModel(tool(2), dict(finish="stop", text="fictional done"))
-    install(agent, spare)
+    await register_spare(agent, spare)
     notices = []
     agent.forward_model_route = notices.append
-    assert (await reply(agent))["exec_status"] == "ok"
+    row = await reply(agent)
+    assert row["exec_status"] == "ok"
+    assert row["model_calls"] == 3
     assert len(channel.sent) == 1 and len(agent.ledger.rows("invocation")) == 2
     assert primary.requests[1] == spare.requests[0]
     assert len(primary.requests) == len(spare.requests) == 2
@@ -421,6 +499,8 @@ async def test_tool_cursor_usage_and_prefix(runtime):
     usage = audits(agent, "model.usage")
     assert [r["backend"] for r in usage] == ["model", "model:2", "model:2"]
     assert usage[1]["fallback_from"] == [dict(backend="model", code="invalid_response")]
+    assert usage[0]["fallback_from"] == usage[2]["fallback_from"] == []
+    assert [r["plugin"] for r in usage[1:]] == ["spare-0", "spare-0"]
     traces = read_rows(agent.prefix_trace.directory / "logs/prefix")
     assert [r["backend"] for r in traces] == ["model", "model:2", "model:2"]
     assert all(r["version"] == 1 for r in traces)

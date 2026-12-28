@@ -7,7 +7,7 @@ import pytest
 
 from clytie.agent.policy import text_parts
 from clytie.sdk import CancelToken
-from clytie.sdk.types import ModelTurn
+from clytie.sdk.types import Actor, ModelTurn
 
 from .manifest_reuse import reuse_repository_manifests  # noqa: F401
 from .test_agent import event, finish, make_agent
@@ -293,6 +293,68 @@ async def test_revert_and_unavailable_do_not_expose_exceptions(dialogue):
     assert tool_result(model.requests[-1]) == "unavailable"
     assert CHANGE["reason"] not in str(agent.log.entries)
     assert HEADING not in str(model.requests[-1].messages)
+
+
+@pytest.mark.parametrize("order", ["result_first", "cancel_first", "history"])
+async def test_task_adjustment_retention_uses_publication_order(dialogue, order):
+    agent, model, _ = dialogue
+    request = tool("echo", text="fictional output")
+    if order == "history":
+        request["tool_calls"].append({**tool(NAME, **CHANGE)["tool_calls"][0], "call_id": "next"})
+    observations = []
+
+    async def answer(req, child):
+        row = agent.ledger.get("record", req.trace_id)
+        assert row["deadline"]
+        agent.clock.advance(1)
+
+        def commit():
+            target = agent.kernel._cancel_target(
+                Actor.model_validate(row["requester"]),
+                row["conversation_id"],
+                row["task_id"],
+                None,
+                None,
+                row["scene"],
+            )
+            observations.append((target["cancelled"], child.cancelled, agent.clock.now()))
+
+        if order == "result_first":
+            asyncio.get_running_loop().call_soon(commit)
+        else:
+            commit()
+        if order == "history":
+            assert any(c.tool == NAME for m in req.messages for c in m.tool_calls)
+            return ModelTurn(text="fictional private answer", finish="stop", usage={})
+        return ModelTurn(usage={}, **tool(NAME, **CHANGE))
+
+    model.turns.extend([request, answer])
+    trace = await reply(agent)
+    assert observations == [(True, False, agent.clock.now())]
+    assert agent.ledger.get("record", trace)["exec_status"] == "cancelled"
+    assert all(i["status_reaction"] for i in agent.ledger.intents(trace))
+    rows = agent.ledger.rows("audit")
+    late = [r for r in rows if r["kind"] == "model.late_result"]
+    usage = [r for r in rows if r["kind"] == "model.usage"]
+    assert [u["timing"] for u in usage] == [
+        "on_time",
+        "on_time" if order == "result_first" else "late",
+    ]
+    assert CHANGE["reason"] not in str(rows) and "fictional private answer" not in str(rows)
+    if order == "result_first":
+        assert not late
+    else:
+        [audit] = late
+        assert set(audit["content"]) == {"finish", "usage"}
+        agent.clock.advance(24 * 60 * 60 - 1)
+        agent.ledger.expire_content(1)
+        rows = agent.ledger.rows("audit")
+        assert [r for r in rows if r["kind"] == "model.late_result"] == [audit]
+        agent.clock.advance(1)
+        agent.ledger.expire_content(1)
+        rows = agent.ledger.rows("audit")
+        assert [r for r in rows if r["kind"] == "model.late_result"] == [{**audit, "content": None}]
+        assert [r for r in rows if r["kind"] == "model.usage"] == usage
 
 
 async def test_cancelled_model_result_never_audits_adjustment_payload(dialogue):

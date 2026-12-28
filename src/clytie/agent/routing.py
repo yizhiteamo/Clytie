@@ -276,6 +276,9 @@ class Routing:
             first = turn is None
             call.backend, call.plugin, call.index = key, pid, i
             turn = await attempt()
+            if call.recheck:
+                # 宿主收到结果后仍可能在排队。切换或认定成功前复核业务资格。
+                await call.recheck()
             if turn.finish == "cancelled" or token.cancelled:
                 return turn
             if (

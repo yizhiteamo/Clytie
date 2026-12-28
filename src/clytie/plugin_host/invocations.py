@@ -26,12 +26,21 @@ class DispatchExpired(Exception):
 
 
 @contextmanager
-def dispatch_limit(cancel, deadline, recheck=None):
-    binding = _dispatch_limit.set((cancel, deadline, recheck) if deadline else None)
+def dispatch_limit(cancel, deadline, recheck=None, accept=None):
+    binding = _dispatch_limit.set((cancel, deadline, recheck, accept) if deadline else None)
     try:
         yield
     finally:
         _dispatch_limit.reset(binding)
+
+
+def accept_model_result(cancel, result):
+    """只接收当前调用的真实返回，不接收宿主因异常生成的错误。"""
+    limit = _dispatch_limit.get()
+    if limit:
+        expected, _, _, accept = limit
+        if cancel is expected and accept:
+            accept(result)
 
 
 @dataclass
@@ -199,7 +208,7 @@ async def dispatch(
     if (point, method) in {("tool", "execute"), ("model", "generate")}:
         limit = _dispatch_limit.get()
         if limit and args[-1] is limit[0]:
-            cancel, deadline, recheck = limit
+            cancel, deadline, recheck, _ = limit
             if host.clock.now() < deadline and recheck:
                 await recheck()
             cancel.raise_if_cancelled()

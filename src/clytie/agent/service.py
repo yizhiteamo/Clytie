@@ -28,7 +28,12 @@ from clytie.kernel.ledger import EXEC_TERMINAL, cancellation_reason
 from clytie.kernel.service import record_scope
 from clytie.kernel.task_card import render_task_card
 from clytie.memory.context import MEMORY_TOOLS
-from clytie.plugin_host.invocations import DispatchExpired, Frame, dispatch_limit
+from clytie.plugin_host.invocations import (
+    DispatchExpired,
+    Frame,
+    accept_model_result,
+    dispatch_limit,
+)
 from clytie.plugin_host.isolated import IsolatedTool, ToolFailure
 from clytie.plugin_host.material_images import HostedToolResult
 from clytie.plugin_host.memory import bind_scene
@@ -47,6 +52,7 @@ from clytie.sdk.types import (
     Denial,
     Invocation,
     ModelRequest,
+    ModelTurn,
     ReplyDraft,
     TextPart,
     ToolResult,
@@ -392,6 +398,15 @@ class Capability:
         return result
 
 
+@dataclass(frozen=True)
+class _ModelReturn:
+    turn: ModelTurn
+    plugin: str
+    fields: dict
+    duration_ms: int
+    timing: str
+
+
 class Agent:
     def __init__(
         self,
@@ -592,7 +607,10 @@ class Agent:
                 if key == "model" and self.model_registration is None:
                     if target.recheck:
                         await target.recheck()
-                    return await getattr(self.model, method)(*args)
+                    result = await getattr(self.model, method)(*args)
+                    if target.recheck and isinstance(result, ModelTurn):
+                        accept_model_result(args[-1], result)
+                    return result
                 return await self.host.invoke(
                     self.cid,
                     plugin_id,
@@ -1865,7 +1883,7 @@ class Agent:
         child = token.child()
         duration_ms = None
         expired_before_dispatch = False
-        task_reply_on_time = False
+        received = None
 
         async def recheck():
             child.raise_if_cancelled()
@@ -1882,15 +1900,28 @@ class Agent:
             route.recheck = recheck
 
         async def call():
-            nonlocal duration_ms, expired_before_dispatch, task_reply_on_time
+            nonlocal duration_ms, expired_before_dispatch
             # 登记后到协程真正运行之间仍会让出事件循环。未派发时不记录模型用量。
             if task_reply and self.clock.now() >= limit:
                 expired_before_dispatch = True
                 raise asyncio.CancelledError
             started = self.clock.monotonic()
+
+            def accept(turn):
+                nonlocal received
+                # 只保留最后一次真实返回。读取发布与确定归属之间不让出执行权。
+                late = published() or child.cancelled or self.clock.now() >= limit
+                received = _ModelReturn(
+                    turn,
+                    route.plugin,
+                    route.fields(),
+                    round((self.clock.monotonic() - started) * 1000),
+                    "late" if late else "on_time",
+                )
+
             result = None
             try:
-                with dispatch_limit(child, limit if task_reply else None, route.recheck):
+                with dispatch_limit(child, limit if task_reply else None, route.recheck, accept):
                     result = await self.model_call(
                         "generate",
                         request,
@@ -1899,15 +1930,15 @@ class Agent:
                         scene=conversation.scene,
                         conversation_id=conversation.conversation_id,
                     )
-                # 用量按拿到结果的时刻归类。等待方恢复时仍须重新检查能否交付。
-                if task_reply:
-                    task_reply_on_time = not child.cancelled and self.clock.now() < limit
                 return result
             except DispatchExpired:
                 expired_before_dispatch = True
                 raise asyncio.CancelledError from None
             finally:
                 duration_ms = round((self.clock.monotonic() - started) * 1000)
+                if received:
+                    result = received.turn
+                    duration_ms = received.duration_ms
                 if snapshot is not None and not isinstance(conversation, FeedScene):
                     self.prefix_trace.record(
                         request,
@@ -1915,7 +1946,7 @@ class Agent:
                         snapshot,
                         result,
                         retry["attempt"] if retry else 0,
-                        route.backend,
+                        received.fields["backend"] if received else route.backend,
                     )
 
         task = asyncio.create_task(call())
@@ -1952,14 +1983,16 @@ class Agent:
 
         def audit_usage(result, timing):
             nonlocal usage_recorded
-            if usage_recorded:
+            if usage_recorded or (task_reply and not received):
                 return
+            if received:
+                result, timing = received.turn, received.timing
             self.ledger.audit(
                 "model.usage",
                 trace_id=trace,
                 purpose=purpose,
-                plugin=route.plugin,
-                **route.fields(),
+                plugin=received.plugin if received else route.plugin,
+                **(received.fields if received else route.fields()),
                 input_tokens=result.usage.input_tokens,
                 output_tokens=result.usage.output_tokens,
                 duration_ms=duration_ms,
@@ -1979,11 +2012,16 @@ class Agent:
             try:
                 result = await asyncio.shield(task) if task_reply else await task
             except (Exception, asyncio.CancelledError):
-                return
+                if not received or not task.done():
+                    return
+            if task_reply:
+                if not received:
+                    return
+                result = received.turn
 
             def audit_late_model_result():
                 with self.ledger.transaction():
-                    if task_reply_on_time:
+                    if received and received.timing == "on_time":
                         audit_usage(result, "on_time")
                         return
                     audit_usage(result, "late")
@@ -2012,8 +2050,7 @@ class Agent:
                 {task, timer, cancelled, *interrupts}, return_when=asyncio.FIRST_COMPLETED
             )
             if expired_before_dispatch or (task_reply and self.clock.now() >= limit):
-                # 已返回的结果交给收尾协程记账。尚未派发则没有用量。
-                result_observed = expired_before_dispatch
+                # 后备未派发时，前面已经返回的结果仍交给收尾协程。
                 stop = None
                 if not task.done():
                     # 停止执行不等存储。父令牌仍由持久化的首因裁决。
@@ -2075,8 +2112,9 @@ class Agent:
                 token.cancel(await finalization.persist(self.ledger.expire_task, trace))
                 token.raise_if_cancelled()
             if token.cancelled:
-                finalization.track(self.track(late()))
-                watched = True
+                if not task_reply:
+                    finalization.track(self.track(late()))
+                    watched = True
                 raise asyncio.CancelledError
             return result
         finally:

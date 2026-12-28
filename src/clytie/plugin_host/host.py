@@ -1290,6 +1290,10 @@ class PluginHost(MigrationMixin):
                     else:
                         result = await result
                 result = validate_result(point, method, result)
+                if point == "model" and method == "generate":
+                    from .invocations import accept_model_result
+
+                    accept_model_result(args[-1], result)
                 if point == "tool" and method == "execute":
                     if registration.declaration.get("light") and result.assets:
                         raise ValueError("light tools cannot return assets")
