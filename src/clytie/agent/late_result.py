@@ -51,7 +51,7 @@ def _check_paths(schema, value, *, alternate=False):
     declaration_only = alternate or value is _INACTIVE
     for key, child in schema.items():
         if key in ("oneOf", "anyOf", "allOf"):
-            _check_branches(key, child, value)
+            _check_branches(key, child, _INACTIVE if declaration_only else value)
         elif key == "properties" and isinstance(value, dict):
             if not isinstance(child, dict):
                 raise ValueError

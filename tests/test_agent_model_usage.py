@@ -440,6 +440,16 @@ def test_late_union_checks_all_sensitive_paths():
     opaque = {"patternProperties": {"^note": marked}}
     assert project({"oneOf": [left, {"type": "array", "items": opaque}]}) == {}
 
+    items_first = {"type": "array", "items": {"allOf": [left]}}
+    combination_first = {"type": "array", "allOf": [{"items": left}]}
+    expected = {**args, "left": "[redacted]"}
+    assert project({"oneOf": [left, items_first]}) == expected
+    assert project({"oneOf": [left, combination_first]}) == expected
+    invalid = {"x-clytie-sensitive": "true"}
+    for item in (opaque, invalid, {"$ref": "#/$defs/x"}):
+        nested = {"type": "array", "allOf": [{"items": item}]}
+        assert project({"anyOf": [left, nested]}) == {}
+
 
 @pytest.mark.parametrize(
     "schema",
