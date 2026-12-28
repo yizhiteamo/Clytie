@@ -260,6 +260,10 @@ class ReplyContext:
         return rendered
 
 
+def _has_adjustment(turns):
+    return any(call.tool == self_config.ADJUST.name for turn in turns for call in turn.tool_calls)
+
+
 def invalid_argument_location(schema, error):
     """定位嵌套列表项，只使用清单声明的字段名和序号，不回显参数。"""
     path = ""
@@ -1649,6 +1653,7 @@ class Agent:
         token,
         *,
         rewrite=False,
+        prior_adjustment=False,
         hide_private=False,
         snapshot=None,
     ):
@@ -1667,6 +1672,7 @@ class Agent:
                     token,
                     finalization,
                     rewrite=rewrite,
+                    prior_adjustment=prior_adjustment,
                     snapshot=snapshot,
                     hide_private=hide_private,
                 )
@@ -1685,6 +1691,7 @@ class Agent:
         finalization,
         *,
         rewrite=False,
+        prior_adjustment=False,
         share_lead=False,
         snapshot=None,
         hide_private=False,
@@ -1792,6 +1799,7 @@ class Agent:
                 record_model_call,
                 snapshot,
                 route,
+                prior_adjustment=prior_adjustment,
             )
 
         retry = None
@@ -1843,6 +1851,8 @@ class Agent:
         record_model_call,
         snapshot,
         route,
+        *,
+        prior_adjustment,
     ):
         trace, messages, limit = request.trace_id, request.messages, request.budget.deadline
         share_lead = purpose == "feed_share_lead"
@@ -1926,11 +1936,7 @@ class Agent:
                     if not prepared and not share_lead:
                         # The tool arguments or a follow-up reply may contain the
                         # private reason. Do not store either in a late-result audit.
-                        adjusted = any(
-                            call.tool == self_config.ADJUST.name
-                            for turn in (*messages, result)
-                            for call in turn.tool_calls
-                        )
+                        adjusted = prior_adjustment or _has_adjustment((*messages, result))
                         self.ledger.audit(
                             "model.late_result",
                             trace_id=trace,
@@ -3200,8 +3206,16 @@ class Agent:
                 context.append(message("user", text_parts(draft.parts)))
         if context is not None:
             try:
+                # A style rewrite keeps the draft but drops this record's tool history.
                 turn = await self.generate(
-                    trace, context, [], conversation, token, rewrite=True, snapshot=rewrite_snapshot
+                    trace,
+                    context,
+                    [],
+                    conversation,
+                    token,
+                    rewrite=True,
+                    snapshot=rewrite_snapshot,
+                    prior_adjustment=snapshot is not None and _has_adjustment(snapshot.messages),
                 )
                 if rewrite_snapshot and rewrite_snapshot.images.refused:
                     refused = True

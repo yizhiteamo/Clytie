@@ -311,3 +311,38 @@ async def test_cancelled_model_result_never_audits_adjustment_payload(dialogue):
     assert CHANGE["reason"] not in str(late)
     assert CHANGE["value"] not in str(late)
     assert not calls
+
+
+async def test_late_style_rewrite_protects_only_the_record_with_adjustment(dialogue):
+    agent, model, calls = dialogue
+    reason = CHANGE["reason"]
+    result = ModelTurn(finish="stop", text=f"改写 {reason}", usage={"input_tokens": 3})
+
+    async def rewrite(req, cancel):
+        assert reason in text_parts(req.messages[-1].parts)
+        assert not any(msg.tool_calls for msg in req.messages)
+        agent.kernel.tokens[req.trace_id].cancel("test")
+        return result
+
+    # Identical text in the next record of the same conversation is ordinary content.
+    model.turns.append(tool(NAME, **CHANGE))
+    for adjusted in (True, False):
+        model.turns.extend([{"finish": "stop", "text": f"工具调用 {reason}"}, rewrite])
+        trace = await reply(agent)
+        await asyncio.gather(*tuple(agent.kernel.delivery.background))
+        assert agent.ledger.get("record", trace)["exec_status"] == "cancelled"
+        audits = [r for r in agent.ledger.rows("audit") if r.get("trace_id") == trace]
+        [late] = [r for r in audits if r["kind"] == "model.late_result"]
+        assert late["content"] == result.model_dump(
+            mode="json", include={"finish", "usage"} if adjusted else None
+        )
+        usage = [r for r in audits if r["kind"] == "model.usage"]
+        assert [(r["purpose"], r["timing"]) for r in usage] == [
+            *([("reply", "on_time")] * (2 if adjusted else 1)),
+            ("rewrite", "late"),
+        ]
+        assert usage[-1]["input_tokens"] == 3
+        if adjusted:
+            assert (CHANGE, True, True) in calls
+            assert reason not in str(audits)
+    assert reason not in str(agent.log.entries)
