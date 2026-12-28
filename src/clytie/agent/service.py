@@ -755,7 +755,8 @@ class Agent:
     def core_tools(self, *, dialogue=True):
         limit = self.config.get("vision", {}).get("max_images", 30)
         specs = [*MEMORY_TOOLS, CANCEL_TASK, RECALL, VIEW, view_tool(limit)]
-        if dialogue and self.config.get("web_image_sharing", {}).get("sources"):
+        # Keep the definition across task promotion. _round_context checks access each round.
+        if self.config.get("web_image_sharing", {}).get("sources"):
             specs.append(web.SHARE)
         if boundary := self.boundary_tool():
             specs.append(boundary)
