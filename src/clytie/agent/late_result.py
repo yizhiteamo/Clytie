@@ -12,6 +12,7 @@ from .video import WATCH, watch_audit_schema
 
 _MARK = "x-clytie-sensitive"
 _REFS = {"$ref", "$dynamicRef", "$recursiveRef"}
+_INACTIVE = object()
 
 
 def _has_marker_or_ref(node):
@@ -26,18 +27,31 @@ def _has_marker_or_ref(node):
     )
 
 
-def _check_paths(schema, value):
+def _check_branches(keyword, branches, value):
+    if not isinstance(branches, list):
+        raise ValueError
+    # Only an explicit object/array alternative can explain a shape mismatch.
+    # Check its declaration for opaque paths too. redact still sees every branch.
+    other = None
+    if keyword != "allOf" and isinstance(value, (dict, list)):
+        shape = "object" if isinstance(value, dict) else "array"
+        if any(isinstance(b, dict) and b.get("type") == shape for b in branches):
+            other = "array" if shape == "object" else "object"
+    for branch in branches:
+        alternate = other is not None and isinstance(branch, dict) and branch.get("type") == other
+        _check_paths(branch, value, alternate=alternate)
+
+
+def _check_paths(schema, value, *, alternate=False):
     """Reject markers that the ledger's redact cannot reach on this JSON shape."""
     if isinstance(schema, bool):
         return
     if not isinstance(schema, dict) or type(schema.get(_MARK, False)) is not bool:
         raise ValueError
+    declaration_only = alternate or value is _INACTIVE
     for key, child in schema.items():
         if key in ("oneOf", "anyOf", "allOf"):
-            if not isinstance(child, list):
-                raise ValueError
-            for branch in child:
-                _check_paths(branch, value)
+            _check_branches(key, child, value)
         elif key == "properties" and isinstance(value, dict):
             if not isinstance(child, dict):
                 raise ValueError
@@ -46,6 +60,11 @@ def _check_paths(schema, value):
         elif key == "items" and isinstance(value, list):
             for item in value:
                 _check_paths(child, item)
+        elif declaration_only and key == "properties" and isinstance(child, dict):
+            for sub in child.values():
+                _check_paths(sub, _INACTIVE)
+        elif declaration_only and key == "items":
+            _check_paths(child, _INACTIVE)
         elif key in _REFS or _has_marker_or_ref(child):
             raise ValueError
 

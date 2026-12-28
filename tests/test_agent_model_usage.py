@@ -10,6 +10,7 @@ from clytie.agent.late_result import ReplyCall
 from clytie.agent.video import WATCH
 from clytie.config import thaw
 from clytie.kernel.delivery import OwnedFinalization
+from clytie.kernel.projection import redact
 from clytie.memory.scheduler import RecollectionModel
 from clytie.sdk import CancelToken
 from clytie.sdk.testing.samples import sample_request
@@ -378,6 +379,66 @@ def test_late_redaction_keeps_sibling_fields_and_other_tools():
     }
     assert second == before["tool_calls"][1]
     assert result.model_dump(mode="json") == before
+
+
+@pytest.mark.parametrize("keyword", ["oneOf", "anyOf"])
+@pytest.mark.parametrize("array", [False, True], ids=["object", "array"])
+def test_late_union_keeps_the_normal_projection(keyword, array):
+    marked = {"x-clytie-sensitive": True}
+    obj = {"type": "object", "properties": {"note": marked}}
+    detail = {keyword: [obj, {"type": "array", "items": obj}]}
+    schema = {"properties": {"detail": detail}}
+    row = {"note": "fictional-private", "count": 3}
+    args = {"detail": [row] if array else row, "text": "keep", "images": [1]}
+    route = ReplyCall(sent_tools=(spec("picture", schema), spec("public", {})))
+    result = ModelTurn(
+        finish="tool_calls",
+        usage={"output_tokens": 3},
+        tool_calls=[
+            dict(call_id="a", tool="picture", arguments=args),
+            dict(call_id="b", tool="public", arguments={"note": "visible"}),
+        ],
+    )
+    before = result.model_dump(mode="json")
+    content = route.late_content([], result)
+    saved = content["tool_calls"][0]["arguments"]
+    assert saved == redact(args, schema)
+    clean = {"note": "[redacted]", "count": 3}
+    assert saved == {**args, "detail": [clean] if array else clean}
+    assert "fictional-private" not in json.dumps(content)
+    assert content["tool_calls"][1] == before["tool_calls"][1]
+    assert content["usage"] == before["usage"]
+    assert result.model_dump(mode="json") == before
+
+
+def test_late_union_checks_all_sensitive_paths():
+    marked = {"x-clytie-sensitive": True}
+    left = {"type": "object", "properties": {"left": marked}}
+    right = {"type": "object", "properties": {"right": marked}}
+    array = {"type": "array", "items": left}
+    args = {"left": "fictional-left", "right": "fictional-right", "count": 2}
+    result = ModelTurn(
+        finish="tool_calls",
+        usage={},
+        tool_calls=[dict(call_id="a", tool="echo", arguments=args)],
+    )
+
+    def project(schema):
+        route = ReplyCall(sent_tools=(spec("echo", schema),))
+        return route.late_content([], result)["tool_calls"][0]["arguments"]
+
+    assert project({"anyOf": [left, array, right]}) == {
+        "left": "[redacted]",
+        "right": "[redacted]",
+        "count": 2,
+    }
+    assert project({"allOf": [left, array]}) == {}
+    assert project({"oneOf": [array]}) == {}
+    wrong = {"type": "object", "properties": {"left": array}}
+    assert project({"anyOf": [wrong, array]}) == {}
+    assert project({"anyOf": [left, {"type": "array", "items": {"$ref": "#/$defs/x"}}]}) == {}
+    opaque = {"patternProperties": {"^note": marked}}
+    assert project({"oneOf": [left, {"type": "array", "items": opaque}]}) == {}
 
 
 @pytest.mark.parametrize(
