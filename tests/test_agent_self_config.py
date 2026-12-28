@@ -5,9 +5,10 @@ import json
 
 import pytest
 
+from clytie.agent.late_result import ReplyCall
 from clytie.agent.policy import text_parts
 from clytie.sdk import CancelToken
-from clytie.sdk.types import ModelTurn
+from clytie.sdk.types import ChatMessage, ModelTurn
 
 from .manifest_reuse import reuse_repository_manifests  # noqa: F401
 from .test_agent import event, finish, make_agent
@@ -308,6 +309,16 @@ async def test_cancelled_model_result_never_audits_adjustment_payload(dialogue):
         await direct(agent, token)
     await asyncio.gather(*tuple(agent.kernel.delivery.background))
     [late] = [r for r in agent.ledger.rows("audit") if r["kind"] == "model.late_result"]
+    assert set(late["content"]) == {"finish", "usage"}
     assert CHANGE["reason"] not in str(late)
     assert CHANGE["value"] not in str(late)
     assert not calls
+
+
+def test_late_reply_after_adjustment_hides_follow_up_text():
+    history = ChatMessage(role="assistant", tool_calls=tool(NAME, **CHANGE)["tool_calls"])
+    turn = ModelTurn(finish="stop", text=CHANGE["reason"], usage={"input_tokens": 3})
+    assert ReplyCall().late_content([history], turn) == {
+        "finish": "stop",
+        "usage": turn.usage.model_dump(mode="json"),
+    }

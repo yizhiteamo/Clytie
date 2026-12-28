@@ -75,6 +75,7 @@ from .image_context import (
 )
 from .image_inputs import InvalidImageInput, resolve_image_inputs
 from .judgment import AttentionJudgments
+from .late_result import ReplyCall
 from .materials import NOTICE, RECALL, Materials, recall_material, source_host
 from .model_outage import ModelOutage, ModelUnreachable
 from .model_session import ChatSessions
@@ -571,6 +572,16 @@ class Agent:
                     request.model_copy(update={"tools": tools, "callable_tools": allowed}),
                     *args[1:],
                 )
+
+        if method == "generate" and isinstance(target, ReplyCall):
+            target.sent_tools = args[0].tools
+            # Image tools also validate and audit against the original, frozen
+            # manifest. Never look up a reloaded declaration after generation.
+            target.image_schemas = {
+                name: declaration["parameters"]
+                for name, (_, declaration) in self.declarations().items()
+                if declaration.get("image_input")
+            }
 
         selected = (
             [p.asset for m in args[0].messages for p in m.parts if p.type == "image" and p.asset]
@@ -1797,7 +1808,8 @@ class Agent:
         retry = None
         ordinal = 0
         while True:
-            route = Call(
+            route = ReplyCall(
+                execution_tools=tuple(specs),
                 plugin=self.config["model"]["plugin"],
                 start=cursor.index,
                 retry_delay=next(delays, None),
@@ -1920,24 +1932,13 @@ class Agent:
             except (Exception, asyncio.CancelledError):
                 return
 
+            content = None if prepared or share_lead else route.late_content(messages, result)
+
             def audit_late_model_result():
                 with self.ledger.transaction():
                     audit_usage(result, "late")
-                    if not prepared and not share_lead:
-                        # The tool arguments or a follow-up reply may contain the
-                        # private reason. Do not store either in a late-result audit.
-                        adjusted = any(
-                            call.tool == self_config.ADJUST.name
-                            for turn in (*messages, result)
-                            for call in turn.tool_calls
-                        )
-                        self.ledger.audit(
-                            "model.late_result",
-                            trace_id=trace,
-                            content=result.model_dump(
-                                mode="json", include={"finish", "usage"} if adjusted else None
-                            ),
-                        )
+                    if content is not None:
+                        self.ledger.audit("model.late_result", trace_id=trace, content=content)
 
             await finalization.persist(audit_late_model_result)
 
