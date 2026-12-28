@@ -1861,9 +1861,10 @@ class Agent:
         child = token.child()
         duration_ms = None
         expired_before_dispatch = False
+        task_reply_on_time = False
 
         async def call():
-            nonlocal duration_ms, expired_before_dispatch
+            nonlocal duration_ms, expired_before_dispatch, task_reply_on_time
             # 登记后到协程真正运行之间仍会让出事件循环。未派发时不记录模型用量。
             if task_reply and self.clock.now() >= limit:
                 expired_before_dispatch = True
@@ -1880,6 +1881,9 @@ class Agent:
                         scene=conversation.scene,
                         conversation_id=conversation.conversation_id,
                     )
+                # 用量按拿到结果的时刻归类。等待方恢复时仍须重新检查能否交付。
+                if task_reply:
+                    task_reply_on_time = not child.cancelled and self.clock.now() < limit
                 return result
             except DispatchExpired:
                 expired_before_dispatch = True
@@ -1943,6 +1947,9 @@ class Agent:
 
             def audit_late_model_result():
                 with self.ledger.transaction():
+                    if task_reply_on_time:
+                        audit_usage(result, "on_time")
+                        return
                     audit_usage(result, "late")
                     if not prepared and not share_lead:
                         # The tool arguments or a follow-up reply may contain the
@@ -1969,7 +1976,7 @@ class Agent:
                 {task, timer, cancelled, *interrupts}, return_when=asyncio.FIRST_COMPLETED
             )
             if expired_before_dispatch or (task_reply and self.clock.now() >= limit):
-                # 同刻就绪的真实结果由 late 审计。尚未派发则没有用量。
+                # 已返回的结果交给收尾协程记账。尚未派发则没有用量。
                 result_observed = expired_before_dispatch
                 token.cancel(await finalization.persist(self.ledger.expire_task, trace))
                 if task in done:

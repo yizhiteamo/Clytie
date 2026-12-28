@@ -243,7 +243,7 @@ async def test_model_registration_uses_committed_task_cancel(tmp_path, monkeypat
     await finish(agent)
 
 
-@pytest.mark.parametrize("boundary", ["result", "seal"])
+@pytest.mark.parametrize("boundary", ["result", "done", "seal"])
 async def test_task_reply_deadline_keeps_actual_usage_without_new_intents(
     tmp_path, monkeypatch, boundary
 ):
@@ -260,6 +260,9 @@ async def test_task_reply_deadline_keeps_actual_usage_without_new_intents(
             parents.append(agent.kernel.tokens[req.trace_id])
             if boundary == "result":
                 agent.clock.advance(36)
+            elif boundary == "done":
+                # 模型调用已返回，等待结果的协程尚未恢复。
+                asyncio.current_task().add_done_callback(lambda _: agent.clock.advance(36))
         return result
 
     def register(trace, status, intents=(), error=None):
@@ -280,6 +283,8 @@ async def test_task_reply_deadline_keeps_actual_usage_without_new_intents(
         "on_time",
         "late" if boundary == "result" else "on_time",
     ]
+    late = [r for r in agent.ledger.rows("audit") if r["kind"] == "model.late_result"]
+    assert len(late) == (1 if boundary == "result" else 0)
     await finish(agent)
 
 
