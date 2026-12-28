@@ -21,6 +21,7 @@ from .store import _regular
 # The registry, content-addressed objects and backup index never see these IDs.
 _NAME = re.compile("[0-9a-f]{64}")
 _active = ContextVar("web_reply", default=None)
+write_owner = ContextVar("web_cache_write_owner", default=None)
 
 
 def encode(ref):
@@ -117,7 +118,12 @@ class WebCache:
             return raw
 
     async def put(self, raw, mime, origin, *, source=None):
-        return await asyncio.to_thread(self._put, raw, mime, origin, source)
+        writing = asyncio.to_thread(self._put, raw, mime, origin, source)
+        owner = write_owner.get()
+        if owner is None:
+            return await writing
+        # 强停插件只能取消等待。写线程退出并释放文件和锁后，才归还原调用的凭证。
+        return await asyncio.shield(owner.track(asyncio.create_task(writing)))
 
     def _put(self, raw, mime, origin, source):
         with self.io:

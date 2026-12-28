@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import os
+import threading
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from types import SimpleNamespace
@@ -341,6 +343,74 @@ async def test_task_dispatch_budget_survives_host_queue(tmp_path, monkeypatch, p
             assert all(i["status_reaction"] for i in await run_sync(ledger, ledger.intents, trace))
 
 
+def search_then_read(rt):
+    search = tool_round("find_web_images", {"query": "fictional"})
+    read = tool_round("read_url", {"url": BASE + "0"})
+    read["tool_calls"][0]["call_id"] = "second-page"
+    return script(rt, search, read, reply("ready"))
+
+
+async def test_cache_write_holds_original_finalizer_after_tool_grace(tmp_path, monkeypatch):
+    async def request(method, url, **options):
+        if method == "POST":
+            return citations(published_at="2026-01-01")
+        return page(image_bytes(), "image/png")
+
+    async with web_runtime(
+        tmp_path,
+        monkeypatch,
+        SimpleNamespace(request=request),
+        isolated=False,
+        deadline=60,
+        max_images=1,
+    ) as rt:
+        cache = rt.host.asset_store.web_cache
+        writing = threading.local()
+        blocked, release = threading.Event(), threading.Event()
+        put, fsync = cache._put, os.fsync
+        handles = []
+        children = []
+
+        def write(*args):
+            writing.active = True
+            try:
+                return put(*args)
+            finally:
+                writing.active = False
+
+        def pause(fd):
+            if getattr(writing, "active", False):
+                children.append(current_frame(rt.cid, "web-tools").call.cancel)
+                handles.append(fd)
+                blocked.set()
+                assert release.wait(30)
+            return fsync(fd)
+
+        monkeypatch.setattr(cache, "_put", write)
+        monkeypatch.setattr(os, "fsync", pause)
+        model = search_then_read(rt)
+        kernel = rt.kernel
+        trace = await rt.agent.receive(inbound(rt))
+        try:
+            await wait_for(blocked.is_set)
+            owner = kernel.finalizations[trace]
+            await rt.clock.advance_and_drain(35)
+            await wait_for(lambda: children[0].cancelled)
+            assert children[0].reason == "deadline"
+            await rt.clock.advance_and_drain(5)
+            await delivered(rt, trace, "ready")
+            await wait_for(lambda: not owner.leases)
+            assert "超时" in tool_message(model.requests[-1])
+            assert cache.io.locked() and os.fstat(handles[0]).st_size > 0
+            assert not owner.released and owner.tasks
+            assert rt.storage_owner.status()["finalizers"] > 1
+        finally:
+            release.set()
+        await settled(rt)
+        assert owner.released and not cache.io.locked()
+        assert not list(cache.root.glob("*.pending"))
+
+
 @pytest.mark.parametrize("total", [60, 36])
 async def test_read_timeout_after_search_resumes_only_with_task_time_left(
     tmp_path, monkeypatch, total
@@ -377,10 +447,7 @@ async def test_read_timeout_after_search_resumes_only_with_task_time_left(
 
         child = None
         monkeypatch.setattr(cache, "put", pause)
-        search = tool_round("find_web_images", {"query": "fictional"})
-        read = tool_round("read_url", {"url": BASE + "0"})
-        read["tool_calls"][0]["call_id"] = "second-page"
-        model = script(rt, search, read, reply("ready"))
+        model = search_then_read(rt)
         trace = await rt.agent.receive(inbound(rt))
         try:
             await wait_for(lambda: reading.is_set() or trace not in kernel.queued)

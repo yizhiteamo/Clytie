@@ -7,6 +7,7 @@ from contextvars import ContextVar
 from datetime import datetime, timedelta
 from uuid import uuid4
 
+from clytie.assets.web_cache import write_owner
 from clytie.backup.coordination import run_sync
 from clytie.plugin_host.invocations import DispatchExpired, dispatch_limit
 from clytie.plugin_host.isolated import ToolCallScope, ToolFailure
@@ -528,6 +529,7 @@ class Kernel:
                     )
             remaining = (deadline_at - self.clock.now()).total_seconds()
             binding = tool_deadline.set(self.clock.monotonic() + remaining)
+            owner = write_owner.set(finalization if followup and light and not scope else None)
             try:
                 if (scope or followup) and remaining <= 0:
                     # 同一截止由外层计时器裁决，不再派发执行。
@@ -547,6 +549,7 @@ class Kernel:
                 scope.worker_failed = True
                 return exc.result(call.call_id)
             finally:
+                write_owner.reset(owner)
                 tool_deadline.reset(binding)
             if light and result.assets:
                 return ToolResult(
