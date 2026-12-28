@@ -19,6 +19,7 @@ from .test_model_routing import (
     call,
     failure,
     install,
+    register_spare,
     reply,
     settings,
     write_yaml,
@@ -313,7 +314,7 @@ async def test_real_loop_cli_fallback(runtime, tmp_path, count):
         return response(json.dumps(dict(result=data)))
 
     ctx.subprocess.run = run
-    install(agent, backend)
+    await register_spare(agent, backend)
     assert (await reply(agent))["exec_status"] == "ok"
     assert len(inputs) == 2 and len(channel.sent) == 1
     assert "prior" in inputs[0] and "[tool first]" in inputs[0]
