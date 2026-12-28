@@ -28,7 +28,7 @@ from clytie.kernel.ledger import EXEC_TERMINAL
 from clytie.kernel.service import record_scope
 from clytie.kernel.task_card import render_task_card
 from clytie.memory.context import MEMORY_TOOLS
-from clytie.plugin_host.invocations import Frame
+from clytie.plugin_host.invocations import DispatchExpired, Frame, dispatch_limit
 from clytie.plugin_host.isolated import IsolatedTool, ToolFailure
 from clytie.plugin_host.material_images import HostedToolResult
 from clytie.plugin_host.memory import bind_scene
@@ -1867,15 +1867,19 @@ class Agent:
             started = self.clock.monotonic()
             result = None
             try:
-                result = await self.model_call(
-                    "generate",
-                    request,
-                    child,
-                    route=route,
-                    scene=conversation.scene,
-                    conversation_id=conversation.conversation_id,
-                )
+                with dispatch_limit(child, limit if task_reply else None):
+                    result = await self.model_call(
+                        "generate",
+                        request,
+                        child,
+                        route=route,
+                        scene=conversation.scene,
+                        conversation_id=conversation.conversation_id,
+                    )
                 return result
+            except DispatchExpired:
+                expired_before_dispatch = True
+                raise asyncio.CancelledError from None
             finally:
                 duration_ms = round((self.clock.monotonic() - started) * 1000)
                 if snapshot is not None and not isinstance(conversation, FeedScene):
@@ -2378,8 +2382,18 @@ class Agent:
                     )
                 )
                 next_links = set()
-                for call in turn.tool_calls:
+                for index, call in enumerate(turn.tool_calls):
                     token.raise_if_cancelled()
+                    if index:
+                        # 上一个工具可能刚把聊天转为委托，交回后也可能已经到期。
+                        row = await self.kernel.persist(trace, self.ledger.get, "record", trace)
+                        if row["deadline"] and self.clock.now() >= datetime.fromisoformat(
+                            row["deadline"]
+                        ):
+                            token.cancel(
+                                await self.kernel.persist(trace, self.ledger.expire_task, trace)
+                            )
+                        token.raise_if_cancelled()
                     if call.tool == web.SHARE.name:
                         result, images.selection = await web.choose(
                             self,

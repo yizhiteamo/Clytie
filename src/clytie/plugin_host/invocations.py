@@ -18,6 +18,22 @@ from .registry import requires_sdk_at_least
 _frame = ContextVar("plugin_invocation", default=(None, False, None))
 
 
+_dispatch_limit = ContextVar("dispatch_limit", default=None)
+
+
+class DispatchExpired(Exception):
+    """宿主排队耗尽了本次调用的预算，尚未进入插件。"""
+
+
+@contextmanager
+def dispatch_limit(cancel, deadline):
+    binding = _dispatch_limit.set((cancel, deadline) if deadline else None)
+    try:
+        yield
+    finally:
+        _dispatch_limit.reset(binding)
+
+
 @dataclass
 class ToolAssetWrites:
     cid: str
@@ -180,6 +196,10 @@ async def dispatch(
     image_frame,
     prepared_assets,
 ):
+    if (point, method) in {("tool", "execute"), ("model", "generate")}:
+        limit = _dispatch_limit.get()
+        if limit and args[-1] is limit[0] and host.clock.now() >= limit[1]:
+            raise DispatchExpired
     cid, pid = runtime.companion_id, runtime.manifest.id
     invoke = partial(host._invoke, runtime, registration, point)
     if point == "tool" and method in {"prepare", "execute"}:

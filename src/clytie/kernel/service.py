@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from uuid import uuid4
 
 from clytie.backup.coordination import run_sync
+from clytie.plugin_host.invocations import DispatchExpired, dispatch_limit
 from clytie.plugin_host.isolated import ToolCallScope, ToolFailure
 from clytie.plugin_host.material_images import HostedToolResult, tool_deadline
 from clytie.plugin_host.support import HostLog, finish_cleanup
@@ -320,8 +321,9 @@ class Kernel:
         recheck=None,
     ):
         r = await finalization.persist(self.ledger.get, "record", trace)
-        timed_light = light and timeout_s is not None and r["deadline"] is not None
-        if timed_light:
+        followup = r["deadline"] is not None
+        timed_light = followup and light and timeout_s is not None
+        if followup:
             state["task_deadline"] = datetime.fromisoformat(r["deadline"])
         origin = capability_origin(r)
         invocation = invocation.model_copy(
@@ -492,7 +494,7 @@ class Kernel:
             r = await finalization.persist(self.ledger.get, "record", trace)
             if first:
                 await self.reactions.request(trace, "running", finalization=finalization)
-        if timed_light and r["cancelled"]:
+        if followup and r["cancelled"]:
             token.cancel(cancellation_reason(r))
         if state["cancelled"] or token.cancelled:
             result = cancelled_result(token.reason or "cancelled")
@@ -527,13 +529,16 @@ class Kernel:
             remaining = (deadline_at - self.clock.now()).total_seconds()
             binding = tool_deadline.set(self.clock.monotonic() + remaining)
             try:
-                if (scope or timed_light) and remaining <= 0:
+                if (scope or followup) and remaining <= 0:
                     # 同一截止由外层计时器裁决，不再派发执行。
                     await child.wait()
                     return cancelled_result(child.reason)
-                result = await capability.execute(plan, invocation, child)
+                with dispatch_limit(child, deadline_at if followup else None):
+                    result = await capability.execute(plan, invocation, child)
                 if scope and child.cancelled and result.status == "cancelled":
                     return cancelled_result(child.reason)
+            except DispatchExpired:
+                return cancelled_result("deadline")
             except ToolFailure as exc:
                 if not scope:
                     raise
@@ -588,7 +593,7 @@ class Kernel:
                     await finalization.persist(self.ledger.finish_invocation, claim_id, result)
                 return timeout_result
             options = {}
-            if timed_light:
+            if followup:
                 options["deadline"] = deadline_at
                 options["audit_late"] = result is reply
             elif scope and scope.worker_failed:
@@ -631,14 +636,14 @@ class Kernel:
                 async def late():
                     try:
                         value = await task
-                        if timed_light and value is not reply:
+                        if followup and value is not reply:
                             return
                     except asyncio.CancelledError:
                         # Cancellation can interrupt handoff after the channel validated the reply.
                         if not scope or scope.decoded is None:
                             return
                         value = scope.decoded
-                        if timed_light and value.status == "cancelled":
+                        if followup and value.status == "cancelled":
                             return
                     except Exception:
                         return
@@ -663,9 +668,9 @@ class Kernel:
             )
             if task not in done:
                 expiring = (
-                    deadline in done and (scope is not None or timed_light) and not token.cancelled
+                    deadline in done and (scope is not None or followup) and not token.cancelled
                 )
-                if deadline in done and not scope and not timed_light:
+                if deadline in done and not scope and not followup:
                     token.cancel("deadline")
                 grace = asyncio.create_task(wait_grace(expiring))
                 try:

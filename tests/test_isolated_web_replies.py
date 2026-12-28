@@ -13,7 +13,7 @@ from clytie.agent.materials import NOTICE, RETAINED_NOTICE
 from clytie.agent.policy import text_parts
 from clytie.agent.service import Capability
 from clytie.backup.coordination import run_sync
-from clytie.plugin_host import PluginHost
+from clytie.plugin_host import PluginHost, invocations
 from clytie.plugin_host.invocations import current_frame
 from clytie.plugin_host.isolated import IsolatedPackage
 from clytie.plugin_host.material_images import tool_deadline
@@ -298,6 +298,47 @@ async def test_candidate_search_enforces_scope_and_uses_one_background_slot(
         assert MARKER not in str((model.requests, task, rt.host.log.entries))
         for table in ("invocation", "record", "audit", "intent", "attempt"):
             assert MARKER not in str(await run_sync(ledger, ledger.rows, table))
+
+
+@pytest.mark.parametrize("point", ["tool", "model"])
+async def test_task_dispatch_budget_survives_host_queue(tmp_path, monkeypatch, point):
+    requests = []
+
+    async def request(method, url, **options):
+        requests.append(method)
+        return citations(published_at="2026-01-01")
+
+    async with web_runtime(
+        tmp_path, monkeypatch, SimpleNamespace(request=request), isolated=False, deadline=36
+    ) as rt:
+        search = tool_round("find_web_images", {"query": "fictional"})
+        read = tool_round("read_url", {"url": BASE + "0"})
+        read["tool_calls"][0]["call_id"] = "second-page"
+        model = script(rt, search, *([read] if point == "tool" else []), reply("ready"))
+        dispatch = invocations.dispatch
+
+        async def queued(host, runtime, reg, kind, args, method, *rest):
+            if kind == point:
+                if method == "execute" and reg.key == "read_url":
+                    rt.clock.advance(35)
+                if method == "generate" and len(model.requests) == 1:
+                    rt.clock.advance(36)
+            return await dispatch(host, runtime, reg, kind, args, method, *rest)
+
+        monkeypatch.setattr(invocations, "dispatch", queued)
+        trace = await rt.agent.receive(inbound(rt))
+        await settled(rt)
+        ledger = rt.kernel.ledger
+        record = await run_sync(ledger, ledger.get, "record", trace)
+        assert requests == ["POST"]
+        if point == "tool":
+            await delivered(rt, trace, "ready")
+            assert "超时" in tool_message(model.requests[-1])
+            assert not record["cancelled"]
+        else:
+            assert record["model_calls"] == 2 and len(model.requests) == 1
+            assert record["exec_status"] == "cancelled"
+            assert all(i["status_reaction"] for i in await run_sync(ledger, ledger.intents, trace))
 
 
 @pytest.mark.parametrize("total", [60, 36])

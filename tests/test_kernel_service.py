@@ -303,6 +303,7 @@ async def accepted_task(kernel, total=10):
         (True, 3, 1, 2, 2, "local"),  # 成功返回和计时器在同一轮就绪。
         (True, 7, 1, 6, 6, "task"),  # 第 3 秒领取，两个截止都是第 10 秒。
         (True, None, 1, 2, 6, "ok"),
+        (True, None, 7, 0, None, "task"),
         (False, 2, 1, 2, 6, "ok"),
     ],
 )
