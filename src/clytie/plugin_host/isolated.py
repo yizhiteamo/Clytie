@@ -13,6 +13,7 @@ from clytie.sdk.immutable import thaw
 from clytie.sdk.types import Denial, Plan, ToolResult
 
 from .exchange import LIMIT, Exchange, frame
+from .isolated_images import ImageCall, ImageTool
 from .processes import ManagedProcess
 from .support import finish_cleanup, timed
 
@@ -120,12 +121,18 @@ class IsolatedTool:
 
 
 class IsolatedPackage:
-    def __init__(self, runtime, clock, log, check=None):
+    def __init__(self, runtime, clock, log, check=None, host=None):
+        self.host = host
+        self.image_tool = self.images = self.page_deadline = None
+        self.io_tasks = set()
+        self.inflight = {}
+        self.revoked = set()
         self.check = check
         self.exchange = None
         self.callbacks = set()
         self.http_tasks = set()
         self.serving = set()
+        self.packing = set()
         self.service_cancelled = False
         self.runtime, self.clock, self.log = runtime, clock, log
         self.run = uuid4().hex
@@ -172,6 +179,13 @@ class IsolatedPackage:
             or not self.check(ctx.config)
         ):
             raise ToolFailure()
+        if isinstance(self.check, ImageTool):
+            if self.check.name not in {tool["name"] for tool in tools}:
+                raise ToolFailure()
+            # 取页计时适用于关图配置，写图能力仍只给开图的工具。
+            payload["page_tool"] = self.check.name
+            if self.check.limit(ctx.config):
+                self.image_tool = payload["image_tool"] = self.check.name
         self.process, cancelled = await finish_cleanup(
             ManagedProcess.start_worker(
                 Path(__file__).with_name("tool_worker.py"),
@@ -230,8 +244,11 @@ class IsolatedPackage:
             await asyncio.gather(cleanup, return_exceptions=True)
         if self.callbacks:
             await asyncio.gather(*self.callbacks, return_exceptions=True)
-        if self.http_tasks:
-            await asyncio.gather(*self.http_tasks, return_exceptions=True)
+        # 完整结果已交宿主后，核验仍可能由解码派生首帧写入。先等派发结束再收齐 I/O。
+        if self.image_tool and self.runtime.calls:
+            await asyncio.gather(*self.runtime.calls, return_exceptions=True)
+        if self.http_tasks or self.io_tasks:
+            await asyncio.gather(*self.http_tasks, *self.io_tasks, return_exceptions=True)
         if self.exchange:
             try:
                 await self.exchange.close()
@@ -261,60 +278,142 @@ class IsolatedPackage:
 
     def track_http(self, operation):
         # 单页超时立即交回。后端实际结束前，原调用的凭证和包的停机责任仍在。
+        return self.track(operation, self.http_tasks)
+
+    def track_io(self, operation):
+        return self.track(operation, self.io_tasks)
+
+    def track(self, operation, tasks):
         task = asyncio.ensure_future(operation)
-        self.http_tasks.add(task)
-        task.add_done_callback(self.http_tasks.discard)
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
         scope = _current.get()
         if scope:
             scope.finalization.track(task)
         return task
 
+    async def _respond(self, index, message):
+        # write 在首次让出前提交整帧。drain 期间，对端已可继续下一跳。
+        self.inflight.pop(index, None)
+        self.outstanding -= 1
+        await self.process.write(message)
+
+    async def _expire_get(self, identity, index, task, deadline):
+        # 后端已有自己的超时。交换线程不能强停，到期先结算该次 GET。
+        try:
+            remaining = deadline - self.clock.monotonic()
+            if remaining > 0:
+                await self.clock.sleep(remaining)
+            if self.inflight.get(index) is task and task not in self.serving and not self.reaper:
+                await self._get_timeout(identity, index)
+        except (OSError, ValueError):
+            self._retire()
+
+    async def _get_timeout(self, identity, index):
+        if self.images and self.images.downloads[0].get == index:
+            self.images.revoke(index)
+        message = self.exchange.pack(
+            identity, "response", None, index, [self._stamp(), "timeout", None]
+        )
+        await self._respond(index, message)
+
+    async def _http(self, index, data, control, http_deadline):
+        images, ctx = self.images, self.runtime.ctx
+        method, url, raw = data
+        if self.page_deadline is not None and method != "GET":
+            raise RuntimeError
+        if images:
+            sampled_at, options, branch = control
+            if images.expired(branch):
+                raise TimeoutError
+        else:
+            sampled_at, options = control
+        # 已超时但还在清理的请求也计入包的并发上限。
+        if len(self.http_tasks) >= MAX_IN_FLIGHT:
+            raise OSError("fetch_failed")
+        request_body = raw.encode("latin1") if raw is not None else None
+        # 插件已扣除前几跳，只补扣本次回调到实际派发之间的时间。
+        timeout = options.get("timeout_s")
+        if type(timeout) in (int, float) and timeout > 0 and math.isfinite(timeout):
+            now = self.clock.monotonic()
+            if http_deadline is not None:
+                remaining = http_deadline - now
+            else:
+                remaining = timeout - max(0, now - sampled_at)
+            if remaining <= 0:
+                raise TimeoutError
+            options["timeout_s"] = remaining
+        result = await ctx.http.request(method, url, body=request_body, **options)
+        if images:
+            images.downloaded(branch, index)
+        return [result.status, dict(result.headers)], result.body
+
     async def _serve(self, identity, kind, envelope):
+        timer = http_deadline = None
         try:
             index, control, *_ = envelope
             exchange = self.exchange
-            data = await exchange.run(exchange.unpack, identity, kind, envelope)
+            current = asyncio.current_task()
+            images = self.images
+            if kind == "http" and self.inflight.get(index) is current:
+                if images:
+                    sampled, options, branch = control
+                    http_deadline = images.begin(branch, index, sampled, options.get("timeout_s"))
+                if self.page_deadline is not None and http_deadline is None:
+                    # 主页面各跳共用首次取页上限，沿用插件已经扣过的余量。
+                    sampled, options = control[:2]
+                    self.page_deadline = min(
+                        self.page_deadline, sampled + min(20, options["timeout_s"])
+                    )
+                    http_deadline = self.page_deadline
+                if http_deadline is not None:
+                    timer = asyncio.create_task(
+                        self._expire_get(identity, index, current, http_deadline)
+                    )
+            # 空载校时无需读盘，等待线程池可能让已解包的页面错过截止。
+            if (
+                kind == "clock"
+                and not exchange.closing
+                and envelope == [index, None, "inline", None]
+            ):
+                data = exchange.unpack(identity, kind, envelope)
+            else:
+                data = await exchange.run(exchange.unpack, identity, kind, envelope, kind == "put")
+            # 文件仍须按原身份核验并消费。撤销后同一编号可能已属于另一调用。
+            if current in self.packing and self.inflight.get(index) is not current:
+                return
+            if kind == "put":
+                self.packing.discard(current)
             ctx = self.runtime.ctx
             body = error = None
-            current = asyncio.current_task()
             self.serving.add(current)
             try:
-                if self.service_cancelled:
+                if index in self.revoked or self.service_cancelled:
                     raise asyncio.CancelledError
                 if kind == "clock":
                     if data is not None or control is not None:
                         raise RuntimeError
                     info = None
+                elif kind == "put":
+                    if not images:
+                        raise RuntimeError
+                    write = self.track_io(images.put(data, control, index))
+                    error, info = await asyncio.shield(write)
                 elif kind == "credential":
                     info, interrupted = await finish_cleanup(ctx.credentials.read(data))
                     if interrupted:
                         raise asyncio.CancelledError
                 else:
-                    # 已超时但还在清理的请求也计入包的并发上限。
-                    if len(self.http_tasks) >= MAX_IN_FLIGHT:
-                        raise OSError("fetch_failed")
-                    method, url, raw = data
-                    sampled_at, options = control
-                    request_body = raw.encode("latin1") if raw is not None else None
-                    # 插件已扣除前几跳，只补扣本次回调到实际派发之间的时间。
-                    timeout = options.get("timeout_s")
-                    if type(timeout) in (int, float) and timeout > 0 and math.isfinite(timeout):
-                        elapsed = max(0, self.clock.monotonic() - sampled_at)
-                        remaining = timeout - elapsed
-                        if remaining <= 0:
-                            raise TimeoutError
-                        options["timeout_s"] = remaining
-                    result = await ctx.http.request(method, url, body=request_body, **options)
-                    info, body = [result.status, dict(result.headers)], result.body
+                    info, body = await self._http(index, data, control, http_deadline)
             except asyncio.CancelledError:
                 if self.reaper is not None:
                     return
                 if identity != self.identity or self.pending.done():
                     raise ValueError
                 # 服务自行取消时只结束本次调用的同伴，不取消原令牌或旧请求的清理。
-                if not self.service_cancelled:
+                if index not in self.revoked and not self.service_cancelled:
                     self.service_cancelled = True
-                    for sibling in self.serving - {current}:
+                    for sibling in self.serving - {current, self.wake}:
                         sibling.cancel()
                 error, info = "cancelled", None
             except CredentialUnavailable as exc:
@@ -322,6 +421,8 @@ class IsolatedPackage:
             except TimeoutError:
                 error, info = "timeout", None
             except ValueError as exc:
+                if kind == "put":
+                    raise
                 error, info = "value", str(exc)
                 if "max_bytes" in info:
                     info = "max_bytes"
@@ -332,6 +433,8 @@ class IsolatedPackage:
                 }:
                     info = "fetch_failed"
             except OSError as exc:
+                if kind == "put":
+                    raise
                 error, info = "network", str(exc)
                 if info not in {
                     "dns_failed",
@@ -345,11 +448,20 @@ class IsolatedPackage:
                 self.serving.discard(current)
             if self.reaper is not None:
                 return
+            if http_deadline is not None:
+                if index in self.revoked:
+                    await self._respond(index, frame(identity, "withdrawn", [index]))
+                    return
+                if error == "cancelled":
+                    timer.cancel()
+                elif self.clock.monotonic() >= http_deadline:
+                    await self._get_timeout(identity, index)
+                    return
+            response_at = self._stamp()
             try:
-                if kind != "clock":
-                    control = [self._stamp(), error, info]
-                    message = await exchange.run(
-                        exchange.pack, identity, "response", body, index, control
+                if kind not in {"clock", "put"}:
+                    message = await exchange.prepare(
+                        identity, "response", body, index, [response_at, error, info]
                     )
             except ValueError:
                 if kind != "credential":
@@ -357,25 +469,72 @@ class IsolatedPackage:
                 message = exchange.pack(
                     identity, "response", None, index, [self._stamp(), "credential", "unreadable"]
                 )
+            if current in self.packing and self.inflight.get(index) is not current:
+                # 已确认撤销，甚至可能正在复用同一编号，不能再触碰当前调用。
+                await exchange.discard(message)
+                return
             if self.identity != identity or self.pending.done():
                 raise ValueError
-            if kind == "clock":
-                # 时钟应答没有正文。取样后直接写管道，避免线程池排队占用新页的预算。
-                message = exchange.pack(
-                    identity, "response", None, index, [self._stamp(), error, info]
-                )
-            # write 在首次让出前已把完整帧交给管道。drain 尚未返回时，
-            # 对端已能读到回复、发起下一跳或结束调用。
-            self.outstanding -= 1
-            await self.process.write(message)
+            if index in self.revoked:
+                if kind not in {"clock", "put"}:
+                    await exchange.discard(message)
+                message = frame(identity, "withdrawn", [index])
+            elif (
+                http_deadline is not None
+                and error != "cancelled"
+                and self.clock.monotonic() >= http_deadline
+            ):
+                # 打包返回时计时协程可能还没恢复。先结算编号，再回收未发送的文件。
+                try:
+                    await self._get_timeout(identity, index)
+                finally:
+                    await exchange.discard(message)
+                return
+            elif kind in {"clock", "put"}:
+                if kind == "put" and info and not error and images.expired(control[0]):
+                    images.revoke(index)
+                    info = None
+                stamp = self._stamp()
+                if (
+                    kind == "clock"
+                    and self.page_deadline is not None
+                    and error is None
+                    and stamp[1] >= self.page_deadline
+                ):
+                    if images:
+                        images.revoke(images.downloads[0].get)
+                    error = "timeout"
+                message = exchange.pack(identity, "response", None, index, [stamp, error, info])
+            await self._respond(index, message)
         except (Exception, asyncio.CancelledError):
             self._retire()
+            # 已撤销的回调可能晚于顶层返回才发现传输故障。
+            scope = _current.get()
+            if scope and asyncio.current_task() in self.packing:
+                scope.finalization.track(self.reaper)
+        finally:
+            if timer is not None:
+                timer.cancel()
 
-    async def _wake(self, identity, index, seconds):
+    async def _wake(self, identity, index, deadline):
         try:
-            await self.clock.sleep(seconds)
+            remaining = deadline - self.clock.monotonic()
+            if remaining > 0 and index not in self.revoked:
+                self.serving.add(asyncio.current_task())
+                try:
+                    await self.clock.sleep(remaining)
+                except asyncio.CancelledError:
+                    if index not in self.revoked:
+                        raise
+                finally:
+                    self.serving.discard(asyncio.current_task())
             if self.identity == identity and not self.pending.done():
-                await self.process.write(frame(identity, "wake", [index, self._stamp()]))
+                message = (
+                    frame(identity, "withdrawn", [index])
+                    if index in self.revoked
+                    else frame(identity, "wake", [index, self._stamp()])
+                )
+                await self._respond(index, message)
         except (OSError, ValueError):
             self._retire()
 
@@ -391,37 +550,75 @@ class IsolatedPackage:
                     or self.pending.done()
                 ):
                     break
-                if kind in {"credential", "http", "clock"}:
-                    index = value[0]
-                    if (
-                        not self.exchange
-                        or identity[2] != "execute"
-                        or type(index) is not int
-                        or index != self.sequence + 1
-                        or index > 64
-                        or self.outstanding >= MAX_IN_FLIGHT
-                    ):
+                if kind == "slot" and self.images:
+                    self.images.slot(value)
+                elif kind == "received" and self.images:
+                    branch, index = value
+                    if type(index) is not int or index in self.inflight:
                         break
-                    self.sequence = index
-                    self.outstanding += 1
-                    task = self.context.run(asyncio.create_task, self._serve(identity, kind, value))
-                    self.callbacks.add(task)
-                    task.add_done_callback(self.callbacks.discard)
-                elif kind == "sleep":
-                    index, seconds = value
+                    timely = self.images.received(branch, index)
+                    await self.process.write(
+                        frame(identity, "checked", [index, timely, self._stamp()])
+                    )
+                elif kind == "withdraw":
+                    if type(value) is not int or not 1 <= value <= self.sequence:
+                        break
+                    if value not in self.revoked:
+                        self.revoked.add(value)
+                        if self.images:
+                            self.images.revoke(value)
+                        task = self.inflight.get(value)
+                        if task in self.serving:
+                            task.cancel()
+                        elif task in self.packing:
+                            await self._respond(value, frame(identity, "withdrawn", [value]))
+                elif kind in {"credential", "http", "clock", "put", "sleep"}:
+                    index = value[0]
                     if (
                         type(index) is not int
                         or index != self.sequence + 1
                         or index > 64
-                        or type(seconds) not in (float, int)
-                        or not math.isfinite(seconds)
-                        or seconds <= 0
-                        or self.wake
-                        and not self.wake.done()
+                        or (kind != "sleep" and (not self.exchange or identity[2] != "execute"))
+                        or (kind == "put" and not self.images)
+                        or (
+                            kind != "sleep"
+                            and self.outstanding
+                            >= MAX_IN_FLIGHT + int(self.wake in self.inflight.values())
+                        )
                     ):
                         break
+                    if kind == "sleep":
+                        _, sampled, seconds = value
+                        if (
+                            type(seconds) not in (float, int)
+                            or not math.isfinite(seconds)
+                            or seconds <= 0
+                            or self.wake
+                            and not self.wake.done()
+                        ):
+                            break
+                        if sampled is None:
+                            sampled = self.clock.monotonic()
+                        if type(sampled) not in (int, float) or not math.isfinite(sampled):
+                            break
+                        deadline = sampled + seconds
+                        if self.images:
+                            deadline = self.images.restrict(deadline)
+                        operation = self._wake(identity, index, deadline)
+                    else:
+                        operation = self._serve(identity, kind, value)
                     self.sequence = index
-                    self.wake = asyncio.create_task(self._wake(identity, index, seconds))
+                    self.outstanding += 1
+                    if kind == "put" or (kind == "http" and self.page_deadline is not None):
+                        # 管道中可能紧跟撤销。首次调度前即由原调用持有读入责任。
+                        task = self.context.run(self.track, operation, self.packing)
+                    else:
+                        task = self.context.run(asyncio.create_task, operation)
+                    self.inflight[index] = task
+                    if kind == "sleep":
+                        self.wake = task
+                    self.callbacks.add(task)
+                    task.add_done_callback(self.callbacks.discard)
                 else:
                     if kind == "broken" or self.outstanding:
                         break
@@ -440,6 +637,8 @@ class IsolatedPackage:
             self._retire()
 
     def _decode(self, op, call_id, kind, value):
+        if self.service_cancelled and op == "execute":
+            raise asyncio.CancelledError
         if kind == "failed" and value is None:
             raise ToolFailure()
         if kind == "cancelled" and value is None and op not in {"start", "stop"}:
@@ -458,9 +657,13 @@ class IsolatedPackage:
                 if (
                     result.call_id == call_id
                     and not result.assets
-                    and (result.material is None or self.exchange and not result.material.images)
+                    and (result.material is None or self.exchange)
                 ):
-                    return result
+                    if not result.material or not result.material.images:
+                        return result
+                    if self.images:
+                        self.images.validate(result.material.images)
+                        return result
         raise ValueError("invalid tool response")
 
     async def request(self, op, call_id, payload, cancel=None):
@@ -482,10 +685,18 @@ class IsolatedPackage:
             raise ToolFailure("tool_busy")
         identity = [self.run, uuid4().hex, op, call_id]
         transfer = self.exchange if call_id is not None else None
+        if op == "execute" and self.image_tool and payload[0] == self.image_tool:
+            try:
+                self.images = ImageCall(self)
+            except PermissionError:
+                raise ToolFailure() from None
+        if op == "execute" and isinstance(self.check, ImageTool) and payload[0] == self.check.name:
+            self.page_deadline = math.inf  # 由首个取页 GET 的采样值确定。
         self.context = copy_context()
         self.pending = asyncio.get_running_loop().create_future()
         self.identity, self.sequence, self.outstanding = identity, 0, 0
         self.service_cancelled = False
+        self.revoked.clear()
 
         sent = asyncio.Event()
 
@@ -560,7 +771,12 @@ class IsolatedPackage:
             if self.wake:
                 self.wake.cancel()
                 self.wake = None
-            self.identity = self.pending = self.context = None
+            if self.images:
+                self.images.downloads.clear()
+            self.page_deadline = None
+            self.identity = self.pending = self.context = self.images = None
+            self.inflight.clear()
+            self.revoked.clear()
             if scope and self.reaper is not None and not self.reaper.done():
                 scope.finalization.track(self.reaper)
             if scope and preparing:

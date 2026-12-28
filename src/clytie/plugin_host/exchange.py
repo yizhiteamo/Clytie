@@ -9,6 +9,8 @@ import stat
 import tempfile
 from pathlib import Path
 
+from .support import finish_cleanup
+
 LIMIT = 64 * 1024
 CAPACITY = 64 * 1024 * 1024
 
@@ -84,19 +86,32 @@ class Exchange:
         path = self._path(key, size)
         # 双方都先独占创建，以文件名预留准确字节数，再检查所有在途读写。
         # 最后创建者一定能看见尚未被消费的其他预留。
-        with path.open("xb") as stream:
-            self._usage()
-            stream.write(data)
-        return [path.name, size, hashlib.sha256(data).hexdigest()]
+        # 独占创建失败时该路径属于别的写入，不能撤销它的预留。
+        stream = path.open("xb")
+        try:
+            with stream:
+                self._usage()
+                if stream.write(data) != size:
+                    raise OSError("short exchange write")
+            return [path.name, size, hashlib.sha256(data).hexdigest()]
+        except BaseException:
+            self._check_directory()
+            path.unlink()
+            raise
 
-    def read(self, key, ref):
-        name, size, digest = ref
+    def _file(self, key, ref):
+        name, size, _ = ref
         path = self._path(key, size)
         if name != path.name:
             raise ValueError("wrong transfer")
         before = path.lstat()
         if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size != size:
             raise ValueError("invalid exchange file")
+        return path, before
+
+    def read(self, key, ref):
+        _, size, digest = ref
+        path, before = self._file(key, ref)
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
         with os.fdopen(os.open(path, flags), "rb") as stream:
             if not os.path.samestat(before, os.fstat(stream.fileno())):
@@ -124,7 +139,33 @@ class Exchange:
         # 文件引用也要能完整装进控制帧，先排除超长头部。
         frame(identity, kind, [index, control, "file", [name, len(data), "0" * 64]])
         ref = self.write(key, data)
-        return frame(identity, kind, [index, control, "file", ref])
+        try:
+            return frame(identity, kind, [index, control, "file", ref])
+        except BaseException:
+            self._discard(key, ref)
+            raise
+
+    def _discard(self, key, ref):
+        path, _ = self._file(key, ref)
+        path.unlink()
+
+    async def discard(self, message):
+        # 仅用于本端打包后确定未发送的帧。交给管道后由对端消费或退出后清理。
+        identity, kind, (index, _, mode, ref) = json.loads(message)
+        if mode == "file":
+            _, cancelled = await finish_cleanup(
+                self.run(self._discard, [identity, kind, index], ref)
+            )
+            if cancelled:
+                raise asyncio.CancelledError
+
+    async def prepare(self, *args):
+        # 未发送时编号可以复用。待线程关掉句柄并撤销预留后才能释放发送锁。
+        message, cancelled = await finish_cleanup(self.run(self.pack, *args))
+        if cancelled:
+            await self.discard(message)
+            raise asyncio.CancelledError
+        return message
 
     def unpack(self, identity, kind, envelope, binary=False):
         index, _, mode, value = envelope

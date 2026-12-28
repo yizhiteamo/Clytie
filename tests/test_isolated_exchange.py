@@ -2,8 +2,10 @@
 
 import asyncio
 import json
+import multiprocessing
 import os
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -108,12 +110,64 @@ async def test_space_counts_both_directions_until_consumption(monkeypatch):
         b = worker.write("output", b"abcdef")
         assert (worker.peak_files, worker.peak_bytes) == (2, 10)
         assert worker.read("input", a) == b"1234"
-        host.write("next", b"5678")
+        c = host.write("next", b"5678")
+        with pytest.raises(FileExistsError):
+            worker.write("output", b"uvwxyz")
         with pytest.raises(ValueError, match="exchange full"):
             worker.write("overflow", b"x")
         assert (host.root / b[0]).read_bytes() == b"abcdef"
+        assert {p.name for p in host.root.iterdir()} == {b[0], c[0]}
+        assert worker.read("next", c) == b"5678"
     finally:
         await host.close()
+
+
+def _exchange_peer(root, pipe):
+    peer = Exchange(root)
+    for index in (1, 2):
+        assert pipe.poll(PROCESS_WAIT_TIMEOUT)
+        message = pipe.recv()
+        reply = peer.pack(IDENTITY, "put", b"p" * (CAPACITY // 2), index)
+        pipe.send((os.getpid(), CAPACITY, peer.peak_bytes, reply))
+        assert pipe.poll(PROCESS_WAIT_TIMEOUT) and pipe.recv() == index
+        data = peer.unpack(*json.loads(message), binary=True)
+        pipe.send(len(data) == CAPACITY // 2 and data.count(b"h") == len(data))
+
+
+async def test_full_duplex_capacity_reusable_after_consumption(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    context = multiprocessing.get_context("spawn")
+    parent, child = context.Pipe()
+    host = Exchange()
+    process = context.Process(target=_exchange_peer, args=(host.root, child))
+    process.start()
+    child.close()
+    try:
+        for index in (1, 2):
+            parent.send(host.pack(IDENTITY, "response", b"h" * (CAPACITY // 2), index))
+            assert parent.poll(PROCESS_WAIT_TIMEOUT)
+            pid, limit, peak, reply = parent.recv()
+            assert pid == process.pid != os.getpid()
+            assert limit == peak == CAPACITY == 64 * 1024 * 1024
+            assert sum(p.stat().st_size for p in host.root.iterdir()) == CAPACITY
+            with pytest.raises(ValueError, match="exchange full"):
+                host.write("extra", b"x")
+            assert len(list(host.root.iterdir())) == 2
+            data = host.unpack(*json.loads(reply), binary=True)
+            assert len(data) == CAPACITY // 2 and data.count(b"p") == len(data)
+            assert host.peak_bytes == CAPACITY and host.peak_files == 2
+            parent.send(index)
+            assert parent.poll(PROCESS_WAIT_TIMEOUT) and parent.recv()
+            assert not list(host.root.iterdir())
+        process.join(PROCESS_WAIT_TIMEOUT)
+        assert process.exitcode == 0
+    finally:
+        parent.close()
+        if process.is_alive():
+            process.terminate()
+            process.join(PROCESS_WAIT_TIMEOUT)
+        await host.close()
+    assert not host.root.exists()
 
 
 def test_material_cannot_carry_assets_or_images(tmp_path):
@@ -191,8 +245,11 @@ async def test_http_budget_includes_send_lock_and_unpack(tmp_path, monkeypatch):
 
     # POST 回传期间每次投递到线程池都要排队。新页应从最后一次等待结束后计时。
     run = package.exchange.run
+    queued_responses = []
 
     async def queued(func, *args):
+        if func == package.exchange.unpack and args[1] == "response":
+            queued_responses.append(args[2][2])
         package.clock.advance(0.25)
         return await run(func, *args)
 
@@ -200,6 +257,35 @@ async def test_http_budget_includes_send_lock_and_unpack(tmp_path, monkeypatch):
     await invoke("POST")
     assert backend.request.await_args.kwargs["timeout_s"] == 30
     assert worker.state.clock.monotonic() == package.clock.monotonic()
+    assert (await invoke()).body == b"ok"
+    assert not queued_responses
+
+    backend.request.return_value = page(b"x" * LIMIT)
+    assert (await invoke()).body == b"x" * LIMIT
+    assert queued_responses == ["file"] and not list(tmp_path.iterdir())
+
+
+async def test_empty_clock_skips_file_queue_but_file_clock_still_expires(tmp_path, monkeypatch):
+    _, package, _, sent = callback_pair(tmp_path)
+    files = package.exchange
+    run = files.run
+
+    async def queued(func, *args):
+        package.clock.advance(0.25)
+        return await run(func, *args)
+
+    monkeypatch.setattr(files, "run", queued)
+    package.page_deadline = 20
+    package.clock.advance(19.875)
+    package.outstanding = 2
+    await package._serve(IDENTITY, "clock", [1, None, "inline", None])
+    ref = files.write([IDENTITY, "clock", 2], b"null")
+    await package._serve(IDENTITY, "clock", [2, None, "file", ref])
+
+    first, second = (json.loads(line)[2] for line in sent)
+    assert first[0] == 1 and first[1][0][1] == 19.875 and first[1][1] is None
+    assert second[0] == 2 and second[1][1] == "timeout"
+    assert not package.outstanding and not list(tmp_path.iterdir())
 
 
 async def test_closed_service_errors_and_callback_ownership(tmp_path):

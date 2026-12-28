@@ -1,5 +1,6 @@
 """Host-only verification for images returned with single-source material."""
 
+import asyncio
 from contextvars import ContextVar
 from functools import partial
 
@@ -10,6 +11,7 @@ from clytie.sdk.context import ServiceUnavailable
 from clytie.sdk.types import ToolResult
 
 from .invocations import current_cache, current_writes
+from .isolated import IsolatedPackage
 from .support import timed
 
 # The kernel may cap a tool or reuse an earlier task deadline.
@@ -59,6 +61,7 @@ async def verify_material(host, runtime, frame, result, deadline):
     fetcher = host.material_image_fetcher(frame.cid)
     store = host.asset_store
     cache = current_cache(frame.cid, runtime.manifest.id)
+    track = runtime.plugin.track_io if isinstance(runtime.plugin, IsolatedPackage) else None
     refs, first_frames, image_urls = [], [], []
     failures = set()
     for ref in sources:
@@ -70,22 +73,31 @@ async def verify_material(host, runtime, frame, result, deadline):
             if remaining <= 0:
                 break
             inspect = partial(inspect_image, store, frame.cid, ref, fetcher.max_bytes, cache)
-            image = await fetcher.inspect_outgoing(inspect, frame.call.cancel, timeout_s=remaining)
+            image = await fetcher.inspect_outgoing(
+                inspect,
+                frame.call.cancel,
+                timeout_s=remaining,
+                track=track,
+            )
             if image.first_frame:
                 remaining = deadline - host.clock.monotonic()
                 if remaining <= 0:
                     break
                 stage = "首帧写入失败"
-                ref = await timed(
+                saving = (
                     cache.put(image.data, image.media_type, "web_cache", source=ref)
                     if cache
                     else store.put(
                         frame.cid, image.data, image.media_type, "material_image", inbound_only=True
-                    ),
-                    host.clock,
-                    remaining,
+                    )
+                )
+                ref = await timed(
+                    asyncio.shield(track(saving)) if track else saving, host.clock, remaining
                 )
             frame.check()
+            # 解码或写入可能先于已到期的计时协程交回结果。
+            if host.clock.monotonic() >= deadline:
+                break
             refs.append(ref.model_copy(update={"media_type": image.media_type}))
             first_frames.append(image.first_frame)
             if address and cache:

@@ -213,7 +213,7 @@ async def dispatch(
                 prepared_assets.update(receipts)
             return plan
         call = ServiceCall(inv.trace_id, inv.actor, inv.conversation, args[2])
-        frame = image_frame or Frame(cid, pid, call)
+        frame = image_frame or Frame(cid, pid, call, tool_registration=registration)
         frame.call = call
         with bind(frame, writes=writes):
             result = await invoke(args, method, scene, conversation_id)
