@@ -95,7 +95,7 @@ class ImageFetcher:
         finally:
             self.slots.release()
 
-    async def inspect_outgoing(self, inspect, cancel, *, timeout_s=IMAGE_TIMEOUT_S):
+    async def inspect_outgoing(self, inspect, cancel, *, timeout_s=IMAGE_TIMEOUT_S, track=None):
         """Keep active Pillow workers within the fetcher's shared decoder limit."""
         cancel.raise_if_cancelled()
         started = False
@@ -108,6 +108,8 @@ class ImageFetcher:
                 return await asyncio.to_thread(inspect)
 
         worker = asyncio.create_task(in_slot())
+        if track:
+            track(worker)
         cancelled = asyncio.create_task(cancel.wait())
         timer = asyncio.create_task(self.clock.sleep(timeout_s)) if timeout_s is not None else None
         pending = [worker, cancelled] + ([timer] if timer else [])
@@ -139,6 +141,18 @@ class InboundImage:
 REFERENCE_ATTACHMENT_BYTES = 20 * 1024 * 1024
 
 
+def image_format(data: bytes) -> str | None:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "PNG"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "JPEG"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "WEBP"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "GIF"
+    return None
+
+
 def normalize_image(
     data: bytes,
     max_bytes: int,
@@ -150,15 +164,8 @@ def normalize_image(
     """Run in the fetch worker. Validate pixels before publishing any inbound asset."""
     if len(data) > max_bytes:
         raise ValueError("too_large")
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        fmt = "PNG"
-    elif data.startswith(b"\xff\xd8\xff"):
-        fmt = "JPEG"
-    elif data.startswith(b"RIFF") and data[8:12] == b"WEBP":
-        fmt = "WEBP"
-    elif data.startswith((b"GIF87a", b"GIF89a")) and data.endswith(b";"):
-        fmt = "GIF"
-    else:
+    fmt = image_format(data)
+    if not fmt or (fmt == "GIF" and not data.endswith(b";")):
         raise ValueError("failed")
 
     if fmt == "PNG":

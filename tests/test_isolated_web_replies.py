@@ -57,9 +57,7 @@ def web_home(tmp_path, *, deadline=None, max_images=None):
     home = echo_home(tmp_path)
     path = home / "companions/companion_a/companion.yaml"
     config = yaml.safe_load(path.read_text(encoding="utf-8"))
-    config["plugins"]["web-tools"] = web_config()
-    if max_images is not None:
-        config["plugins"]["web-tools"]["config"]["read_url"]["max_images"] = max_images
+    config["plugins"]["web-tools"] = web_config(max_images=max_images)
     config["context"] = {"material_budget_chars": BUDGET}
     config["tasks"] = {"max_concurrent": 1, "default_deadline_seconds": deadline or DEADLINE}
     config["tool_scopes"] = {"find_web_images": {"group": []}}
@@ -73,9 +71,9 @@ def web_home(tmp_path, *, deadline=None, max_images=None):
     return home
 
 
-def inject_web(monkeypatch, http, *, isolated=True):
+def inject_web(monkeypatch, http, *, isolated=True, max_images=None):
     if isolated:
-        select_web(monkeypatch)
+        select_web(monkeypatch, max_images=max_images)
 
     def factory(root, home, *, clock, backends):
         def offline(cid, pid):
@@ -87,11 +85,15 @@ def inject_web(monkeypatch, http, *, isolated=True):
 
 
 @asynccontextmanager
-async def web_runtime(tmp_path, monkeypatch, http, *, isolated=True, **home_options):
+async def web_runtime(
+    tmp_path, monkeypatch, http, *, isolated=True, max_images=None, home_factory=None, deadline=None
+):
     with monkeypatch.context() as patch:
-        inject_web(patch, http, isolated=isolated)
+        inject_web(patch, http, isolated=isolated, max_images=max_images)
         async with ready_runtime(
-            tmp_path, home_factory=lambda p: web_home(p, **home_options)
+            tmp_path,
+            home_factory=home_factory
+            or (lambda path: web_home(path, max_images=max_images, deadline=deadline)),
         ) as rt:
             plugin = rt.host.runtimes[rt.cid, "web-tools"].plugin
             assert isinstance(plugin, IsolatedPackage) is isolated
@@ -483,3 +485,94 @@ async def test_cancel_before_redirect_keeps_sibling_probe_and_worker(tmp_path, m
         assert worker.process.returncode is None and not worker.callbacks
     finally:
         await host.close()
+
+
+async def test_slow_image_keeps_chat_live_and_user_cancellation_owns_cleanup(tmp_path, monkeypatch):
+    import os
+
+    from clytie.sdk.context import ServiceUnavailable
+
+    from .test_material_image_host import image_bytes
+
+    raw = image_bytes()
+    entered, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def fetch(method, url, **options):
+        calls.append((method, url))
+        if url == BASE:
+            return page(b'<main>Story<img src="ready"><img src="slow"></main>', "text/html")
+        if url == BASE + "slow":
+            entered.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cleaning.set()
+                await release.wait()
+        return page(raw, "image/png")
+
+    http = SimpleNamespace(request=fetch)
+    async with web_runtime(tmp_path, monkeypatch, http, max_images=2) as rt:
+        kernel, ledger = rt.kernel, rt.kernel.ledger
+        worker = rt.host.runtimes[rt.cid, "web-tools"].plugin
+        pid = worker.pid
+        cache = rt.host.asset_store.web_cache
+        cache.maximum = len(raw)
+        model = script(
+            rt,
+            tool_round("read_url", {"url": BASE}),
+            reply("ordinary chat"),
+            tool_turn(""),
+            reply("other tool done"),
+            tool_round("search_web", {"query": "fictional"}),
+            reply("busy"),
+        )
+        incoming = inbound(rt)
+        trace = await rt.agent.receive(incoming)
+        reading = kernel.queued[trace]
+        cancel = None
+        try:
+            await wait_for(lambda: (entered.is_set() and cache.pins) or reading.done())
+            assert not reading.done() and pid != os.getpid()
+            (key,) = cache.pins
+            token = kernel.tokens[trace]
+            lease = kernel.finalizations[trace]
+            assert (await group_reply(rt, "ordinary chat"))["kind"] == "chat"
+            assert (await group_reply(rt, "other tool done"))["tool"] == "echo"
+            assert not (await group_reply(rt, "busy"))["content"]["invocations"]
+            assert tool_message(model.requests[-1]) == "工具正在忙"
+            assert worker.busy and not reading.done() and not token.cancelled
+
+            cancel = asyncio.create_task(
+                kernel.cancel(
+                    rt.cid, incoming.message.sender, "owner_private", reply_to=incoming.message.ref
+                )
+            )
+            await wait_for(lambda: cleaning.is_set() and cancel.done() and reading.done())
+            assert await cancel == token.reason == "cancelled"
+            # 调用已返回，底层下载仍在清理。原凭证与成功图的保护不能提前交还。
+            assert lease.token in rt.storage_owner._finalizers and not lease.released
+            assert worker.http_tasks and not worker.busy
+            with pytest.raises(ServiceUnavailable, match="web_cache_full"):
+                await cache.put(raw, "image/png", "fixture")
+            assert (cache.root / key).read_bytes() == raw
+        finally:
+            release.set()
+            if cancel:
+                await asyncio.gather(cancel, return_exceptions=True)
+
+        await settled(rt)
+        assert lease.released and not cache.pins and not worker.http_tasks
+        assert worker.pid == pid and worker.process.returncode is None
+        assert sorted(calls) == [("GET", BASE + path) for path in ("", "ready", "slow")]
+        record = await run_sync(ledger, ledger.get, "record", trace)
+        assert record["cancelled"] and record["exec_status"] == "cancelled"
+        rows = await run_sync(ledger, ledger.rows, "invocation")
+        (read,) = [row for row in rows if row["trace_id"] == trace]
+        assert read["tool"] == "read_url" and not read.get("web_images")
+        assert read["status"] == read["error"]["code"] == token.reason == "cancelled"
+        assert not await run_sync(ledger, ledger.intents, trace)
+        assert not any(i.trace_id == trace for i in next(iter(rt.channels.values())).sent)
+        assert (cache.root / key).read_bytes() == raw
+        await cache.put(raw, "image/png", "fixture")
+        assert not (cache.root / key).exists()

@@ -31,24 +31,37 @@ BASE = "https://fictional.example/"
 PAGE_LIMIT = 3 * 1024 * 1024
 
 
-def select_web(monkeypatch):
+def select_web(monkeypatch, *, max_images=None):
+    def disabled(config):
+        return config.get("read_url", {}).get("max_images") == 0
+
+    policy = disabled
+    if max_images is not None:
+        from clytie.plugin_host.isolated import ImageTool
+
+        policy = ImageTool("read_url", lambda c: c.get("read_url", {}).get("max_images", 4))
+
     monkeypatch.setattr(
         PluginHost,
         "_offline_tools",
-        {"web-tools": lambda config: config.get("read_url", {}).get("max_images") == 0},
+        {"web-tools": policy},
     )
 
 
-def web_config(model="fictional"):
+def web_config(model="fictional", *, max_images=None):
     return {
         "enabled": True,
-        "config": {"model": model, "credential": "search_key", "read_url": {"max_images": 0}},
+        "config": {
+            "model": model,
+            "credential": "search_key",
+            "read_url": {"max_images": max_images or 0},
+        },
     }
 
 
-def web_host(tmp_path, backend, *, clock=None, model="fictional"):
+def web_host(tmp_path, backend, *, clock=None, model="fictional", max_images=None):
     h = host(tmp_path, clock=clock, backends=lambda cid, pid: {"http": backend} if backend else {})
-    h.configure(CID, plugins={"web-tools": web_config(model)})
+    h.configure(CID, plugins={"web-tools": web_config(model, max_images=max_images)})
     h.credentials = {"search_key": {CREDENTIAL_FILE: "key.txt", "plugins": ["web-tools"]}}
     (tmp_path / "secrets").mkdir(parents=True, exist_ok=True)
     (tmp_path / "secrets/key.txt").write_text("fictional-marker-first", encoding="utf-8")
@@ -85,16 +98,28 @@ def citations(count=1, *, published_at=None, summary="Fictional report"):
 
 
 async def compare(
-    tmp_path, monkeypatch, scenario, *, start=None, zone=timezone.utc, grant=True, model="fictional"
+    tmp_path,
+    monkeypatch,
+    scenario,
+    *,
+    start=None,
+    zone=timezone.utc,
+    grant=True,
+    model="fictional",
+    max_images=None,
 ):
     outcomes = []
     for isolated in (False, True):
         if isolated:
-            select_web(monkeypatch)
+            select_web(monkeypatch, max_images=max_images)
         backend = SimpleNamespace(request=AsyncMock())
         clock = MockClock(start, local_tz=zone)
         h = web_host(
-            tmp_path / ("worker" if isolated else "local"), backend, clock=clock, model=model
+            tmp_path / ("worker" if isolated else "local"),
+            backend,
+            clock=clock,
+            model=model,
+            max_images=max_images,
         )
         if not grant:
             h.credentials.clear()

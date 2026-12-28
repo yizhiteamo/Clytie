@@ -829,7 +829,7 @@ class PluginHost(MigrationMixin):
                         if isinstance(self._offline_tools, dict)
                         else None
                     )
-                    cls = partial(IsolatedPackage, runtime, self.clock, self.log, check)
+                    cls = partial(IsolatedPackage, runtime, self.clock, self.log, check, self)
                 else:
                     cls, runtime.module_name = self._load_class(manifest)
                 if key in self.unit_configs:
