@@ -176,6 +176,8 @@ async def test_read_result_appends_images_once_or_reports_model_limit(
         assert not any(p.type == "image" for m in first.messages for p in m.parts)
         assert list(third.messages[: len(second.messages)]) == list(second.messages)
         for request in (second, third):
+            assert "core_share_web_images" not in {s.name for s in request.tools}
+            assert "core_share_web_images" not in request.callable_tools
             assert sum(p.type == "image" for m in request.messages for p in m.parts) == int(vision)
             if vision:
                 assert "系统附上的网页图片，来自 page.example" in context_text(request)
@@ -541,6 +543,7 @@ async def test_rejected_web_shares_release_storage_and_cache(sharing_runtime, mo
 
     agent.config["web_image_sharing"]["scope"]["private"] = []
     record = await reply(view, choose, stop)
+    assert any(s.name == "core_share_web_images" for s in model.requests[-2].tools)
     assert "core_share_web_images" not in model.requests[-2].callable_tools
     assert record["exec_status"] == "ok" and "重新选择" in context_text(model.requests[-1])
     assert not received
@@ -807,6 +810,11 @@ async def test_find_images_uses_one_background_slot_and_returns_only_pages(tmp_p
 
     try:
         await start_web_reader(agent, monkeypatch)
+        agent.config["web_image_sharing"] = {
+            "sources": [{"plugin": "web-tools", "tool": "read_url"}],
+            "scope": {"group": ["owner"]},
+        }
+        agent.features = agent.features.model_copy(update={"supports_images": True})
         find_tool = next(
             r.implementation
             for r in agent.host.registrations(agent.cid, "tool")
@@ -821,7 +829,12 @@ async def test_find_images_uses_one_background_slot_and_returns_only_pages(tmp_p
         assert "Another reply." in [text_parts(i.parts) for i in channel.sent]
         release.set()
         await agent.drain()
-        assert "Candidate page" in context_text(model.requests[-1])
+        first, chat, followup = model.requests
+        assert "Candidate page" in context_text(followup)
+        for request in (first, chat, followup):
+            assert "core_share_web_images" in request.callable_tools
+            assert set(request.callable_tools) <= {s.name for s in request.tools}
+        assert first.tools == chat.tools == followup.tools
         assert ack_audit(agent, trace) == ["sent"]
         assert [i["tool"] for i in agent.ledger.rows("invocation")] == ["find_web_images"]
         assert not agent.host.asset_store.web_cache.root.exists()
