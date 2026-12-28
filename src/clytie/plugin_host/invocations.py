@@ -26,8 +26,8 @@ class DispatchExpired(Exception):
 
 
 @contextmanager
-def dispatch_limit(cancel, deadline):
-    binding = _dispatch_limit.set((cancel, deadline) if deadline else None)
+def dispatch_limit(cancel, deadline, recheck=None):
+    binding = _dispatch_limit.set((cancel, deadline, recheck) if deadline else None)
     try:
         yield
     finally:
@@ -198,8 +198,13 @@ async def dispatch(
 ):
     if (point, method) in {("tool", "execute"), ("model", "generate")}:
         limit = _dispatch_limit.get()
-        if limit and args[-1] is limit[0] and host.clock.now() >= limit[1]:
-            raise DispatchExpired
+        if limit and args[-1] is limit[0]:
+            cancel, deadline, recheck = limit
+            if host.clock.now() < deadline and recheck:
+                await recheck()
+            cancel.raise_if_cancelled()
+            if host.clock.now() >= deadline:
+                raise DispatchExpired
     cid, pid = runtime.companion_id, runtime.manifest.id
     invoke = partial(host._invoke, runtime, registration, point)
     if point == "tool" and method in {"prepare", "execute"}:

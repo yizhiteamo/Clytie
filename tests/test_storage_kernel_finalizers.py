@@ -23,6 +23,49 @@ async def spin(predicate):
     await asyncio.wait_for(wait(), 5)  # noqa: TID251 -- 失败保护，不驱动产品截止时间。
 
 
+async def test_reply_cancellation_is_scoped_to_active_execution(tmp_path):
+    async with owned_kernel(tmp_path) as (kernel, channel):
+        ledger = kernel.ledger
+        first = await accepted_task(kernel)
+        _, second, _ = await new_record(kernel, name="other")
+        await kernel.execute(
+            second.trace_id,
+            "local-tool",
+            ToolCall(tool="local", call_id="next", arguments={}),
+            Capability(kernel.clock),
+            second,
+        )
+        active, sealed = OwnedFinalization(kernel.delivery), OwnedFinalization(kernel.delivery)
+        current = kernel.bind_reply(first.trace_id, active)
+        other = kernel.bind_reply(second.trace_id, sealed)
+        try:
+            row = await run_sync(ledger, ledger.get, "record", first.trace_id)
+            target = (first.actor, row["conversation_id"], row["task_id"], None, None, row["scene"])
+            await run_sync(ledger, kernel._cancel_target, *target)
+            assert current() == "cancelled" and other() is None
+            assert not kernel.tokens[first.trace_id].cancelled
+            await kernel.seal(first.trace_id, "ok")
+            assert (await run_sync(ledger, ledger.get, "record", first.trace_id))[
+                "exec_status"
+            ] == "cancelled"
+            row = await run_sync(ledger, ledger.get, "record", second.trace_id)
+            await kernel.seal(second.trace_id, "ok", [reply(row)])
+            assert (
+                await kernel.cancel(
+                    "companion_a", second.actor, row["conversation_id"], task_id=row["task_id"]
+                )
+                == "cancelled"
+            )
+            assert other() is None and not channel.text
+            assert (await run_sync(ledger, ledger.get, "record", second.trace_id))[
+                "exec_status"
+            ] == "ok"
+        finally:
+            active.release()
+            sealed.release()
+        assert not kernel._reply_cancellations
+
+
 async def test_capacity_rejection_precedes_tool_prepare_and_platform_send(tmp_path):
     async with owned_kernel(tmp_path) as (kernel, channel):
         record, invocation, _ = await new_record(kernel)

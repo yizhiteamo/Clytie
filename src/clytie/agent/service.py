@@ -590,6 +590,8 @@ class Agent:
         ):
             try:
                 if key == "model" and self.model_registration is None:
+                    if target.recheck:
+                        await target.recheck()
                     return await getattr(self.model, method)(*args)
                 return await self.host.invoke(
                     self.cid,
@@ -1776,6 +1778,7 @@ class Agent:
         )
         delays = iter(self.model_outage.delays() if can_retry else ())
         task_reply = bool(purpose == "reply" and record and record["deadline"])
+        published = self.kernel.bind_reply(trace, finalization) if task_reply else None
 
         async def attempt(route, retry=None):
             token.raise_if_cancelled()
@@ -1801,7 +1804,7 @@ class Agent:
                 record_model_call,
                 snapshot,
                 route,
-                task_reply=task_reply,
+                published=published,
             )
 
         retry = None
@@ -1854,14 +1857,29 @@ class Agent:
         snapshot,
         route,
         *,
-        task_reply,
+        published,
     ):
+        task_reply = published is not None
         trace, messages, limit = request.trace_id, request.messages, request.budget.deadline
         share_lead = purpose == "feed_share_lead"
         child = token.child()
         duration_ms = None
         expired_before_dispatch = False
         task_reply_on_time = False
+
+        async def recheck():
+            child.raise_if_cancelled()
+            if self.clock.now() >= limit:
+                raise DispatchExpired
+            await self.kernel.check_task_cancel(trace, finalization, token)
+            if reason := published():
+                token.cancel(reason)
+            child.raise_if_cancelled()
+            if self.clock.now() >= limit:
+                raise DispatchExpired
+
+        if task_reply:
+            route.recheck = recheck
 
         async def call():
             nonlocal duration_ms, expired_before_dispatch, task_reply_on_time
@@ -1872,7 +1890,7 @@ class Agent:
             started = self.clock.monotonic()
             result = None
             try:
-                with dispatch_limit(child, limit if task_reply else None):
+                with dispatch_limit(child, limit if task_reply else None, route.recheck):
                     result = await self.model_call(
                         "generate",
                         request,
@@ -1913,6 +1931,24 @@ class Agent:
         watched = False
         result_observed = False
         usage_recorded = False
+        forced = False
+
+        def stop_once():
+            nonlocal forced
+            if not forced and not task.done():
+                forced = True
+                task.cancel()
+
+        async def stop_at_deadline():
+            grace = asyncio.create_task(
+                self.clock.sleep_until(limit + timedelta(seconds=self.kernel.grace))
+            )
+            try:
+                await asyncio.wait({task, grace}, return_when=asyncio.FIRST_COMPLETED)
+                stop_once()
+            finally:
+                grace.cancel()
+                await asyncio.gather(grace, return_exceptions=True)
 
         def audit_usage(result, timing):
             nonlocal usage_recorded
@@ -1941,7 +1977,7 @@ class Agent:
 
         async def late():
             try:
-                result = await task
+                result = await asyncio.shield(task) if task_reply else await task
             except (Exception, asyncio.CancelledError):
                 return
 
@@ -1978,9 +2014,15 @@ class Agent:
             if expired_before_dispatch or (task_reply and self.clock.now() >= limit):
                 # 已返回的结果交给收尾协程记账。尚未派发则没有用量。
                 result_observed = expired_before_dispatch
+                stop = None
+                if not task.done():
+                    # 停止执行不等存储。父令牌仍由持久化的首因裁决。
+                    child.cancel(token.reason or published() or "deadline")
+                    stop = finalization.track(asyncio.create_task(stop_at_deadline()))
                 token.cancel(await finalization.persist(self.ledger.expire_task, trace))
-                if task in done:
-                    token.raise_if_cancelled()
+                if stop:
+                    await asyncio.shield(stop)
+                token.raise_if_cancelled()
             # 分享不等待取消宽限期。finally 立即取消调用，迟到结果只补记用量。
             if share_lead:
                 if any(waiter in done for waiter in interrupts) or task.cancelled():
@@ -1998,8 +2040,7 @@ class Agent:
                 finally:
                     grace.cancel()
                     await asyncio.gather(grace, return_exceptions=True)
-                if not task.done():
-                    task.cancel()
+                stop_once()
 
                 finalization.track(self.track(late()))
                 watched = True
@@ -2020,8 +2061,16 @@ class Agent:
             def audit_on_time_model_result():
                 with self.ledger.transaction():
                     audit_usage(result, "on_time")
+                    if task_reply:
+                        row = self.ledger.get("record", trace)
+                        if row["cancelled"]:
+                            return cancellation_reason(row)
 
-            await finalization.persist(audit_on_time_model_result)
+            reason = await finalization.persist(audit_on_time_model_result)
+            if task_reply:
+                published_reason = published()
+                if reason or published_reason:
+                    token.cancel(reason or published_reason)
             if task_reply and self.clock.now() >= limit:
                 token.cancel(await finalization.persist(self.ledger.expire_task, trace))
                 token.raise_if_cancelled()
@@ -2033,7 +2082,7 @@ class Agent:
         finally:
             if not task.done():
                 child.cancel(token.reason or "cancelled")
-                task.cancel()
+                stop_once()
             if not watched and not result_observed:
                 finalization.track(self.track(late()))
                 watched = True

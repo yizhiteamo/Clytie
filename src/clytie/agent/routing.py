@@ -1,5 +1,6 @@
 """Per-agent binding selection. A Call belongs to just one logical request."""
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
 
@@ -25,6 +26,7 @@ class Call:
     web: dict = field(default_factory=dict)
     reads: set = field(default_factory=set)
     refused: bool = False
+    recheck: Callable[[], Awaitable[None]] | None = None
 
     def fields(self):
         return dict(backend=self.backend, fallback_from=list(self.skipped))

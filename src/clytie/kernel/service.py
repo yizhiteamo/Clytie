@@ -2,8 +2,10 @@
 
 import asyncio
 import re
+import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from uuid import uuid4
 
@@ -35,6 +37,12 @@ def record_scope(trace):
         yield
     finally:
         _current_trace.reset(token)
+
+
+@dataclass
+class _ReplyCancellation:
+    reason: str | None = None
+    uncertain: bool = False
 
 
 class Kernel:
@@ -86,6 +94,38 @@ class Kernel:
         self.conversation_scenes = {}
         self.record_tasks = {}
         self.history_starts = {}
+        self._reply_lock = threading.Lock()
+        self._reply_cancellations = {}
+
+    def bind_reply(self, trace, finalization):
+        """按记录发布取消，关联保留到最后一个执行者和必要写入都已结束。"""
+        with self._reply_lock:
+            state = self._reply_cancellations.get(trace)
+            first = state is None
+            if first:
+                state = self._reply_cancellations[trace] = _ReplyCancellation()
+
+        def release():
+            with self._reply_lock:
+                if self._reply_cancellations.get(trace) is state:
+                    del self._reply_cancellations[trace]
+
+        def published():
+            with self._reply_lock:
+                if self._reply_cancellations.get(trace) is state and not state.uncertain:
+                    return state.reason
+            finalization.failed = True
+            raise asyncio.CancelledError
+
+        if first:
+            finalization.on_complete(release)
+        return published
+
+    async def check_task_cancel(self, trace, finalization, token):
+        # 通过同一所有者复核提交事实，不能用令牌通知代替。
+        row = await finalization.persist(self.ledger.get, "record", trace)
+        if row["cancelled"]:
+            token.cancel(cancellation_reason(row))
 
     async def start(self):
         interrupted = await run_sync(self.ledger, self.ledger.restart)
@@ -535,7 +575,11 @@ class Kernel:
                     # 同一截止由外层计时器裁决，不再派发执行。
                     await child.wait()
                     return cancelled_result(child.reason)
-                with dispatch_limit(child, deadline_at if followup else None):
+
+                async def check_tool():
+                    await self.check_task_cancel(trace, finalization, token)
+
+                with dispatch_limit(child, deadline_at if followup else None, check_tool):
                     result = await capability.execute(plan, invocation, child)
                 if scope and child.cancelled and result.status == "cancelled":
                     return cancelled_result(child.reason)
@@ -901,10 +945,31 @@ class Kernel:
         return "cancelled"
 
     def _cancel_target(self, actor, conversation_id, task_id, reply_to, current_trace, scene):
-        with self.ledger.transaction():
-            return self._cancel_target_in_transaction(
-                actor, conversation_id, task_id, reply_to, current_trace, scene
-            )
+        target = None
+        try:
+            with self.ledger.transaction():
+                target = self._cancel_target_in_transaction(
+                    actor, conversation_id, task_id, reply_to, current_trace, scene
+                )
+            if isinstance(target, dict) and target["exec_status"] not in EXEC_TERMINAL:
+                with self._reply_lock:
+                    state = self._reply_cancellations.get(target["trace_id"])
+                    if state and state.reason is None:
+                        state.reason = cancellation_reason(target)
+            return target
+        except BaseException:
+            # 提交或发布阶段异常时，仅有明确回滚证据才可继续。
+            if isinstance(target, dict) and target["exec_status"] not in EXEC_TERMINAL:
+                trace = target["trace_id"]
+                rolled_back = False
+                try:
+                    rolled_back = not self.ledger.get("record", trace)["cancelled"]
+                finally:
+                    if not rolled_back:
+                        with self._reply_lock:
+                            if state := self._reply_cancellations.get(trace):
+                                state.uncertain = True
+            raise
 
     def _cancel_target_in_transaction(
         self, actor, conversation_id, task_id, reply_to, current_trace, scene

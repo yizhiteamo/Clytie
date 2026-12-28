@@ -449,6 +449,57 @@ async def test_queued_cancel_seals_with_reserved_capacity(tmp_path):
         assert trace not in runtime.kernel.finalizations
 
 
+async def test_task_model_grace_runs_while_storage_is_blocked(tmp_path):
+    async with ready_runtime(tmp_path, home_factory=echo_home) as runtime:
+        agent, kernel, clock = runtime.agent, runtime.kernel, runtime.clock
+        owner, ledger = runtime.storage_owner, kernel.ledger
+        declare_heavy_echo(agent)
+        kernel.config = {**kernel.config, "tasks": {"default_deadline_seconds": 36}}
+        release = asyncio.Event()
+        running, stops = [], []
+
+        async def slow(request, cancel):
+            running.append((request.budget.deadline, cancel, asyncio.current_task()))
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    stops.append(clock.now())
+            return ModelTurn(finish="stop", text="fictional late reply", usage={})
+
+        model = ScriptModel(tool_turn(""), slow)
+        agent.features = model.features()
+        agent.model.generate = model.generate
+        trace = await agent.receive(inbound(runtime))
+        try:
+            await spin(lambda: running)
+            deadline, child, task = running[0]
+            finalization = kernel.finalizations[trace]
+            parent = kernel.tokens[trace]
+            async with full_queue(owner):
+                await clock.advance_and_drain((deadline - clock.now()).total_seconds())
+                assert child.reason == "deadline" and not stops
+                await clock.advance_and_drain(kernel.grace)
+                assert stops == [clock.now()]
+                await clock.advance_and_drain(1)
+            await spin(lambda: parent.cancelled)
+            assert parent.reason == "deadline" and trace in kernel._reply_cancellations
+            assert not finalization.released and len(stops) == 1
+            if hasattr(task, "cancelling"):
+                assert task.cancelling() == 1
+        finally:
+            release.set()
+        await agent.drain()
+        await spin(lambda: finalization.released)
+        assert trace not in kernel._reply_cancellations
+        row = await run_sync(ledger, ledger.get, "record", trace)
+        assert row["exec_status"] == "cancelled" and row["error"]["code"] == "deadline"
+        assert all(i["status_reaction"] for i in await run_sync(ledger, ledger.intents, trace))
+        audits = await run_sync(ledger, ledger.rows, "audit")
+        assert [r["timing"] for r in audits if r["kind"] == "model.usage"] == ["on_time", "late"]
+        assert sum(r["kind"] == "model.late_result" for r in audits) == 1
+
+
 async def test_record_cancel_keeps_capacity_and_registry_for_late_model(tmp_path):
     async with ready_runtime(tmp_path) as runtime:
         owner, ledger = runtime.storage_owner, runtime.kernel.ledger

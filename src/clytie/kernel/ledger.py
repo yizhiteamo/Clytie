@@ -1043,7 +1043,7 @@ class Ledger:
                 # 生成回复、出站检查和排队都可能耗尽余量。只拦截新意图。
                 if intents and self.clock.now() >= datetime.fromisoformat(r["deadline"]):
                     self._expire_task(r)
-                if r["cancelled"] and (intents or status == "cancelled"):
+                if r["cancelled"]:
                     status = "cancelled"
                     error = {"code": cancellation_reason(r), "message": ""}
             if status == "cancelled":
