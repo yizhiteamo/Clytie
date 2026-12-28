@@ -786,6 +786,8 @@ class Kernel:
         r = await self.persist(trace, self._complete_record, trace)
         if r is None:
             return
+        if r["deadline"] and r["cancelled"] and trace in self.tokens:
+            self.tokens[trace].cancel(cancellation_reason(r))
         self.task_slots.release(trace)
         self.log.info(
             "record.completed",

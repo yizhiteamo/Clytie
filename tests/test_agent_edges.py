@@ -6,9 +6,10 @@ from uuid import uuid4
 import pytest
 
 from clytie.agent.policy import text_parts
+from clytie.kernel.delivery import OwnedFinalization
 from clytie.kernel.ledger import SCHEMA_VERSION
 from clytie.kernel.migration import LedgerRuntime
-from clytie.sdk.types import Receipt
+from clytie.sdk.types import Actor, Receipt
 
 from .host_helpers import enable, plugin
 from .test_agent import event, finish, make_agent
@@ -203,6 +204,82 @@ async def test_task_deadline_during_model_registration_stops_followup(
     assert parents[0].reason == "deadline" and record["exec_status"] == "cancelled"
     assert all(i["status_reaction"] for i in agent.ledger.intents(trace))
     assert not agent.kernel.task_slots.running
+    await finish(agent)
+
+
+@pytest.mark.parametrize("commit", [False, True])
+async def test_model_registration_uses_committed_task_cancel(tmp_path, monkeypatch, commit):
+    agent, channel, model = await make_agent(tmp_path, ECHO)
+    kernel = agent.kernel
+    persist = OwnedFinalization.persist
+    parents = []
+
+    async def register(self, fn, *args, **kwargs):
+        if fn.__name__ == "record_model_call" and len(model.requests) == 1:
+            row = agent.ledger.get("record", model.requests[0].trace_id)
+            parent = kernel.tokens[row["trace_id"]]
+            parents.append(parent)
+            actor = Actor.model_validate(row["requester"])
+            target = (row["conversation_id"], row["task_id"], None, None, row["scene"])
+            # 只运行存储侧裁决，尚未向事件循环投递通知。
+            if commit:
+                assert kernel._cancel_target(actor, *target)["cancelled"]
+            else:
+                other = actor.model_copy(update={"role": "member", "actor_id": "other"})
+                assert kernel._cancel_target(other, *target) == "denied"
+                with pytest.raises(OSError), agent.ledger.transaction():
+                    assert kernel._cancel_target_in_transaction(actor, *target)["cancelled"]
+                    raise OSError("rollback")
+            assert not parent.cancelled
+        return await persist(self, fn, *args, **kwargs)
+
+    monkeypatch.setattr(OwnedFinalization, "persist", register)
+    trace = await agent.receive(event(agent))
+    await agent.drain()
+    record = agent.ledger.get("record", trace)
+    assert record["model_calls"] == len(model.requests) == (1 if commit else 2)
+    assert record["cancelled"] == parents[0].cancelled == commit
+    assert len(channel.sent) == (0 if commit else 1)
+    await finish(agent)
+
+
+@pytest.mark.parametrize("boundary", ["result", "seal"])
+async def test_task_reply_deadline_keeps_actual_usage_without_new_intents(
+    tmp_path, monkeypatch, boundary
+):
+    agent, channel, model = await make_agent(
+        tmp_path, ECHO, changes={"tasks": {"default_deadline_seconds": 36}}
+    )
+    generate = model.generate
+    seal = agent.ledger.seal
+    parents = []
+
+    async def respond(req, cancel):
+        result = await generate(req, cancel)
+        if len(model.requests) == 2:
+            parents.append(agent.kernel.tokens[req.trace_id])
+            if boundary == "result":
+                agent.clock.advance(36)
+        return result
+
+    def register(trace, status, intents=(), error=None):
+        if boundary == "seal" and intents:
+            agent.clock.advance(36)
+        return seal(trace, status, intents, error)
+
+    monkeypatch.setattr(model, "generate", respond)
+    monkeypatch.setattr(agent.ledger, "seal", register)
+    trace = await agent.receive(event(agent))
+    await agent.drain()
+    record = agent.ledger.get("record", trace)
+    assert record["model_calls"] == len(model.requests) == 2
+    assert parents[0].reason == record["error"]["code"] == "deadline"
+    assert record["exec_status"] == "cancelled" and not channel.sent
+    assert all(i["status_reaction"] for i in agent.ledger.intents(trace))
+    assert [r["timing"] for r in agent.ledger.rows("audit") if r["kind"] == "model.usage"] == [
+        "on_time",
+        "late" if boundary == "result" else "on_time",
+    ]
     await finish(agent)
 
 

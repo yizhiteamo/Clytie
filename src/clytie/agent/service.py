@@ -24,7 +24,7 @@ from clytie.config.tool_parameters import parameter_nodes
 from clytie.kernel.delivery import OwnedFinalization
 from clytie.kernel.events import background
 from clytie.kernel.feed import feed_conversation
-from clytie.kernel.ledger import EXEC_TERMINAL
+from clytie.kernel.ledger import EXEC_TERMINAL, cancellation_reason
 from clytie.kernel.service import record_scope
 from clytie.kernel.task_card import render_task_card
 from clytie.memory.context import MEMORY_TOOLS
@@ -1707,9 +1707,11 @@ class Agent:
 
         def record_model_call(retry=None):
             with self.ledger.transaction():
+                record = self.ledger.get("record", trace)
+                if task_reply and record["cancelled"]:
+                    return cancellation_reason(record)
                 if retry and (token.cancelled or self.clock.now() >= limit):
                     return False
-                record = self.ledger.get("record", trace)
                 record["model_calls"] = record.get("model_calls", 0) + 1
                 self.ledger.put("record", trace, record)
                 if retry:
@@ -1780,7 +1782,9 @@ class Agent:
             if not prepared and not share_lead:
                 registered = await finalization.persist(record_model_call, retry)
                 # 续回合登记模型调用时，存储等待可能耗尽委托的剩余时间。
-                if task_reply and self.clock.now() >= limit:
+                if isinstance(registered, str):
+                    token.cancel(registered)
+                elif task_reply and self.clock.now() >= limit:
                     token.cancel(await finalization.persist(self.ledger.expire_task, trace))
                 if not registered:
                     token.raise_if_cancelled()
@@ -1964,10 +1968,12 @@ class Agent:
             done, _ = await asyncio.wait(
                 {task, timer, cancelled, *interrupts}, return_when=asyncio.FIRST_COMPLETED
             )
-            if expired_before_dispatch:
-                result_observed = True
+            if expired_before_dispatch or (task_reply and self.clock.now() >= limit):
+                # 同刻就绪的真实结果由 late 审计。尚未派发则没有用量。
+                result_observed = expired_before_dispatch
                 token.cancel(await finalization.persist(self.ledger.expire_task, trace))
-                token.raise_if_cancelled()
+                if task in done:
+                    token.raise_if_cancelled()
             # 分享不等待取消宽限期。finally 立即取消调用，迟到结果只补记用量。
             if share_lead:
                 if any(waiter in done for waiter in interrupts) or task.cancelled():
@@ -2009,6 +2015,9 @@ class Agent:
                     audit_usage(result, "on_time")
 
             await finalization.persist(audit_on_time_model_result)
+            if task_reply and self.clock.now() >= limit:
+                token.cancel(await finalization.persist(self.ledger.expire_task, trace))
+                token.raise_if_cancelled()
             if token.cancelled:
                 finalization.track(self.track(late()))
                 watched = True
