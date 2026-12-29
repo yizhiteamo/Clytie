@@ -4,6 +4,14 @@
 
 一个需求可拆为多个独立验收的里程碑，每个里程碑使用一个实施分支和一个实施 PR，按验收清单给出证据。登记方式见[命名规范](process/naming.md)，历史合并见[里程碑索引](milestones.md)。协作与审查以 [AGENTS.md](../AGENTS.md) 为准。验收、合并及创建 Git tag 均须单独确认。
 
+## Planned work
+
+| ID | Milestone | Short name | Status and scope |
+|---|---|---|---|
+| EXEC-01 | Memory Write Protection After Cancellation | memory-write-protection | Specification approved. Implementation pending. See the [memory specification (Chinese)](architecture/memory-spec.md), §2.6 and §11, item 16. |
+| NEWS-01 | Breaking News Deduplication Across Event Merges | breaking-news-deduplication | Out-of-tree feasibility study only. Prevent duplicate alerts when news events merge. See the [news rules (Chinese)](architecture/content-spec.md). |
+| NEWS-02 | News Judgment Recovery After Restart | news-judgment-recovery | Deferred. Recovery policy pending for judgments without a saved outcome. See the [news rules (Chinese)](architecture/content-spec.md). |
+
 ## 当前状态
 
 - **当前优先项**　普通工具进程隔离试点和 2A 网页文本工具离线验证已完成。下一批是[2B 网页图片隔离](architecture/plugin-isolation-web-images-spec.md)，规格已确认，实施须另行批准。下文各项保留原记录日期。
