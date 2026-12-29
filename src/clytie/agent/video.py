@@ -54,6 +54,12 @@ MESSAGES = {
 }
 
 
+def watch_audit_schema():
+    schema = WATCH.model_dump(mode="json")["parameters"]
+    schema["properties"]["url"]["x-clytie-sensitive"] = True
+    return schema
+
+
 def duration(seconds):
     minutes, seconds = divmod(int(seconds), 60)
     return f"{minutes}分{seconds}秒" if minutes else f"{seconds}秒"
@@ -218,8 +224,6 @@ class VideoService:
                     call_id=call.call_id, status="error", data={}, content="视频编号无效"
                 )
             viewing = Viewing(self, call, *choice)
-        schema = WATCH.model_dump(mode="json")["parameters"]
-        schema["properties"]["url"]["x-clytie-sensitive"] = True
         inv = Invocation(
             companion_id=self.agent.cid, actor=actor, conversation=conversation, trace_id=trace
         )
@@ -231,7 +235,7 @@ class VideoService:
             inv,
             recheck=recheck,
             on_accepted=on_accepted,
-            schema=schema,
+            schema=watch_audit_schema(),
         )
         if isinstance(result, Denial):
             return ToolResult(
