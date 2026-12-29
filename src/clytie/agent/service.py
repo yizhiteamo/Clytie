@@ -28,6 +28,7 @@ from clytie.kernel.ledger import EXEC_TERMINAL
 from clytie.kernel.service import record_scope
 from clytie.kernel.task_card import render_task_card
 from clytie.memory.context import MEMORY_TOOLS, MemoryTaskUnavailable
+from clytie.memory.store import MemoryWriteUnsettled
 from clytie.plugin_host.invocations import Frame
 from clytie.plugin_host.isolated import IsolatedTool, ToolFailure
 from clytie.plugin_host.material_images import HostedToolResult
@@ -2563,6 +2564,7 @@ class Agent:
         except (StorageBusy, StorageCancelled, StorageFailed) as exc:
             code = exc.code
             check_record = isinstance(exc, MemoryTaskUnavailable)
+            unsettled = isinstance(exc, MemoryWriteUnsettled)
 
             def record_storage_failure():
                 with self.ledger.transaction():
@@ -2584,12 +2586,14 @@ class Agent:
                     if stop:
                         token.cancel(stop.value)
                     await self.kernel.complete(trace)
-                else:
+                elif not unsettled:
                     await self.kernel.seal(trace, "error", error={"code": code, "message": ""})
             except Exception:
                 owner = self.kernel.finalizations.get(trace)
-                if not (check_record and owner and owner.failed):
+                if not ((check_record or unsettled) and owner and owner.failed):
                     raise
+                unsettled = True
+            if unsettled:
                 # The failed persistence command retains the finalizer. The
                 # worker can exit without a second seal or a completion event.
                 self.kernel.task_slots.release(trace)

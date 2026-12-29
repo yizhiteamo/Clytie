@@ -23,7 +23,7 @@ from clytie.storage.owner import (
 from .fade import reinforce
 from .origins import scope as origin_scope
 from .retrieval import Retrieval
-from .store import query_tokens, tokens
+from .store import MemoryWriteUnsettled, query_tokens, tokens
 
 
 class MemoryTaskUnavailable(StorageFailed):
@@ -396,7 +396,11 @@ class MemoryContext:
             return await run_sync(self.store, function, *args, **kwargs)
 
         def execute(trace, conversation, actor, call, rows, references, **_):
-            if task_companion is not None and call["tool"] in {"core_remember", "core_forget"}:
+            task_write = task_companion is not None and call["tool"] in {
+                "core_remember",
+                "core_forget",
+            }
+            if task_write:
                 try:
                     stop = self.task_write_stop(trace, task_companion, conversation, actor)
                 except MemoryTaskUnavailable:
@@ -415,6 +419,7 @@ class MemoryContext:
                         rows,
                         failure,
                         references,
+                        task_write=task_write,
                     )
             except Cancelled:
                 return None
@@ -442,7 +447,26 @@ class MemoryContext:
             self.changed()
         return result
 
-    def _execute(self, trace, conversation, actor, call, cancel, rows, failure, references):
+    def _execute(
+        self,
+        trace,
+        conversation,
+        actor,
+        call,
+        cancel,
+        rows,
+        failure,
+        references,
+        *,
+        task_write=False,
+    ):
+        def write(method, *args, **kwargs):
+            if task_write:
+                with self.store.task_write():
+                    method(*args, **kwargs)
+            else:
+                method(*args, **kwargs)
+
         session = self.session(trace)
         cancel.raise_if_cancelled()
         args = dict(call.arguments)
@@ -491,7 +515,8 @@ class MemoryContext:
                         changes["kind"] = original.kind
                         if "visibility" not in args:
                             changes["visibility"] = original.visibility
-                    self.store.revise(
+                    write(
+                        self.store.revise,
                         key,
                         revision,
                         changes,
@@ -502,7 +527,8 @@ class MemoryContext:
                         reason=args.get("reason"),
                     )
                 else:
-                    self.store.write(
+                    write(
+                        self.store.write,
                         {
                             "kind": args["kind"],
                             "content": args["content"],
@@ -539,16 +565,21 @@ class MemoryContext:
                 {"code": "memory_unavailable", "message": ""},
             )
         if self.ledger:
-            with self.ledger.transaction():
-                self.ledger.audit(
-                    "core.tool",
-                    trace_id=trace,
-                    tool=call.tool,
-                    status=status,
-                    error=error,
-                    arguments={"fields": sorted(args)},
-                    result="memory_result",
-                )
+            try:
+                with self.ledger.transaction():
+                    self.ledger.audit(
+                        "core.tool",
+                        trace_id=trace,
+                        tool=call.tool,
+                        status=status,
+                        error=error,
+                        arguments={"fields": sorted(args)},
+                        result="memory_result",
+                    )
+            except Exception:
+                if task_write:
+                    raise MemoryWriteUnsettled() from None
+                raise
         return ToolResult(
             call_id=call.call_id, data={}, status=status, content=content, error=error
         )
