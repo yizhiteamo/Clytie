@@ -75,6 +75,7 @@ from .image_context import (
 )
 from .image_inputs import InvalidImageInput, resolve_image_inputs
 from .judgment import AttentionJudgments
+from .late_result import ReplyCall, has_adjustment
 from .materials import NOTICE, RECALL, Materials, recall_material, source_host
 from .model_outage import ModelOutage, ModelUnreachable
 from .model_session import ChatSessions
@@ -258,10 +259,6 @@ class ReplyContext:
             if missing:
                 append_web(missing)
         return rendered
-
-
-def _has_adjustment(turns):
-    return any(call.tool == self_config.ADJUST.name for turn in turns for call in turn.tool_calls)
 
 
 def invalid_argument_location(schema, error):
@@ -576,6 +573,16 @@ class Agent:
                     *args[1:],
                 )
 
+        if method == "generate" and isinstance(target, ReplyCall):
+            target.sent_tools = args[0].tools
+            # Image tools also validate and audit against the original, frozen
+            # manifest. Never look up a reloaded declaration after generation.
+            target.image_schemas = {
+                name: declaration["parameters"]
+                for name, (_, declaration) in self.declarations().items()
+                if declaration.get("image_input")
+            }
+
         selected = (
             [p.asset for m in args[0].messages for p in m.parts if p.type == "image" and p.asset]
             if method == "generate"
@@ -748,7 +755,8 @@ class Agent:
     def core_tools(self, *, dialogue=True):
         limit = self.config.get("vision", {}).get("max_images", 30)
         specs = [*MEMORY_TOOLS, CANCEL_TASK, RECALL, VIEW, view_tool(limit)]
-        if dialogue and self.config.get("web_image_sharing", {}).get("sources"):
+        # Keep the definition across task promotion. _round_context checks access each round.
+        if self.config.get("web_image_sharing", {}).get("sources"):
             specs.append(web.SHARE)
         if boundary := self.boundary_tool():
             specs.append(boundary)
@@ -1805,7 +1813,8 @@ class Agent:
         retry = None
         ordinal = 0
         while True:
-            route = Call(
+            route = ReplyCall(
+                execution_tools=tuple(specs),
                 plugin=self.config["model"]["plugin"],
                 start=cursor.index,
                 retry_delay=next(delays, None),
@@ -1930,20 +1939,17 @@ class Agent:
             except (Exception, asyncio.CancelledError):
                 return
 
+            content = (
+                None
+                if prepared or share_lead
+                else route.late_content(messages, result, prior_adjustment=prior_adjustment)
+            )
+
             def audit_late_model_result():
                 with self.ledger.transaction():
                     audit_usage(result, "late")
-                    if not prepared and not share_lead:
-                        # The tool arguments or a follow-up reply may contain the
-                        # private reason. Do not store either in a late-result audit.
-                        adjusted = prior_adjustment or _has_adjustment((*messages, result))
-                        self.ledger.audit(
-                            "model.late_result",
-                            trace_id=trace,
-                            content=result.model_dump(
-                                mode="json", include={"finish", "usage"} if adjusted else None
-                            ),
-                        )
+                    if content is not None:
+                        self.ledger.audit("model.late_result", trace_id=trace, content=content)
 
             await finalization.persist(audit_late_model_result)
 
@@ -3215,7 +3221,7 @@ class Agent:
                     token,
                     rewrite=True,
                     snapshot=rewrite_snapshot,
-                    prior_adjustment=snapshot is not None and _has_adjustment(snapshot.messages),
+                    prior_adjustment=snapshot is not None and has_adjustment(snapshot.messages),
                 )
                 if rewrite_snapshot and rewrite_snapshot.images.refused:
                     refused = True
