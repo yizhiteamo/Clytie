@@ -122,6 +122,8 @@
 
 第二阶段三批均限离线验证。2C 规格根据 2B 的实测结果另定。全部完成后，再结合内存、延迟和兼容限制决定是否试行显式启用。
 
+**Offline sequencing exception.** [PLUGIN-02](stateless-tool-updates-spec.md) may test one resident stateless tool in a single host before phase 2C. The full phase 2 requirements still apply before considering explicit enablement. Stateful updates and on-demand startup retain their own acceptance requirements.
+
 每批只替换已验证的路径。过程保持一份配置和业务事实，同一工作不交给两套实现重复执行。按阶段测量整机启动、首次可聊、常驻延迟、峰值内存与换版残留。保留必要跨模块验证，复用已有测试。
 
 本轮不安排自主生活、自动写入断线经历、备份重构、统一资产迁移、全面重写存储接口、强制调整目录、共享插件池或自动下载安装。后续若确需新公共契约、权限或数据格式，先单独核对收益与兼容成本。
