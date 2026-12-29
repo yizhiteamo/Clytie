@@ -135,11 +135,22 @@ async def test_owned_queue_and_cancel_keep_callbacks_on_loop(tmp_path):
 
 async def test_owned_unknown_receipt_never_resends(tmp_path):
     async with owned_kernel(tmp_path) as (kernel, channel):
+        await kernel.start()
         record, _, _ = await new_record(kernel)
         intent = reply(record)
         channel.receipts = ["unknown"]
+        ledger = kernel.ledger
+        reads = []
+
+        def watch(sql):
+            if "FROM intent" in sql and "json_extract(data,'$.trace_id')" in sql:
+                reads.append(ledger.db.in_transaction)
+
+        await run_sync(ledger, lambda: ledger.db.set_trace_callback(watch))
         await kernel.seal(record["trace_id"], "ok", [intent])
         await kernel.delivery.deliver(record["trace_id"])
+        # 登记、取组、开始尝试和收据都按追踪号读，只有取组在事务外。
+        assert reads == [True, False, True, True]
         await kernel.delivery.deliver(record["trace_id"])
         row = await run_sync(kernel.ledger, kernel.ledger.get, "intent", intent.intent_id)
         assert row["status"] == "unknown"

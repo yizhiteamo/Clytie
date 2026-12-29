@@ -534,7 +534,7 @@ class Delivery:
 
     async def _deliver(self, lane, trace, finalization, task_ack):
         async with lane.send:
-            rows = await finalization.read(self.ledger.intents, trace)
+            rows = await finalization.read(self.ledger.delivery_intents, trace)
             return await self._send_groups(rows, finalization, task_ack)
 
     async def _send_groups(self, rows, finalization, task_ack):
