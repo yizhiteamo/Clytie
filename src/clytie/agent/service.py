@@ -27,7 +27,7 @@ from clytie.kernel.feed import feed_conversation
 from clytie.kernel.ledger import EXEC_TERMINAL
 from clytie.kernel.service import record_scope
 from clytie.kernel.task_card import render_task_card
-from clytie.memory.context import MEMORY_TOOLS
+from clytie.memory.context import MEMORY_TOOLS, MemoryTaskUnavailable
 from clytie.plugin_host.invocations import Frame
 from clytie.plugin_host.isolated import IsolatedTool, ToolFailure
 from clytie.plugin_host.material_images import HostedToolResult
@@ -2562,13 +2562,26 @@ class Agent:
             await self.kernel.seal(trace, "cancelled", error={"code": "cancelled", "message": ""})
         except (StorageBusy, StorageCancelled, StorageFailed) as exc:
             code = exc.code
+            check_record = isinstance(exc, MemoryTaskUnavailable)
 
             def audit_storage_failure():
                 with self.ledger.transaction():
                     self.ledger.audit("agent.failed", trace_id=trace, code=code)
+                if check_record:
+                    # Never seal a record whose identity is still unknown.
+                    self.memory.task_write_stop(trace, self.cid, conversation, actor)
 
-            await self.kernel.persist(trace, audit_storage_failure)
-            await self.kernel.seal(trace, "error", error={"code": code, "message": ""})
+            try:
+                await self.kernel.persist(trace, audit_storage_failure)
+                await self.kernel.seal(trace, "error", error={"code": code, "message": ""})
+            except Exception:
+                owner = self.kernel.finalizations.get(trace)
+                if not (check_record and owner and owner.failed):
+                    raise
+                # The failed persistence command retains the finalizer. The
+                # worker can exit without a second seal or a completion event.
+                self.kernel.task_slots.release(trace)
+                self.log.error("agent.settlement_failed", trace_id=trace, code=code)
         except Exception as exc:
             code = (
                 "model_unreachable"
@@ -2835,6 +2848,7 @@ class Agent:
                     call,
                     token,
                     finalization=self.kernel.finalizations.get(trace),
+                    task_companion=self.cid if trace in self.kernel.task_slots.running else None,
                 )
             if call.tool == "core_cancel_task":
                 content = await self.kernel.cancel(

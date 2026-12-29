@@ -6,6 +6,7 @@ import unicodedata
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
+from enum import Enum
 
 from clytie.backup.coordination import run_sync
 from clytie.sdk import Cancelled
@@ -23,6 +24,17 @@ from .fade import reinforce
 from .origins import scope as origin_scope
 from .retrieval import Retrieval
 from .store import query_tokens, tokens
+
+
+class MemoryTaskUnavailable(StorageFailed):
+    """The running task could not be matched to a trustworthy record."""
+
+
+class _WriteStop(Enum):
+    FAILED = StorageFailed.code
+    CANCELLED = "cancelled"
+    DEADLINE = "deadline"
+
 
 MEMORY_TOOLS = (
     ToolSpec(
@@ -326,7 +338,36 @@ class MemoryContext:
                 rows.append((datetime.fromisoformat(record["created_at"]), display))
         return [text for _, text in sorted(rows, reverse=True)[:10]]
 
-    async def execute(self, trace, conversation, actor, call, cancel, *, finalization=None):
+    def task_write_stop(self, trace, companion_id, conversation, actor):
+        try:
+            row = self.ledger.get("record", trace)
+            if not (
+                row
+                and row["trace_id"] == trace
+                and row["companion_id"] == companion_id == self.ledger.companion_id
+                and row["conversation_id"] == conversation.conversation_id
+                and row["scene"] == conversation.scene
+                and row["channel_id"] == conversation.channel_id
+                and row["requester"]["actor_id"] == actor.actor_id
+                and row["requester"]["role"] == actor.role
+                and row["requester"]["channel_id"] == actor.channel_id
+                and row["kind"] == "task"
+                and row["slot_acquired_at"]
+                and row["deadline"]
+                and type(row["cancelled"]) is bool
+            ):
+                raise MemoryTaskUnavailable()
+            if row["cancelled"]:
+                if (row["error"] or {}).get("code") == "deadline":
+                    return _WriteStop.DEADLINE
+                return _WriteStop.CANCELLED
+        except Exception:
+            raise MemoryTaskUnavailable() from None
+        return None
+
+    async def execute(
+        self, trace, conversation, actor, call, cancel, *, finalization=None, task_companion=None
+    ):
         session = self.session(trace)
         cancel.raise_if_cancelled()
         rows, failure = [], None
@@ -355,6 +396,14 @@ class MemoryContext:
             return await run_sync(self.store, function, *args, **kwargs)
 
         def execute(trace, conversation, actor, call, rows, references, **_):
+            if task_companion is not None and call["tool"] in {"core_remember", "core_forget"}:
+                try:
+                    stop = self.task_write_stop(trace, task_companion, conversation, actor)
+                except MemoryTaskUnavailable:
+                    # No commit is outstanding from the failed observation.
+                    return _WriteStop.FAILED
+                if stop is not None:
+                    return stop
             try:
                 with cancellable_storage_commit(cancel):
                     return self._execute(
@@ -382,6 +431,11 @@ class MemoryContext:
                 scene=conversation.scene,
                 conversation_id=conversation.conversation_id,
             )
+        if result is _WriteStop.FAILED:
+            raise MemoryTaskUnavailable()
+        if isinstance(result, _WriteStop):
+            cancel.cancel(result.value)
+            raise Cancelled(result.value)
         if result is None:
             cancel.raise_if_cancelled()
         if result.status == "ok" and call.tool != "core_recall" and self.changed:
