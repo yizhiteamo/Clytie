@@ -50,17 +50,17 @@ def _check_paths(schema, value, *, alternate=False):
         raise ValueError
     declaration_only = alternate or value is _INACTIVE
     for key, child in schema.items():
+        if key == "properties" and not isinstance(child, dict):
+            raise ValueError
         if key in ("oneOf", "anyOf", "allOf"):
             _check_branches(key, child, _INACTIVE if declaration_only else value)
         elif key == "properties" and isinstance(value, dict):
-            if not isinstance(child, dict):
-                raise ValueError
             for name in value.keys() & child.keys():
                 _check_paths(child[name], value[name])
         elif key == "items" and isinstance(value, list):
             for item in value:
                 _check_paths(child, item)
-        elif declaration_only and key == "properties" and isinstance(child, dict):
+        elif declaration_only and key == "properties":
             for sub in child.values():
                 _check_paths(sub, _INACTIVE)
         elif declaration_only and key == "items":

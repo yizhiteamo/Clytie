@@ -212,9 +212,10 @@ async def test_late_tool_arguments_follow_request_and_expire_at_audit_time(tmp_p
     marker = "fictional-private-note"
     arguments = {"text": "keep this", "note": marker}
     call = {"call_id": "first", "tool": "echo", "arguments": arguments}
+    other = {"call_id": "other", "tool": "other_echo", "arguments": arguments}
     late = ModelTurn(
         finish="tool_calls",
-        tool_calls=[{**call, "call_id": "late"}],
+        tool_calls=[{**call, "call_id": "late"}, other],
         usage={"output_tokens": 7},
     )
 
@@ -239,10 +240,19 @@ async def test_late_tool_arguments_follow_request_and_expire_at_audit_time(tmp_p
             "type": "string",
             "x-clytie-sensitive": True,
         }
+        # A malformed property map in the unused alternative must not lose the whole turn.
+        malformed = {
+            "oneOf": [declaration["parameters"], {"type": "array", "allOf": [{"properties": []}]}]
+        }
+        extra = dict(declaration, name="other_echo", parameters=malformed)
         runtime.registrations = tuple(
             replace(r, declaration=declaration) if r is registration else r for r in registrations
-        )
-        agent.declarations = lambda: {**original(), "echo": ("echo-tool", declaration)}
+        ) + (replace(registration, key="other_echo", declaration=extra),)
+        agent.declarations = lambda: {
+            **original(),
+            "echo": ("echo-tool", declaration),
+            "other_echo": ("echo-tool", extra),
+        }
         trace = await agent.receive(event(agent))
         await agent.drain()
         await asyncio.gather(*tuple(agent.kernel.delivery.background))
@@ -253,7 +263,10 @@ async def test_late_tool_arguments_follow_request_and_expire_at_audit_time(tmp_p
         for request in (first, second):
             echo = next(spec for spec in request.tools if spec.name == "echo")
             assert echo.parameters["properties"]["note"]["x-clytie-sensitive"] is True
+            sent = next(s for s in request.tools if s.name == "other_echo")
+            assert thaw(sent.parameters) == malformed
         assert late.tool_calls[0].arguments == arguments
+        assert late.tool_calls[1].arguments == arguments
         usage = usages(agent)
         assert [row["timing"] for row in usage] == ["on_time", "late"]
         assert usage[-1]["output_tokens"] == 7
@@ -266,7 +279,10 @@ async def test_late_tool_arguments_follow_request_and_expire_at_audit_time(tmp_p
 
         row = audit()
         assert row["trace_id"] == trace
-        assert row["content"]["tool_calls"] == [{**call, "call_id": "late", "arguments": expected}]
+        assert row["content"]["tool_calls"] == [
+            {**call, "call_id": "late", "arguments": expected},
+            {**other, "arguments": {}},
+        ]
         assert marker not in str(agent.ledger.rows("audit"))
         assert marker not in str(
             agent.ledger.project(scene="owner_private", conversation_id="owner")
@@ -449,6 +465,13 @@ def test_late_union_checks_all_sensitive_paths():
     for item in (opaque, invalid, {"$ref": "#/$defs/x"}):
         nested = {"type": "array", "allOf": [{"items": item}]}
         assert project({"anyOf": [left, nested]}) == {}
+
+    for malformed in ([], None, False, 1, "invalid"):
+        bad = {"properties": malformed}
+        assert project(bad) == {}
+        assert project({"anyOf": [{"type": "array", "oneOf": [bad]}, left]}) == {}
+    for valid in ({}, {"properties": {}}, {"properties": {"properties": True}}):
+        assert project({"oneOf": [left, {"type": "array", "allOf": [valid]}]}) == expected
 
 
 @pytest.mark.parametrize(
