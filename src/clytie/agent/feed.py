@@ -84,7 +84,9 @@ def audit(ledger, trace, kind, **facts):
         ledger.audit(kind, trace_id=trace, **facts)
 
 
-async def prepare_post(agent, trace, text, assets, token, *, writing_context=None):
+async def prepare_post(
+    agent, trace, text, assets, token, *, writing_context=None, prior_adjustment=False
+):
     if not text.strip():
         raise ValueError("empty_text")
     config = agent.config["feed"]
@@ -108,7 +110,9 @@ async def prepare_post(agent, trace, text, assets, token, *, writing_context=Non
         messages.append(message("system", instruction))
         if body is not None:
             messages.append(message("user", body))
-        turn = await agent.generate(trace, messages, [], target, token, rewrite=True)
+        turn = await agent.generate(
+            trace, messages, [], target, token, rewrite=True, prior_adjustment=prior_adjustment
+        )
         if turn.finish != "stop":
             raise ValueError("feed_rewrite_failed")
         cleaned, control = await agent.clean_outbound_text(trace, turn.text or "", "feed")
@@ -208,7 +212,7 @@ class CachedFeedIntent(FeedIntent):
     payloads: tuple = Field(exclude=True)
 
 
-async def owner_tool(agent, trace, actor, call, images, token):
+async def owner_tool(agent, trace, actor, call, images, token, *, prior_adjustment=False):
     config = agent.config.get("feed")
     delivery = agent.kernel.delivery
 
@@ -296,7 +300,9 @@ async def owner_tool(agent, trace, actor, call, images, token):
                     else:
                         assets.append(slot.asset)
             text, _ = await agent.clean_outbound_text(trace, call.arguments["text"], "feed")
-            intent = await prepare_post(agent, trace, text, assets, token)
+            intent = await prepare_post(
+                agent, trace, text, assets, token, prior_adjustment=prior_adjustment
+            )
             intent = intent.model_copy(
                 update={"context_images": bool(numbers), "intent_id": intent_id}
             )

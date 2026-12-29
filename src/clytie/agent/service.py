@@ -2448,6 +2448,10 @@ class Agent:
                             proactive=proactive_tools,
                             images=images,
                             on_accepted=on_accepted,
+                            # The snapshot already includes the entire batch, even later calls.
+                            prior_adjustment=(
+                                call.tool == "core_post_feed" and has_adjustment(snapshot.messages)
+                            ),
                         )
                     if result.status == "ok" and result.assets:
                         result_assets.append(result.assets)
@@ -2702,6 +2706,7 @@ class Agent:
         proactive=False,
         images=None,
         on_accepted=None,
+        prior_adjustment=False,
     ):
         declaration = self.declarations().get(call.tool)
         heavy = (
@@ -2719,6 +2724,7 @@ class Agent:
             proactive=proactive,
             images=images,
             on_accepted=on_accepted if heavy else None,
+            prior_adjustment=prior_adjustment,
         )
         if call.tool == self_config.ADJUST.name:
             # Only the supervisor's configuration history may retain the reason.
@@ -2754,6 +2760,7 @@ class Agent:
         proactive=False,
         images=None,
         on_accepted=None,
+        prior_adjustment=False,
     ):
         permission_actor = self.proactive_actor(conversation) if proactive else actor
         if call.tool == self_config.ADJUST.name and (
@@ -2817,7 +2824,9 @@ class Agent:
             if call.tool == self_config.ADJUST.name:
                 return await self_config.execute(self, trace, conversation, call, arguments, token)
             if call.tool in {"core_post_feed", "core_delete_feed"}:
-                return await owner_tool(self, trace, actor, call, images, token)
+                return await owner_tool(
+                    self, trace, actor, call, images, token, prior_adjustment=prior_adjustment
+                )
             if call.tool in {"core_remember", "core_forget", "core_recall"}:
                 return await self.memory.execute(
                     trace,
