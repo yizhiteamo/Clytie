@@ -15,6 +15,10 @@ _REFS = {"$ref", "$dynamicRef", "$recursiveRef"}
 _INACTIVE = object()
 
 
+def has_adjustment(turns):
+    return any(call.tool == self_config.ADJUST.name for turn in turns for call in turn.tool_calls)
+
+
 def _has_marker_or_ref(node):
     if isinstance(node, list):
         return any(map(_has_marker_or_ref, node))
@@ -96,12 +100,8 @@ class ReplyCall(Call):
             # ToolCall.arguments is an object. Keep the call without any values.
             return {}
 
-    def late_content(self, messages, result):
-        if any(
-            call.tool == self_config.ADJUST.name
-            for turn in (*messages, result)
-            for call in turn.tool_calls
-        ):
+    def late_content(self, messages, result, *, prior_adjustment=False):
+        if prior_adjustment or has_adjustment((*messages, result)):
             return result.model_dump(mode="json", include={"finish", "usage"})
         content = result.model_dump(mode="json")
         for call in content["tool_calls"]:

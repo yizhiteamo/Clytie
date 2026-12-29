@@ -75,7 +75,7 @@ from .image_context import (
 )
 from .image_inputs import InvalidImageInput, resolve_image_inputs
 from .judgment import AttentionJudgments
-from .late_result import ReplyCall
+from .late_result import ReplyCall, has_adjustment
 from .materials import NOTICE, RECALL, Materials, recall_material, source_host
 from .model_outage import ModelOutage, ModelUnreachable
 from .model_session import ChatSessions
@@ -1661,6 +1661,7 @@ class Agent:
         token,
         *,
         rewrite=False,
+        prior_adjustment=False,
         hide_private=False,
         snapshot=None,
     ):
@@ -1679,6 +1680,7 @@ class Agent:
                     token,
                     finalization,
                     rewrite=rewrite,
+                    prior_adjustment=prior_adjustment,
                     snapshot=snapshot,
                     hide_private=hide_private,
                 )
@@ -1697,6 +1699,7 @@ class Agent:
         finalization,
         *,
         rewrite=False,
+        prior_adjustment=False,
         share_lead=False,
         snapshot=None,
         hide_private=False,
@@ -1804,6 +1807,7 @@ class Agent:
                 record_model_call,
                 snapshot,
                 route,
+                prior_adjustment=prior_adjustment,
             )
 
         retry = None
@@ -1856,6 +1860,8 @@ class Agent:
         record_model_call,
         snapshot,
         route,
+        *,
+        prior_adjustment,
     ):
         trace, messages, limit = request.trace_id, request.messages, request.budget.deadline
         share_lead = purpose == "feed_share_lead"
@@ -1933,7 +1939,11 @@ class Agent:
             except (Exception, asyncio.CancelledError):
                 return
 
-            content = None if prepared or share_lead else route.late_content(messages, result)
+            content = (
+                None
+                if prepared or share_lead
+                else route.late_content(messages, result, prior_adjustment=prior_adjustment)
+            )
 
             def audit_late_model_result():
                 with self.ledger.transaction():
@@ -2438,6 +2448,10 @@ class Agent:
                             proactive=proactive_tools,
                             images=images,
                             on_accepted=on_accepted,
+                            # The snapshot already includes the entire batch, even later calls.
+                            prior_adjustment=(
+                                call.tool == "core_post_feed" and has_adjustment(snapshot.messages)
+                            ),
                         )
                     if result.status == "ok" and result.assets:
                         result_assets.append(result.assets)
@@ -2692,6 +2706,7 @@ class Agent:
         proactive=False,
         images=None,
         on_accepted=None,
+        prior_adjustment=False,
     ):
         declaration = self.declarations().get(call.tool)
         heavy = (
@@ -2709,6 +2724,7 @@ class Agent:
             proactive=proactive,
             images=images,
             on_accepted=on_accepted if heavy else None,
+            prior_adjustment=prior_adjustment,
         )
         if call.tool == self_config.ADJUST.name:
             # Only the supervisor's configuration history may retain the reason.
@@ -2744,6 +2760,7 @@ class Agent:
         proactive=False,
         images=None,
         on_accepted=None,
+        prior_adjustment=False,
     ):
         permission_actor = self.proactive_actor(conversation) if proactive else actor
         if call.tool == self_config.ADJUST.name and (
@@ -2807,7 +2824,9 @@ class Agent:
             if call.tool == self_config.ADJUST.name:
                 return await self_config.execute(self, trace, conversation, call, arguments, token)
             if call.tool in {"core_post_feed", "core_delete_feed"}:
-                return await owner_tool(self, trace, actor, call, images, token)
+                return await owner_tool(
+                    self, trace, actor, call, images, token, prior_adjustment=prior_adjustment
+                )
             if call.tool in {"core_remember", "core_forget", "core_recall"}:
                 return await self.memory.execute(
                     trace,
@@ -3202,8 +3221,16 @@ class Agent:
                 context.append(message("user", text_parts(draft.parts)))
         if context is not None:
             try:
+                # A style rewrite keeps the draft but drops this record's tool history.
                 turn = await self.generate(
-                    trace, context, [], conversation, token, rewrite=True, snapshot=rewrite_snapshot
+                    trace,
+                    context,
+                    [],
+                    conversation,
+                    token,
+                    rewrite=True,
+                    snapshot=rewrite_snapshot,
+                    prior_adjustment=snapshot is not None and has_adjustment(snapshot.messages),
                 )
                 if rewrite_snapshot and rewrite_snapshot.images.refused:
                     refused = True

@@ -205,11 +205,9 @@ async def test_private_prompt_budget_and_lock_dates(dialogue):
     assert "3 次" in section.splitlines()[-1]
 
 
-async def test_proactive_feed_and_background_tasks_exclude_adjustments(dialogue):
-    agent, model, calls = dialogue
-    await agent.submit("owner_private", topic="fictional topic", reason="test", tools=True)
-    await agent.drain()
-    agent.kernel.delivery.channels["fake"] = FeedChannel(agent.clock)
+def enable_feed(agent):
+    channel = FeedChannel(agent.clock)
+    agent.kernel.delivery.channels["fake"] = channel
     agent.config["feed"] = {
         "account": "fake",
         "scene": "public_group",
@@ -217,6 +215,14 @@ async def test_proactive_feed_and_background_tasks_exclude_adjustments(dialogue)
         "max_chars": 30,
     }
     agent.kernel.delivery.feed_config = agent.config["feed"]
+    return channel
+
+
+async def test_proactive_feed_and_background_tasks_exclude_adjustments(dialogue):
+    agent, model, calls = dialogue
+    await agent.submit("owner_private", topic="fictional topic", reason="test", tools=True)
+    await agent.drain()
+    enable_feed(agent)
     await agent.submit_feed(topic="paper", reason="test", tools=True, plugin_id="social-feed")
     await agent.drain()
     both = tool("echo", text="fictional output")
@@ -322,3 +328,48 @@ def test_late_reply_after_adjustment_hides_follow_up_text():
         "finish": "stop",
         "usage": turn.usage.model_dump(mode="json"),
     }
+
+
+@pytest.mark.parametrize("post_feed", [False, True], ids=["reply", "owner-feed"])
+async def test_late_style_rewrite_protects_only_the_record_with_adjustment(dialogue, post_feed):
+    agent, model, calls = dialogue
+    channel = enable_feed(agent) if post_feed else None
+    reason = CHANGE["reason"]
+    draft = f"工具调用 {reason}"
+    result = ModelTurn(finish="stop", text=f"改写 {reason}", usage={"input_tokens": 3})
+
+    async def rewrite(req, cancel):
+        assert reason in text_parts(req.messages[-1].parts)
+        assert not any(msg.tool_calls for msg in req.messages)
+        if post_feed:
+            assert not req.tools and "动态" in text_parts(req.messages[-2].parts)
+        agent.kernel.tokens[req.trace_id].cancel("test")
+        return result
+
+    # Identical text in the next record of the same conversation is ordinary content.
+    model.turns.append(tool(NAME, **CHANGE))
+    for adjusted in (True, False):
+        turn = (
+            tool("core_post_feed", text=draft) if post_feed else {"finish": "stop", "text": draft}
+        )
+        model.turns.extend([turn, rewrite])
+        trace = await reply(agent)
+        await asyncio.gather(*tuple(agent.kernel.delivery.background))
+        assert agent.ledger.get("record", trace)["exec_status"] == "cancelled"
+        audits = [r for r in agent.ledger.rows("audit") if r.get("trace_id") == trace]
+        [late] = [r for r in audits if r["kind"] == "model.late_result"]
+        assert late["content"] == result.model_dump(
+            mode="json", include={"finish", "usage"} if adjusted else None
+        )
+        usage = [r for r in audits if r["kind"] == "model.usage"]
+        assert [(r["purpose"], r["timing"]) for r in usage] == [
+            *([("reply", "on_time")] * (2 if adjusted else 1)),
+            ("rewrite", "late"),
+        ]
+        assert usage[-1]["input_tokens"] == 3
+        if adjusted:
+            assert (CHANGE, True, True) in calls
+            assert reason not in str(audits)
+    if channel is not None:
+        assert not channel.posts and not channel.sent
+    assert reason not in str(agent.log.entries)
