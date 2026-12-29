@@ -124,13 +124,17 @@ def read_manifest(path: Path, *, repo_root: Path | None = None) -> Manifest:
     return Manifest(path.resolve(), freeze(data))
 
 
-def discover(*directories: Path, repo_root: Path | None = None) -> dict[str, Manifest]:
-    result: dict[str, Manifest] = {}
+def discover(
+    *directories: Path, repo_root: Path | None = None, pinned: Manifest | None = None
+) -> dict[str, Manifest]:
+    result = {pinned.id: pinned} if pinned else {}
     issues: list[ConfigIssue] = []
     for directory in directories:
         if not directory.is_dir():
             continue
         for child in sorted(directory.iterdir()):
+            if pinned and child.name == pinned.id:
+                continue
             if not child.is_dir() or child.is_symlink():
                 continue
             path = child / "plugin.json"

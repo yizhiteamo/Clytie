@@ -56,6 +56,7 @@ from .processes import ProcessPool
 from .registry import assemble, transcriber_options, validate_result
 from .snapshots import UpgradeSnapshots, atomic_write, canonical, contained, identifier
 from .support import FileStorage, HostLog, finish_cleanup, json_copy, timed
+from .updates import ToolUpdates
 
 CORE_MODULES = frozenset(
     {
@@ -141,7 +142,7 @@ class Runtime:
     granted_permissions: frozenset[str] = frozenset()
 
 
-class PluginHost(MigrationMixin):
+class PluginHost(MigrationMixin, ToolUpdates):
     failure_type = PluginFailure
     _offline_tools = frozenset()
 
@@ -214,6 +215,8 @@ class PluginHost(MigrationMixin):
         )
         self.manifests = {pid: m for pid, m in self.manifests.items() if pid not in self._excluded}
         self.runtimes = {}
+        if self._update_target:
+            self._accepted_tools = {}
         self.settings, self.private_scenes, self.states = {}, {}, {}
         self.unit_configs, self.identities = {}, {}
         self.recollection_models = {}
@@ -262,6 +265,8 @@ class PluginHost(MigrationMixin):
         self.settings[companion_id] = json_copy(
             {"plugins": plugins or {}, "instance": instance_plugins or {}}
         )
+        if self._tool_update and not self._tool_update.authorized():
+            self._tool_update.withdraw()
         self.private_scenes[companion_id] = tuple(private_scenes)
 
     def allows_video(self, companion_id, plugin_id):
@@ -289,6 +294,7 @@ class PluginHost(MigrationMixin):
         return (
             runtime is not None
             and runtime.status == "active"
+            and (plugin_id != self._update_target or self._tool_active(runtime))
             and all(
                 self.is_active(companion_id, dep, seen)
                 for dep, spec in runtime.manifest.data.get("dependencies", {}).items()
@@ -586,6 +592,12 @@ class PluginHost(MigrationMixin):
         if plan is None:
             raise PlanStale("unknown operation plan")
         plugins = set(plan.steps) | {plan.target}
+        if (
+            self._tool_update
+            and self._update_target in plugins
+            and plan.operation not in {"disable", "uninstall"}
+        ):
+            return OperationBusy({"operation": "tool_update"}).result()
         try:
             with self.operations.hold(plan.companion_id, plugins, plan.operation):
                 if coordinated:
@@ -733,7 +745,7 @@ class PluginHost(MigrationMixin):
         return self._entry(manifest, self._serial)
 
     @staticmethod
-    def _entry(manifest, serial):
+    def _entry(manifest, serial, *, entry_digest=None):
         namespace = f"_clytie_plugin_{serial}_{hashlib.sha256(str(manifest.path).encode()).hexdigest()[:16]}"
         package = ModuleType(namespace)
         package.__path__ = [str(manifest.path.parent)]
@@ -746,7 +758,10 @@ class PluginHost(MigrationMixin):
         module = ModuleType(namespace + "." + module_name)
         module.__file__, module.__package__ = str(source), namespace
         sys.modules[module.__name__] = module
-        exec(compile(source.read_bytes(), str(source), "exec"), module.__dict__)
+        content = source.read_bytes()
+        if entry_digest is not None and hashlib.sha256(content).hexdigest() != entry_digest:
+            raise ValueError("entry digest changed")
+        exec(compile(content, str(source), "exec"), module.__dict__)
         return getattr(module, class_name), namespace
 
     async def _start(
@@ -764,6 +779,13 @@ class PluginHost(MigrationMixin):
         key = companion_id, plugin_id
         isolated = plugin_id in self._offline_tools
         previous = self.runtimes.get(key)
+        if plugin_id == self._update_target and (
+            not isolated
+            or self._tool_closing
+            or self._pending_update_worker()
+            or (previous and previous.status == "active")
+        ):
+            return False
         if previous and isinstance(previous.plugin, IsolatedPackage):
             if previous.plugin.unsettled:
                 return False
@@ -830,6 +852,8 @@ class PluginHost(MigrationMixin):
                         else None
                     )
                     cls = partial(IsolatedPackage, runtime, self.clock, self.log, check, self)
+                    if plugin_id == self._update_target:
+                        cls = partial(cls, entry_digest=self._initial_digest(runtime))
                 else:
                     cls, runtime.module_name = self._load_class(manifest)
                 if key in self.unit_configs:
@@ -1016,6 +1040,8 @@ class PluginHost(MigrationMixin):
         runtime = self.runtimes.get((companion_id, plugin_id))
         if runtime is None or runtime.status not in {"active", "quiescing"}:
             return
+        if self._tool_update and runtime is self._tool_update.runtime and reason != "tool_update":
+            self._tool_update.withdraw()
         _, cancelled = await finish_cleanup(self._stop_runtime(runtime, reason))
         if cancelled:
             raise asyncio.CancelledError
@@ -1029,11 +1055,17 @@ class PluginHost(MigrationMixin):
         runtime.status = "stopping"
         if isinstance(runtime.plugin, IsolatedPackage):
             runtime.plugin.withdrawn.cancel("stopping")
-        await self.emit(
-            companion_id,
-            "plugin.disabled",
-            {"plugin_id": plugin_id, "companion_id": companion_id, "reason": reason},
-        )
+        try:
+            await self.emit(
+                companion_id,
+                "plugin.disabled",
+                {"plugin_id": plugin_id, "companion_id": companion_id, "reason": reason},
+            )
+        except (Exception, asyncio.CancelledError) as exc:
+            if plugin_id != self._update_target:
+                raise
+            self._failure(runtime, "withdraw_notification", exc)
+            runtime.stop_errors.append(type(exc).__name__)
         try:
             # 入站流没有自然结束点，只取消宿主持有的本次取数操作。
             for task in tuple(runtime.feeds):
@@ -1179,6 +1211,8 @@ class PluginHost(MigrationMixin):
             None,
         )
         if expected_tool is not None and registration is not expected_tool:
+            raise ToolFailure()
+        if plugin_id == self._update_target and not self._accepted(registration):
             raise ToolFailure()
         if registration is None or registration.implementation is None:
             raise PluginFailure("not_assembled")
@@ -1578,6 +1612,8 @@ class PluginHost(MigrationMixin):
 
     async def apply_config(self, cid, pid, report):
         """Rebuild one unbound plugin using exactly the validated, saved layers."""
+        if self._tool_update and pid == self._update_target:
+            return OperationBusy({"operation": "tool_update"}).result()
         key = cid, pid
         if not report.valid or key in self.unit_configs or not self.is_active(cid, pid):
             return {"outcome": "rejected"}
@@ -1620,6 +1656,8 @@ class PluginHost(MigrationMixin):
             return {"outcome": "applied"}
 
     async def reconfigure(self, companion_id, plugin_id, config=None):
+        if self._tool_update and plugin_id == self._update_target:
+            return OperationBusy({"operation": "tool_update"}).result()
         try:
             with self.operations.hold(companion_id, [plugin_id], "reload"):
                 return await self._reconfigure_locked(companion_id, plugin_id, config)
@@ -1656,8 +1694,14 @@ class PluginHost(MigrationMixin):
             if self._excluded_file.exists()
             else set()
         )
+        # An external edit is not publication. Unrelated operations and disable
+        # plans must still work even while the staged manifest is incomplete.
+        pinned = self.manifests.get(self._update_target)
         self.manifests = discover(
-            self.repo_root / "plugins", self.home / "plugins", repo_root=self.repo_root
+            self.repo_root / "plugins",
+            self.home / "plugins",
+            repo_root=self.repo_root,
+            pinned=pinned,
         )
         self.manifests = {pid: m for pid, m in self.manifests.items() if pid not in self._excluded}
 
@@ -1690,15 +1734,20 @@ class PluginHost(MigrationMixin):
     async def close(self):
         from clytie.supervisor.common import finish_shutdown
 
+        self._shutdown_updates()
         return await finish_shutdown(self._close_all())
 
     def pending_workers(self, cid):
+        if self._pending_update_worker() and self._cleanup_worker.runtime.companion_id == cid:
+            yield self._update_target
         for (companion, pid), runtime in self.runtimes.items():
             if companion == cid and isinstance(runtime.plugin, IsolatedPackage):
                 if runtime.plugin.unsettled:
                     yield pid
 
     async def _close_all(self):
+        if self._tool_update:
+            await self._tool_update.finished.wait()
         result = {}
         for store in self.upload_stores.values():
             await store.close()

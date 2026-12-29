@@ -445,6 +445,8 @@ class Companion:
             self.kernel.delivery.session_ending = True
 
     async def stop(self, mode="cancel", *, orphan=False):
+        if self.host and self.host._update_target:
+            self.host._shutdown_updates()
         if self.kernel:
             self.kernel.delivery.feed_config = None
         if orphan:
