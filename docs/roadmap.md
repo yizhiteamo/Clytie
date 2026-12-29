@@ -11,6 +11,7 @@
 | EXEC-01 | Memory Write Protection After Cancellation | memory-write-protection | Specification approved. Implementation pending. See the [memory specification (Chinese)](architecture/memory-spec.md), §2.6 and §11, item 16. |
 | NEWS-01 | Breaking News Deduplication Across Event Merges | breaking-news-deduplication | Out-of-tree feasibility study only. Prevent duplicate alerts when news events merge. See the [news rules (Chinese)](architecture/content-spec.md). |
 | NEWS-02 | News Judgment Recovery After Restart | news-judgment-recovery | Deferred. Recovery policy pending for judgments without a saved outcome. See the [news rules (Chinese)](architecture/content-spec.md). |
+| PLUGIN-02 | Live Updates for Stateless Tools | stateless-tool-updates | Offline specification. Implementation pending. One resident tool in one host may be tested ahead of phase 2C. See [joint acceptance H01–H10](architecture/stateless-tool-updates-spec.md#6-joint-acceptance). |
 
 ## 当前状态
 

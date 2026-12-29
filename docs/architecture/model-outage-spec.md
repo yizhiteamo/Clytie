@@ -47,6 +47,8 @@ WebUI 的设置入口在 U1c 中做（webui-spec §14.6）。
 - **记录**：每次重试写审计 `model.retry`，只记 `trace_id`、第几次、上一次的错误码和等待秒数。记录的 `model_calls` 包括重试的次数。
 - 重试的那次调用到了截止时间还没返回，按超时处理，记为 `model_error`，不算连不上（审查时确认，2026-12-10）。
 
+**Offline exception for [PLUGIN-02](stateless-tool-updates-spec.md#2-admission-and-model-requests).** When retrying the same request, remove only a tool authorization that has lapsed during the switch. Keep messages and prior results intact. Never substitute the new worker by name or add a retry.
+
 ## 3. 记为"连不上"
 
 - 重试用完后，最后一次的错误码仍是 `transient` 或 `rate_limited`：这条记录的执行状态为 `error`，`error.code = model_unreachable`。
