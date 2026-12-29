@@ -1,11 +1,13 @@
 """账本封口、原子防重、不可见骨架和重启不重放。"""
 
+import sqlite3
 from uuid import uuid4
 
 import pytest
 
 from clytie.kernel.ledger import Ledger
 from clytie.kernel.projection import redact
+from clytie.sdk.testing import MockClock
 from clytie.sdk.types import DeliveryIntent, Receipt, ToolCall
 
 from .test_kernel_reactions import fixture
@@ -43,6 +45,64 @@ def test_restart_never_replays_and_unknown_never_retries(tmp_path):
         restarted.begin_attempt(first.intent_id)
     assert restarted.restart() == []
     restarted.close()
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [
+        '"trace_id":"A","trace_id":"B"',
+        '"trace_id":"B","trace_id":"A"',
+        r'"trace\u005fid":"A","trace_id":"B","trace_id":"A"',
+        r'"trace\u005fid":"B","trace_id":"A"',
+        r'"trace_id":"\ud800","trace_id":"A"',
+        r'"trace_id\u0000tail":"B","trace_id":"A"',
+    ],
+)
+def test_ambiguous_history_keeps_python_ownership(tmp_path, keys):
+    ledger = Ledger(tmp_path / "ledger.sqlite3", "companion_a", MockClock())
+    a, b = "a" * 32, "b" * 32
+    data = "{" + keys.replace("A", a).replace("B", b) + ',"status":"sent"}'
+    with ledger.transaction():
+        ledger.db.execute("INSERT INTO intent VALUES (?,?)", ("old", data))
+    ledger.restart()
+    # 旧版 SQLite 建索引时对转义键的解释可能与当前版本不同。
+    assert not ledger._intent_index_ready
+    for trace in (a, b):
+        assert ledger.delivery_intents(trace) == ledger.intents(trace)
+    ledger.close()
+
+
+def test_failed_restart_and_noncanonical_write_disable_delivery_index(tmp_path):
+    ledger = Ledger(tmp_path / "ledger.sqlite3", "companion_a", MockClock())
+    trace = "a" * 32
+    row = dict(trace_id=trace, status="sent", nested={"trace_id": "b" * 32})
+    with ledger.transaction():
+        ledger.put("intent", "old", row)
+    assert not ledger._intent_index_ready
+    ledger.restart()
+    assert ledger._intent_index_ready
+
+    def deny_commit(action, name, *_):
+        if action == sqlite3.SQLITE_TRANSACTION and name == "COMMIT":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    ledger.db.set_authorizer(deny_commit)
+    with pytest.raises(sqlite3.DatabaseError):
+        ledger.restart()
+    ledger.db.set_authorizer(lambda *_: sqlite3.SQLITE_OK)
+    assert not ledger._intent_index_ready
+    assert ledger.delivery_intents(trace) == [row]
+    ledger.restart()
+    assert ledger._intent_index_ready
+    with pytest.raises(KeyError, match="trace_id"), ledger.transaction():
+        ledger.put("intent", "unrelated", {"status": "sent"})
+        assert not ledger._intent_index_ready
+        ledger.delivery_intents(trace)
+    assert not ledger._intent_index_ready
+    assert ledger.get("intent", "unrelated") is None
+    assert ledger.delivery_intents(trace) == [row]
+    ledger.close()
 
 
 def test_duplicate_inbound_and_invocation_survive_reopen(tmp_path):

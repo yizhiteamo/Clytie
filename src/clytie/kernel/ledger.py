@@ -1,6 +1,7 @@
 """SQLite 原子账本；事务内没有 await，所有应用时间来自注入时钟。"""
 
 import json
+import re
 import sqlite3
 from collections import deque
 from contextlib import contextmanager, nullcontext
@@ -16,6 +17,25 @@ from .projection import capability_origin, redact, visible
 SCHEMA_VERSION = 6
 EXEC_TERMINAL = {"ok", "error", "denied", "cancelled", "interrupted"}
 INTENT_TERMINAL = {"sent", "failed", "unknown"}
+_TRACE_ID = re.compile("[0-9a-f]{32}")
+# Read the table itself during recovery. A historical expression index may have
+# been built by a different JSON parser. Never decode an unpaired surrogate
+# extracted by SQLite as Python text.
+_RESTART_INTENTS = """
+    SELECT data,
+      CASE WHEN typeof(data)='text' THEN
+        CASE WHEN json_valid(data) THEN
+          CASE WHEN json_type(data,'$.trace_id')='text' THEN
+            CAST(json_extract(data,'$.trace_id') AS BLOB)
+          END
+        END
+      END
+    FROM intent NOT INDEXED ORDER BY rowid
+"""
+_DELIVERY_INTENTS = """
+    SELECT data FROM intent WHERE json_extract(data,'$.trace_id')=?
+       OR json_extract(data,'$.trace_id') IS NULL ORDER BY rowid
+"""
 TABLES = {"inbound", "inbound_media", "record", "invocation", "intent", "attempt", "dedupe"}
 MEDIA_INDEX = """CREATE INDEX media_record ON inbound_media(json_extract(data,'$.record_id'))"""
 ACTIVE_RECORD = (
@@ -92,6 +112,31 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
+def _canonical_trace(trace):
+    return type(trace) is str and _TRACE_ID.fullmatch(trace) is not None
+
+
+def _indexable_intent(row):
+    return (
+        type(row) is dict
+        and all(type(key) is str and "\0" not in key for key in row)
+        and _canonical_trace(row.get("trace_id"))
+    )
+
+
+def _matches_intent_index(raw, row, sql_trace):
+    if type(raw) is not str or not _indexable_intent(row) or row["trace_id"].encode() != sql_trace:
+        return False
+    # Even if today's parsers agree, escaped or repeated keys may have yielded
+    # a different index key at write time. Accept ordinary nested data and text.
+    if "\\u" in raw or raw.count('"trace_id"') != 1:
+        try:
+            return raw == encode(row)
+        except (ValueError, RecursionError):
+            return False
+    return True
+
+
 def dump(value):
     return value.model_dump(mode="json")
 
@@ -115,6 +160,7 @@ class Ledger:
         self.on_visibility_change = None
         self.path, self.companion_id, self.clock = path, companion_id, clock
         self.readonly = readonly
+        self._intent_index_ready = False
         self.coordination = coordination
         if readonly and (path.parent / ".migration.json").exists():
             raise LedgerError("ledger_unavailable", "迁移中或待迁移")
@@ -240,6 +286,8 @@ class Ledger:
 
     def put(self, table, key, value):
         assert table in TABLES
+        if table == "intent" and self._intent_index_ready and not _indexable_intent(value):
+            self._intent_index_ready = False
         self.db.execute(
             f'INSERT INTO "{table}" VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data',
             (key, encode(value)),
@@ -1032,8 +1080,14 @@ class Ledger:
     def intents(self, trace):
         return [r for r in self.rows("intent") if r["trace_id"] == trace]
 
+    def delivery_intents(self, trace):
+        if self.readonly or not self._intent_index_ready or not _canonical_trace(trace):
+            return self.intents(trace)
+        rows = [json.loads(r[0]) for r in self.db.execute(_DELIVERY_INTENTS, (trace,))]
+        return [r for r in rows if r["trace_id"] == trace]
+
     def _aggregate(self, trace):
-        values = [r["status"] for r in self.intents(trace) if not r["status_reaction"]]
+        values = [r["status"] for r in self.delivery_intents(trace) if not r["status_reaction"]]
         status = (
             "none"
             if not values
@@ -1166,7 +1220,18 @@ class Ledger:
                 self.audit("feed.failed", trace_id=intent["trace_id"], reason=code)
             self._aggregate(intent["trace_id"])
 
+    def _restart_intents(self):
+        rows = []
+        eligible = True
+        for raw, sql_trace in self.db.execute(_RESTART_INTENTS):
+            row = json.loads(raw)
+            rows.append(row)
+            if eligible and not _matches_intent_index(raw, row, sql_trace):
+                eligible = False
+        return rows, eligible
+
     def restart(self):
+        self._intent_index_ready = False
         interrupted = []
         with self.transaction():
             self.db.execute(
@@ -1195,7 +1260,8 @@ class Ledger:
                 if a["status"] == "sending":
                     a["status"] = "unknown"
                     self.put("attempt", encode([a["intent_id"], a["n"]]), a)
-            for i in self.rows("intent"):
+            intents, eligible = self._restart_intents()
+            for i in intents:
                 if i["status"] not in INTENT_TERMINAL:
                     if i["kind"] == "feed" and i["status"] == "sending":
                         a = self.get("attempt", encode([i["intent_id"], i["attempts"]]))
@@ -1217,11 +1283,13 @@ class Ledger:
                         status=i["status"],
                     )
                     self._aggregate(i["trace_id"])
+            del intents
             for e in self.rows("inbound"):
                 if e["state"] == "received":
                     e["state"] = "dropped_on_restart"
                     self.put("inbound", e["event_id"], e)
                     self.audit("restart_inbound_dropped", event_id=e["event_id"])
+        self._intent_index_ready = eligible
         return interrupted
 
     def project(self, *, scene, conversation_id, private_scenes=("owner_private",)):
