@@ -2564,16 +2564,28 @@ class Agent:
             code = exc.code
             check_record = isinstance(exc, MemoryTaskUnavailable)
 
-            def audit_storage_failure():
+            def record_storage_failure():
                 with self.ledger.transaction():
                     self.ledger.audit("agent.failed", trace_id=trace, code=code)
                 if check_record:
-                    # Never seal a record whose identity is still unknown.
-                    self.memory.task_write_stop(trace, self.cid, conversation, actor)
+                    # Keep the trusted reread and seal in one owner command so
+                    # a queued cancellation cannot commit between them.
+                    stop = self.memory.task_write_stop(trace, self.cid, conversation, actor)
+                    self.ledger.seal(
+                        trace,
+                        "cancelled" if stop else "error",
+                        error={"code": stop.value if stop else code, "message": ""},
+                    )
+                    return stop
 
             try:
-                await self.kernel.persist(trace, audit_storage_failure)
-                await self.kernel.seal(trace, "error", error={"code": code, "message": ""})
+                stop = await self.kernel.persist(trace, record_storage_failure)
+                if check_record:
+                    if stop:
+                        token.cancel(stop.value)
+                    await self.kernel.complete(trace)
+                else:
+                    await self.kernel.seal(trace, "error", error={"code": code, "message": ""})
             except Exception:
                 owner = self.kernel.finalizations.get(trace)
                 if not (check_record and owner and owner.failed):

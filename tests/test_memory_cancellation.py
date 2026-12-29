@@ -70,6 +70,8 @@ async def owned_agent(tmp_path):
         "unresolved",
         "identity",
         "read",
+        "read_deadline",
+        "read_cancel",
         "write",
     ],
 )
@@ -78,6 +80,9 @@ async def test_task_memory_command(owned_agent, monkeypatch, case):
     kernel, ledger, memory = agent.kernel, agent.ledger, agent.memory
     incoming = event(agent)
     private = "fictional azure sail"
+    deadline = case in {"deadline", "read_deadline"}
+    stopped = case not in {"missing", "identity", "read", "unresolved", "write"}
+    read_error = case in {"read", "unresolved", "read_deadline", "read_cancel"}
     if case in {"confirm", "replace", "forget"}:
         await run_sync(memory.store, lambda: write(agent, private, visibility="private"))
     args = dict(content=private, kind="fact", explicit=True)
@@ -130,12 +135,25 @@ async def test_task_memory_command(owned_agent, monkeypatch, case):
             db = resources.ledger
             row = db.get("record", trace)
             assert row["deadline"] and row["slot_acquired_at"] and not token.cancelled
-            if case in {"missing", "identity", "read", "unresolved"}:
+            if deadline:
+                db.expire_task(trace)
+            elif stopped:
+                result = kernel._cancel_target(
+                    actor,
+                    conversation.conversation_id,
+                    row["task_id"],
+                    None,
+                    None,
+                    conversation.scene,
+                )
+                assert result["cancelled"]
+
+            if read_error or case in {"missing", "identity"}:
                 get = db.get
 
                 def fault(table, key):
                     if table == "record" and key == trace:
-                        if case in {"read", "unresolved"}:
+                        if read_error:
                             raise sqlite3.OperationalError(private)
                         return None if case == "missing" else dict(row, companion_id="other")
                     return get(table, key)
@@ -150,18 +168,6 @@ async def test_task_memory_command(owned_agent, monkeypatch, case):
                     raise sqlite3.OperationalError(private)
 
                 patch.setattr(resources.memory, "write", fail)
-            elif case == "deadline":
-                db.expire_task(trace)
-            else:
-                result = kernel._cancel_target(
-                    actor,
-                    conversation.conversation_id,
-                    row["task_id"],
-                    None,
-                    None,
-                    conversation.scene,
-                )
-                assert result["cancelled"]
             assert not token.cancelled
 
         def enqueue(function, **options):
@@ -202,7 +208,7 @@ async def test_task_memory_command(owned_agent, monkeypatch, case):
     tools = [a for a in audits if a["kind"] == "core.tool"]
     after = snapshot(memory.store.path)
     assert private not in json.dumps(audits)
-    assert row["cancelled"] == (case not in {"write", "missing", "identity", "read"})
+    assert row["cancelled"] == stopped
     assert row["notified"] and len(summaries) == 1
     assert responsibility.released and owner.status()["finalizers"] == 0
     assert trace not in kernel.task_slots.running
@@ -218,11 +224,14 @@ async def test_task_memory_command(owned_agent, monkeypatch, case):
         assert len(after["records"]) == 1 and writes == 1
     assert len(model.requests) == (2 if case in {"forget", "second", "deadline"} else 1)
     assert not channel.sent and not await run_sync(ledger, ledger.intents, trace)
-    fault = case in {"missing", "identity", "read"}
-    assert row["exec_status"] == ("error" if fault else "cancelled")
-    code = "storage_owner_failed" if fault else "deadline" if case == "deadline" else "cancelled"
+    assert row["exec_status"] == summaries[0].status == ("cancelled" if stopped else "error")
+    code = ("deadline" if deadline else "cancelled") if stopped else "storage_owner_failed"
     assert row["error"]["code"] == summaries[0].error_code == code
-    if fault:
-        assert [a["code"] for a in audits if a["kind"] == "agent.failed"] == [code]
-    elif case != "deadline":
-        assert any(a["kind"] == "cancel_requested" and a["allowed"] for a in audits)
+    if read_error or case in {"missing", "identity"}:
+        assert [a["code"] for a in audits if a["kind"] == "agent.failed"] == [
+            "storage_owner_failed"
+        ]
+    if stopped:
+        assert kernel.tokens[trace].reason == code
+        if not deadline:
+            assert any(a["kind"] == "cancel_requested" and a["allowed"] for a in audits)
