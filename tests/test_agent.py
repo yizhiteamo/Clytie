@@ -86,7 +86,7 @@ class Channel:
         return Receipt(intent_id=intent.intent_id, status="sent", at=self.clock.now())
 
 
-async def make_agent(tmp_path, *turns, changes=None, conversations=None, people=None):
+async def make_agent(tmp_path, *turns, changes=None, conversations=None, people=None, storage=None):
     clock = MockClock()
     h = host(tmp_path, clock=clock)
     await enable(h, "echo-tool")
@@ -134,7 +134,10 @@ async def make_agent(tmp_path, *turns, changes=None, conversations=None, people=
         "Fictional persona <!-- private -->fictional private detail<!-- /private -->",
         encoding="utf-8",
     )
-    ledger = Ledger(tmp_path / "companions/companion_a/ledger/ledger.sqlite3", "companion_a", clock)
+    path = tmp_path / "companions/companion_a/ledger/ledger.sqlite3"
+    ledger = (
+        await storage(h, config, instance, path) if storage else Ledger(path, "companion_a", clock)
+    )
     channel = Channel(clock)
     kernel = Kernel(ledger, clock, {"fake": channel}, config=config)
     agent = Agent(kernel, h, config, instance, persona, model=model)

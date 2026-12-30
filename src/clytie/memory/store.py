@@ -6,6 +6,7 @@ import re
 import sqlite3
 import unicodedata
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
@@ -13,12 +14,27 @@ from clytie.backup.coordination import run_sync
 from clytie.plugin_host.memory import current_conversation, current_scene
 from clytie.sdk.context import RevisionConflict
 from clytie.sdk.types import MemoryRecord
-from clytie.storage.owner import before_storage_commit, storage_transaction_rolled_back
+from clytie.storage.owner import (
+    StorageFailed,
+    before_storage_commit,
+    storage_transaction_rolled_back,
+)
 
 from . import origins
 from .errors import MemoryStartupError
 
 BASIS = {"observed": 0, "owner_stated": 1, "owner_confirmed": 2}
+
+
+class MemoryWriteUnsettled(StorageFailed):
+    """The task's memory commit or its tool audit still needs verification."""
+
+
+@dataclass
+class _TaskWrite:
+    # None while the transaction's outcome is unconfirmed.
+    committed: bool | None = False
+    revision: tuple[str, int, str] | None = None
 
 
 def canonical(value):
@@ -64,6 +80,7 @@ class MemoryStore:
         self.config, self.instance = config, instance
         self.changed = None
         self._pending_changed = False
+        self._task_write = None
         self.on_visibility_change = None
         self.transient = transient
         self.coordination = coordination
@@ -180,21 +197,73 @@ class MemoryStore:
         return self.meta("companion_uid")
 
     @contextmanager
+    def task_write(self):
+        """Only the current owner's synchronous remember/forget call holds this scope."""
+        self._task_write = outcome = _TaskWrite()
+        try:
+            yield
+        except Exception as exc:
+            if outcome.committed is None:
+                raise MemoryWriteUnsettled() from None
+            if not outcome.committed:
+                if isinstance(exc, ValueError):
+                    # Only validation at the tool boundary has safe, user-facing text.
+                    raise RuntimeError("memory_write_failed") from None
+                raise
+            # The caller needs only the successful tool status, not the returned record.
+        finally:
+            self._task_write = None
+
+    def _task_commit_applied(self, generation, revision):
+        # An idle rollback cannot confirm the outcome. No other owner command
+        # can intervene between this transaction and these reads.
+        if self.db.in_transaction:
+            raise MemoryWriteUnsettled()
+        current = self.meta("generation")
+        if type(current) is not int or current not in (generation, generation + 1):
+            raise MemoryWriteUnsettled()
+        committed = current == generation + 1
+        if revision is not None:
+            key, number, trace = revision
+            row = self.db.execute(
+                "SELECT trace FROM revisions WHERE record_id=? AND revision=?", (key, number)
+            ).fetchone()
+            if (row is not None) != committed or (row is not None and row[0] != trace):
+                raise MemoryWriteUnsettled()
+        return committed
+
+    @contextmanager
     def transaction(self):
         with self.coordination.commit() if self.coordination else nullcontext():
             self.db.execute("BEGIN IMMEDIATE")
             self._pending_changed = False
             self._revised = False
+            task = self._task_write
+            if task:
+                task.committed = None
+            committing = False
             try:
                 yield
-                self.set_meta("generation", self.meta("generation", 0) + 1)
+                generation = self.meta("generation", 0)
+                self.set_meta("generation", generation + 1)
                 before_storage_commit()
+                committing = True
                 self.db.commit()
-            except BaseException:
+            except BaseException as exc:
                 self.db.rollback()
                 storage_transaction_rolled_back()
-                self._pending_changed = False
-                raise
+                if (
+                    not task
+                    or not isinstance(exc, Exception)
+                    or not committing
+                    or not self._task_commit_applied(generation, task.revision)
+                ):
+                    self._pending_changed = False
+                    if task:
+                        task.committed = False
+                    raise
+            if task:
+                task.committed = True
             changed, self._pending_changed = self._pending_changed, False
             revised = self._revised
         if revised and self.on_visibility_change:
@@ -316,6 +385,8 @@ class MemoryStore:
             import_id=import_id,
         )
         self.mark_backup_dirty()
+        if self._task_write is not None:
+            self._task_write.revision = (record.record_id, record.revision, trace)
         self._pending_changed = True
         return record
 
