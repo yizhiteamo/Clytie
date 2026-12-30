@@ -1069,6 +1069,13 @@ class Ledger:
                 self.audit("late_execution", trace_id=trace, status=status)
                 return False
             if status == "cancelled":
+                if (
+                    r["cancelled"]
+                    and r.get("slot_acquired_at")
+                    and r["deadline"]
+                    and cancellation_reason(r) == "deadline"
+                ):
+                    error = r["error"]
                 r["cancelled"] = True
             if not r["cancelled"]:
                 self._register(r, intents)

@@ -27,7 +27,8 @@ from clytie.kernel.feed import feed_conversation
 from clytie.kernel.ledger import EXEC_TERMINAL
 from clytie.kernel.service import record_scope
 from clytie.kernel.task_card import render_task_card
-from clytie.memory.context import MEMORY_TOOLS
+from clytie.memory.context import MEMORY_TOOLS, MemoryTaskUnavailable
+from clytie.memory.store import MemoryWriteUnsettled
 from clytie.plugin_host.invocations import Frame
 from clytie.plugin_host.isolated import IsolatedTool, ToolFailure
 from clytie.plugin_host.material_images import HostedToolResult
@@ -148,6 +149,15 @@ def plugin_tool(declaration, granted_permissions):
             "description": "要用到的聊天图片编号（#n），按你想要的顺序写",
         }
     return ToolSpec.model_validate(spec)
+
+
+def _tool_call_for_history(call):
+    # The reason belongs to the revision, never to a later model request.
+    if call.tool != "core_forget" or "reason" not in call.arguments:
+        return call
+    arguments = dict(call.arguments)
+    del arguments["reason"]
+    return call.model_copy(update={"arguments": arguments})
 
 
 @dataclass
@@ -2369,7 +2379,7 @@ class Agent:
                         parts=[TextPart(text=turn.text)]
                         if turn.text and on_accepted is None
                         else [],
-                        tool_calls=turn.tool_calls,
+                        tool_calls=[_tool_call_for_history(call) for call in turn.tool_calls],
                     )
                 )
                 next_links = set()
@@ -2562,13 +2572,41 @@ class Agent:
             await self.kernel.seal(trace, "cancelled", error={"code": "cancelled", "message": ""})
         except (StorageBusy, StorageCancelled, StorageFailed) as exc:
             code = exc.code
+            check_record = isinstance(exc, MemoryTaskUnavailable)
+            unsettled = isinstance(exc, MemoryWriteUnsettled)
 
-            def audit_storage_failure():
+            def record_storage_failure():
                 with self.ledger.transaction():
                     self.ledger.audit("agent.failed", trace_id=trace, code=code)
+                if check_record:
+                    # Keep the trusted reread and seal in one owner command so
+                    # a queued cancellation cannot commit between them.
+                    stop = self.memory.task_write_stop(trace, self.cid, conversation, actor)
+                    self.ledger.seal(
+                        trace,
+                        "cancelled" if stop else "error",
+                        error={"code": stop.value if stop else code, "message": ""},
+                    )
+                    return stop
 
-            await self.kernel.persist(trace, audit_storage_failure)
-            await self.kernel.seal(trace, "error", error={"code": code, "message": ""})
+            try:
+                stop = await self.kernel.persist(trace, record_storage_failure)
+                if check_record:
+                    if stop:
+                        token.cancel(stop.value)
+                    await self.kernel.complete(trace)
+                elif not unsettled:
+                    await self.kernel.seal(trace, "error", error={"code": code, "message": ""})
+            except Exception:
+                owner = self.kernel.finalizations.get(trace)
+                if not ((check_record or unsettled) and owner and owner.failed):
+                    raise
+                unsettled = True
+            if unsettled:
+                # The failed persistence command retains the finalizer. The
+                # worker can exit without a second seal or a completion event.
+                self.kernel.task_slots.release(trace)
+                self.log.error("agent.settlement_failed", trace_id=trace, code=code)
         except Exception as exc:
             code = (
                 "model_unreachable"
@@ -2835,6 +2873,7 @@ class Agent:
                     call,
                     token,
                     finalization=self.kernel.finalizations.get(trace),
+                    task_companion=self.cid if trace in self.kernel.task_slots.running else None,
                 )
             if call.tool == "core_cancel_task":
                 content = await self.kernel.cancel(
