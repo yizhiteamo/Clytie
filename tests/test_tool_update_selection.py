@@ -9,6 +9,7 @@ import pytest
 
 from clytie.agent.policy import text_parts
 from clytie.config import thaw
+from clytie.plugin_host.locking import MetadataLockTimeout, file_lock
 from clytie.sdk.types import ModelTurn
 
 from .host_helpers import enable
@@ -63,8 +64,17 @@ async def pilot(tmp_path, monkeypatch):
         await finish(agent)
 
 
-@pytest.mark.parametrize("restart", [False, True])
-async def test_failed_switch_reason_tracks_explicit_lifecycle(pilot, restart):
+@pytest.mark.parametrize(
+    "restart, timeout",
+    [
+        pytest.param(False, None, id="False"),
+        pytest.param(True, None, id="True"),
+        pytest.param(False, "restore_A", id="restore_A"),
+        pytest.param(True, "repair_B", id="repair_B"),
+        pytest.param(False, "healthy", id="healthy"),
+    ],
+)
+async def test_failed_switch_reason_tracks_explicit_lifecycle(pilot, restart, timeout):
     agent, _, _ = pilot
     h, cid = agent.host, agent.cid
     actor = event(agent).message.sender
@@ -81,18 +91,54 @@ async def test_failed_switch_reason_tracks_explicit_lifecycle(pilot, restart):
         assert agent.reason(actor, TOOL) == reason
         assert agent.reason(None, TOOL) == "permission"
 
-    stage(directory)
-    entry.write_bytes(b"raise RuntimeError()\n" + entry.read_bytes())
-    result = await h.update_tool(cid, PACKAGE)
-    assert result.outcome == "failed" and not result.pending
-    check("start_failed")
+    if timeout == "healthy":
+        await h.apply(h.plan_disable(cid, PACKAGE).plan_id)
+        check("disabled")
+    else:
+        stage(directory)
+        candidate = entry.read_bytes()
+        entry.write_bytes(b"raise RuntimeError()\n" + candidate)
+        result = await h.update_tool(cid, PACKAGE)
+        assert result.outcome == "failed" and not result.pending
+        check("start_failed")
+        if timeout == "repair_B":
+            entry.write_bytes(candidate)
+        elif restart or timeout == "restore_A":
+            entry.write_bytes(original[0])
+            manifest.write_bytes(original[1])
+    if timeout:
+        versions = h._versions_path(cid)
+        before = versions.read_bytes()
+        plan = h.plan_enable(cid, PACKAGE)
+        with file_lock(versions.with_suffix(".lock"), {"operation": "version_record"}):
+            task = asyncio.create_task(h.apply(plan.plan_id))
+            await wait_for(lambda: task.done() or h.runtimes[cid, PACKAGE].registrations)
+            assert not task.done()
+            runtime = h.runtimes[cid, PACKAGE]
+            assert runtime.plugin.process.returncode is None
+            await h.clock.advance_and_drain(5)
+            await wait_for(task.done)
+            with pytest.raises(MetadataLockTimeout) as caught:
+                await task
+        assert caught.value.enabled == () and caught.value.patch == {"plugins": {}}
+        assert versions.read_bytes() == before
+        assert runtime.status == "disabled" and runtime.plugin.exited_cleanly
+        assert PACKAGE not in h.pending_workers(cid)
+        assert h.events[-1].name == "plugin.disabled"
+        assert h.events[-1].payload["reason"] == "version_record_timeout"
+        assert h.settings[cid]["plugins"][PACKAGE]["enabled"] is (timeout != "healthy")
+        assert (runtime.registrations, agent.reason(actor, TOOL)) == ((), "disabled")
+        check("disabled")
+        if timeout == "healthy":
+            assert PACKAGE not in h.plan_disable(cid, PACKAGE).steps
+            return
+        assert PACKAGE in h.plan_disable(cid, PACKAGE).steps
     if restart:
-        entry.write_bytes(original[0])
-        manifest.write_bytes(original[1])
         await enable(h, PACKAGE)
         check(None)
     disabled = await h.apply(h.plan_disable(cid, PACKAGE).plan_id)
     assert disabled["patch"]["plugins"][PACKAGE]["enabled"] is False
+    assert h.settings[cid]["plugins"][PACKAGE]["enabled"] is False
     assert h.runtimes[cid, PACKAGE].status == "disabled"
     check("disabled")
     assert any(f["point"] == "update_start" for f in h.failures)

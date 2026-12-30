@@ -522,13 +522,21 @@ class PluginHost(MigrationMixin, ToolUpdates):
             steps = tuple(
                 sorted((pid for pid in depths if pid in active), key=lambda p: (-depths[p], p))
             )
-            # A failed private start has already stopped A but left enabled intent.
+            # Both exits can leave enabled intent without an active worker.
+            runtime = self.runtimes.get((companion_id, target))
             if (
                 target == self._update_target
                 and target not in steps
-                and self.states.get(companion_id, {}).get(target, {}).get("status")
-                == "start_failed"
                 and self.settings[companion_id]["plugins"].get(target, {}).get("enabled")
+                and (
+                    self.states.get(companion_id, {}).get(target, {}).get("status")
+                    == "start_failed"
+                    or (
+                        runtime is not None
+                        and runtime.status == "disabled"
+                        and runtime.failure_code == "version_record_timeout"
+                    )
+                )
             ):
                 steps += (target,)
         settings = (
@@ -1014,6 +1022,17 @@ class PluginHost(MigrationMixin, ToolUpdates):
                 )
 
             _, cancelled_during_cleanup = await finish_cleanup(cleanup_start())
+            if (
+                metadata_timeout
+                and plugin_id == self._update_target
+                and self.runtimes.get(key) is runtime
+                and runtime.status == "disabled"
+                and isinstance(runtime.plugin, IsolatedPackage)
+                and runtime.plugin.exited_cleanly
+                and not self._pending_update_worker()
+            ):
+                runtime.failure_code = "version_record_timeout"
+                self._clear_tool_failure(companion_id, plugin_id)
             self._failure(runtime, "start", exc)
             if cancelled_during_cleanup:
                 raise asyncio.CancelledError
