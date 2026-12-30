@@ -95,9 +95,17 @@ async def test_inspection_is_read_only_and_consumed_plans_cannot_launch(tmp_path
         with monkeypatch.context() as patch:
             patch.setitem(h.settings[CID]["plugins"][PACKAGE], "config", {"other": True})
             assert (await h.update_tool(*KEY)).outcome == "rejected"
-        with monkeypatch.context() as patch:
-            patch.setattr(h, "_version", lambda *_: None)
+        versions = h._versions_path(CID)
+        raw = versions.read_bytes()
+        for invalid in (
+            b"{}",
+            b'{"sample-tool":{"plugin_version":"1.2.0","data_version":1},' + raw[1:],
+            raw.replace(b'"plugin_version":', b'"plugin_version":"1.2.0","plugin_version":'),
+        ):
+            versions.write_bytes(invalid)
             assert (await h.update_tool(*KEY)).outcome == "rejected"
+            assert versions.read_bytes() == invalid and old.ready
+        versions.write_bytes(raw)
         plan = h.plan_tool_update(*KEY)
         entry.write_bytes(candidate + b"\nraise RuntimeError()")
         assert (await h.apply_tool_update(plan)).outcome == "rejected"
@@ -132,13 +140,14 @@ async def test_entry_drift_after_exit_blocks_creation(tmp_path, monkeypatch):
 
 
 @asynccontextmanager
-async def record(h, tmp_path):
+async def record(h, tmp_path, reg=None):
     kernel, _, _ = setup(tmp_path, clock=h.clock)
     kernel.reactions.enabled = False
     owner = OwnedFinalization(kernel.delivery)
     try:
         _, inv, _ = await new_record(kernel)
-        (reg,) = h.registrations(CID, "tool")
+        if reg is None:
+            (reg,) = h.registrations(CID, "tool")
 
         async def call():
             return await invoke_worker(kernel, h, reg, inv, "work", finalization=owner)
@@ -219,6 +228,7 @@ async def test_close_keeps_accepted_work_through_finalization(tmp_path, monkeypa
         "revoke",
         "shutdown",
         "conflict",
+        "conflict_drift",
         "drift",
     ],
 )
@@ -261,10 +271,26 @@ async def test_drain_has_one_owner_and_does_not_cancel_work(tmp_path, monkeypatc
                 "outcome"
             ] == "operation_in_progress"
             assert (await h.reconfigure(*KEY))["outcome"] == "operation_in_progress"
-            with h.operations.hold(CID, [PACKAGE], "backup_online"):
+            if action == "conflict_drift":
+                await h._write_version(*KEY, {"plugin_version": "1.1.0", "data_version": 1})
+            with h.operations.hold(CID, [PACKAGE], "backup_online"), monkeypatch.context() as patch:
+                patch.setattr(h.journals, "path", lambda *_: pytest.fail("unlocked inspection"))
                 owner.release()
                 await wait_for(update.done)
                 assert isinstance((await update).error, OperationBusy)
+                assert not h.registrations(CID, "tool")
+            other = tmp_path / "fresh"
+            other.mkdir()
+            async with record(h, other, plan.registration) as (fresh, invoke, _):
+                reply = await invoke()
+                if action == "conflict":
+                    assert reply.content == "1.0.0:work"
+                    (claim,) = fresh.ledger.rows("invocation")
+                    assert claim["trace_id"] != row["trace_id"]
+                    await fresh.seal(claim["trace_id"], "ok")
+                else:
+                    assert reply.reason_code == "maintenance"
+                    assert not fresh.ledger.rows("invocation") and not h.registrations(CID, "tool")
         await wait_for(update.done)
         result = await update
         if action == "before":
@@ -272,8 +298,10 @@ async def test_drain_has_one_owner_and_does_not_cancel_work(tmp_path, monkeypatc
         else:
             assert result.outcome == ("timed_out" if action in {"equal", "after"} else "abandoned")
             assert result.write == "none" and plan.candidate is None
-            assert result.available == (action not in {"disable", "shutdown", "revoke", "drift"})
-            if action not in {"equal", "after", "conflict", "drift"}:
+            assert result.available == (
+                action not in {"disable", "shutdown", "revoke", "drift", "conflict_drift"}
+            )
+            if action not in {"equal", "after", "conflict", "drift", "conflict_drift"}:
                 assert not owner.released
         assert not h.tool_maintenance(*KEY) and not h.operations.owners
 
@@ -296,7 +324,7 @@ async def waiting_for_version(h):
             await wait_for(task.done)
 
 
-@pytest.mark.parametrize("fault", ["timeout", "cancel", "exit", "shutdown"])
+@pytest.mark.parametrize("fault", ["timeout", "cancel", "exit", "shutdown", "data", "duplicate"])
 async def test_private_worker_while_waiting_for_version(tmp_path, monkeypatch, fault):
     async with running(tmp_path, monkeypatch) as (h, old, directory):
         before = recorded(h)
@@ -312,7 +340,12 @@ async def test_private_worker_while_waiting_for_version(tmp_path, monkeypatch, f
                     method="prepare",
                     expected_tool=candidate.runtime.registrations[0],
                 )
-            if fault == "timeout":
+            versions = h._versions_path(CID)
+            if fault == "data":
+                (h.snapshots.state_path(*KEY) / "fixture.txt").write_bytes(b"fictional")
+            elif fault == "duplicate":
+                versions.write_bytes(b'{"sample-tool":{},' + versions.read_bytes()[1:])
+            elif fault == "timeout":
                 await h.clock.advance_and_drain(5)
             elif fault == "cancel":
                 task.cancel()
@@ -321,7 +354,10 @@ async def test_private_worker_while_waiting_for_version(tmp_path, monkeypatch, f
                 await wait_for(lambda: candidate.withdrawn.cancelled)
             else:
                 await h.close()
-            await wait_for(task.done)
+            unchanged = versions.read_bytes()
+            if fault not in {"data", "duplicate"}:
+                await wait_for(task.done)
+        assert versions.read_bytes() == unchanged
         result = h.last_tool_update
         if fault == "cancel":
             with pytest.raises(asyncio.CancelledError):
@@ -338,7 +374,7 @@ async def test_private_worker_while_waiting_for_version(tmp_path, monkeypatch, f
         assert lifecycle(h) == ["plugin.enabled", "plugin.disabled"]
 
 
-@pytest.mark.parametrize("fault", ["ack", "readback", "revoke", "exit", "observer"])
+@pytest.mark.parametrize("fault", ["ack", "readback", "ambiguous", "revoke", "exit", "observer"])
 async def test_version_record_does_not_publish_a_worker(tmp_path, monkeypatch, fault):
     async with running(tmp_path, monkeypatch) as (h, old, directory):
         stage(directory)
@@ -351,9 +387,12 @@ async def test_version_record_does_not_publish_a_worker(tmp_path, monkeypatch, f
 
         def commit(*args, **kwargs):
             write(*args, **kwargs)
-            if fault in {"ack", "readback"}:
+            if fault in {"ack", "readback", "ambiguous"}:
                 if fault == "readback":
-                    monkeypatch.setattr(h, "_version", unreadable)
+                    monkeypatch.setattr(updates, "atomic_read", unreadable)
+                if fault == "ambiguous":
+                    path = h._versions_path(CID)
+                    path.write_bytes(b'{"sample-tool":{},' + path.read_bytes()[1:])
                 raise OSError("acknowledgement lost")
             if fault == "revoke":
                 h.configure(CID, plugins={PACKAGE: {"enabled": False}})
@@ -378,7 +417,7 @@ async def test_version_record_does_not_publish_a_worker(tmp_path, monkeypatch, f
             monkeypatch.setattr(plan, "record", after_commit)
         result = await h.apply_tool_update(plan)
         assert recorded(h)[PACKAGE] == {"plugin_version": "2.0.0", "data_version": 1}
-        assert result.write == ("uncertain" if fault == "readback" else "recorded")
+        assert result.write == ("uncertain" if fault in {"readback", "ambiguous"} else "recorded")
         assert not result.pending and old.exited_cleanly
         assert observed[0] == ("plugin.disabled", False, "1.0.0")
         if fault == "observer":

@@ -16,7 +16,7 @@ from .locking import MetadataLockTimeout, OperationBusy
 from .manifests import read_manifest
 from .memory import bind_scene
 from .registry import assemble
-from .snapshots import atomic_write, canonical, contained
+from .snapshots import atomic_read, atomic_write, canonical, contained
 from .support import finish_cleanup, timed
 
 
@@ -34,7 +34,7 @@ def version_entry(manifest):
 
 def unique_fields(pairs):
     result = dict(pairs)
-    require(len(result) == len(pairs), "ambiguous_manifest")
+    require(len(result) == len(pairs), "ambiguous_object")
     return result
 
 
@@ -181,45 +181,63 @@ class ToolUpdate:
                 and self.registration.implementation.package is self.worker,
                 "stale_generation",
             )
-        self.check_state(expected)
+        versions = self.check_state(expected)
         require(not h._config(cid, self.manifest) and not self.runtime.ctx.config, "config_changed")
         h._check_tool_graph(self.manifest)
         if inspect_source:
             source(h, self.manifest, checked=self.digests)
         self.check_candidate()
+        return versions
+
+    def versions(self):
+        # Reject duplicates at every depth before comparing or rewriting any entry.
+        values = json.loads(
+            atomic_read(self.host._versions_path(self.cid)), object_pairs_hook=unique_fields
+        )
+        require(isinstance(values, dict), "invalid_version_record")
+        return values
 
     def check_state(self, expected):
         h, cid, pid = self.host, self.cid, self.pid
         h.operations.require(cid, pid)
+        versions = self.versions()
         require(
             not h.journals.path(cid, pid).exists()
             and h.snapshots.state_path(cid, pid).is_dir()
             and h.backup_support(cid, pid)["supported"]
-            and canonical(h._version(cid, pid)) == canonical(expected),
+            and canonical(versions.get(pid)) == canonical(expected),
             "inconsistent_state",
         )
+        return versions
 
     def check_reopening(self):
         # A change to the staged entry alone cannot invalidate resident A.
         # Its original registration and the state it owns still have to match.
         h = self.host
-        if self.stopping or h._tool_closing or not h.is_active(self.cid, self.pid):
-            return
         try:
             with h.operations.hold(self.cid, [self.pid], "check_tool"):
                 self.check_state(self.before)
                 h._check_tool_graph(self.original)
                 require(
-                    any(r is self.registration for r in self.runtime.registrations),
+                    h.runtimes.get((self.cid, self.pid)) is self.runtime
+                    and self.runtime.manifest is self.original
+                    and self.runtime.plugin is self.worker
+                    and self.settings() == self.intent
+                    and not h._config(self.cid, self.original)
+                    and any(r is self.registration for r in self.runtime.registrations)
+                    and self.registration.implementation.package is self.worker,
                     "stale_generation",
                 )
         except OperationBusy:
-            # No independent operation is undone. In particular a concurrent
-            # capture owns its lock and does not revoke a valid registration.
-            return
+            # No waiting or unlocked recovery reads. Retry on the next
+            # availability check, without interrupting an already accepted call.
+            h._reopening = self
+            return h._accepted(self.registration)
         except Exception as exc:
             h._blocked_worker = self.worker
             h._failure(self.runtime, "update_reopen", exc)
+        h._reopening = None
+        return h._blocked_worker is not self.worker
 
     def check_candidate(self):
         h, cid = self.host, self.cid
@@ -347,11 +365,7 @@ class ToolUpdate:
         after = version_entry(self.manifest)
         try:
             async with h.operations.metadata(cid):
-                versions = h._read_versions(cid)
-                require(canonical(versions.get(pid)) == canonical(self.before), "version_changed")
-                require(self.authorized(), "update_withdrawn")
-                source(h, self.manifest, checked=self.digests)
-                self.check_candidate()
+                versions = self.validate(self.before)
                 versions[pid] = after
                 self.result.write = "uncertain"
                 atomic_write(h._versions_path(cid), canonical(versions), retry_sharing=True)
@@ -361,10 +375,10 @@ class ToolUpdate:
                 # Readback only resolves the disk observation. It never
                 # recovers the right to publish this attempt.
                 try:
-                    actual = h._version(cid, pid)
-                    if actual == self.before:
+                    actual = canonical(self.versions().get(pid))
+                    if actual == canonical(self.before):
                         self.result.write = "unchanged"
-                    elif actual == after:
+                    elif actual == canonical(after):
                         self.result.write = "recorded"
                 except Exception:
                     pass
@@ -387,7 +401,7 @@ class ToolUpdate:
 class ToolUpdates:
     # Only the offline fixture selects a package, in addition to isolation.
     _update_target = _tool_update = _planned_update = _cleanup_worker = None
-    _blocked_worker = None
+    _blocked_worker = _reopening = None
     _tool_closing = False
     last_tool_update = None
 
@@ -436,6 +450,11 @@ class ToolUpdates:
             and not runtime.ctx.config
             and not runtime.granted_permissions
             and self._tool_enabled(runtime.companion_id, runtime.manifest.id)
+            and (
+                not self._reopening
+                or self._reopening.worker is not runtime.plugin
+                or self._reopening.check_reopening()
+            )
         )
 
     def _pending_update_worker(self):
@@ -459,6 +478,7 @@ class ToolUpdates:
             or (self._tool_update and self._tool_update.result.outcome != "published")
             or reg.plugin_id != self._update_target
             or not self.is_active(cid, reg.plugin_id)
+            or (self._reopening and self._reopening.registration is reg)
             or not any(r is reg for r in self.runtimes[cid, reg.plugin_id].registrations)
         ):
             return False
@@ -549,7 +569,12 @@ class ToolUpdates:
             if isinstance(exc, asyncio.CancelledError):
                 raise
         finally:
-            if self._tool_update is plan:
+            if (
+                self._tool_update is plan
+                and not plan.stopping
+                and not self._tool_closing
+                and self.is_active(plan.cid, plan.pid)
+            ):
                 plan.check_reopening()
             self._tool_update = None
             self.last_tool_update = result
