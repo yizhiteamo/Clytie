@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from clytie.agent.policy import text_parts
 from clytie.backup.coordination import run_sync
 from clytie.storage.owner import StorageOwner
 from clytie.storage.runtime import CompanionResources, bind_handles
@@ -104,6 +105,10 @@ def enqueue_cancel(loop, owner, cancel, calls, monkeypatch):
         "cancel_limit",
         "cancel_hidden",
         "cancel_rollback",
+        "denied",
+        "miss",
+        "other",
+        "past",
         "queued_first",
         "queued_late",
     ],
@@ -126,7 +131,8 @@ async def test_task_memory_command(owned_agent, monkeypatch, case):
     calls, attempts, target_reads = [], [], []
     queued = case in {"queued_first", "queued_late"}
     deadline = case in {"deadline", "read_deadline"}
-    stopped = case not in {
+    allowed_write = case in {"denied", "miss", "other", "past"}
+    stopped = not allowed_write and case not in {
         "missing",
         "identity",
         "read",
@@ -192,6 +198,29 @@ async def test_task_memory_command(owned_agent, monkeypatch, case):
             assert row["deadline"] and row["slot_acquired_at"] and not token.cancelled
             if deadline:
                 db.expire_task(trace)
+            elif case == "past":
+                with db.transaction():
+                    row["deadline"] = "1999-01-01T00:00:00+00:00"
+                    db.put("record", trace, row)
+            elif allowed_write:
+                sender, target = actor, row["task_id"]
+                if case == "denied":
+                    sender = actor.model_copy(update={"actor_id": "member", "role": "member"})
+                else:
+                    target = "abcdefab" if target != "abcdefab" else "abcdefac"
+                    if case == "other":
+                        other = db.open_record(conversation=conversation)
+                        other.update(task_id=target, kind="task")
+                        with db.transaction():
+                            db.put("record", other["trace_id"], other)
+                result = kernel._cancel_target(
+                    sender, conversation.conversation_id, target, None, None, conversation.scene
+                )
+                if case == "other":
+                    assert result["cancelled"] and result["trace_id"] == other["trace_id"]
+                    assert db.get("record", other["trace_id"])["cancelled"]
+                else:
+                    assert result == ("denied" if case == "denied" else "not_found")
             elif case == "cancel_rollback":
                 with pytest.raises(RuntimeError, match="rollback"):
                     with db.transaction():
@@ -324,6 +353,15 @@ async def test_task_memory_command(owned_agent, monkeypatch, case):
     assert row["notified"] and len(summaries) == 1
     assert responsibility.released and owner.status()["finalizers"] == 0
     assert trace not in kernel.task_slots.running
+    if allowed_write:
+        assert session.writes == len(changes) == len(after["records"]) == 1
+        assert [(r[1], r[7]) for r in after["revisions"]] == [(1, trace)]
+        assert [(a["trace_id"], a["status"]) for a in tools] == [(trace, "ok")]
+        cancels = [a for a in audits if a["kind"] == "cancel_requested"]
+        assert [a["allowed"] for a in cancels] == {"other": [True], "denied": [False]}.get(case, [])
+        if case == "past":
+            assert row["deadline"] < tools[0]["at"]
+        return
     if case == "cancel_rollback":
         assert row["exec_status"] == "ok" and len(model.requests) == 2 and len(channel.sent) == 1
         assert session.writes == len(changes) == len(after["records"]) == 1
@@ -360,6 +398,70 @@ async def test_task_memory_command(owned_agent, monkeypatch, case):
             assert any(a["kind"] == "cancel_requested" and a["allowed"] for a in audits)
     if case == "queued_late":
         assert not kernel.tokens[trace].cancelled
+
+
+@pytest.mark.parametrize("case", ["forget", "bad_forget", "bad_replace"])
+async def test_memory_target_privacy(owned_agent, monkeypatch, case):
+    agent, channel, model, owner = owned_agent
+    memory = agent.memory
+    text, label = "虚构纸鸢和望远镜", "[记忆1]"
+    reason, marker = "fictional private reason", "fictional malformed field"
+    await run_sync(memory.store, lambda: write(agent, text, explicit=True, visibility="private"))
+    batch = tool_turn(text="")
+    replace = case == "bad_replace"
+    change = (
+        tool("core_remember", replaces=label, kind="fact", content="虚构纸鸢和指南针")
+        if replace
+        else tool("core_forget", target=label, reason=reason)
+    )
+    batch["tool_calls"].extend(change["tool_calls"])
+    model.turns.extend([batch, FINAL])
+    execute = memory.execute
+    attempts = []
+
+    async def intercept(trace, conversation, actor, call, token, **kwargs):
+        key, revision = memory.session(trace).references[label]
+        assert revision == 1 and kwargs["task_companion"] == agent.cid
+        attempts.append(dict(call.arguments))
+
+        def corrupt(resources, command):
+            db = resources.memory.db
+            row = json.loads(
+                db.execute("SELECT data FROM records WHERE id=?", (key,)).fetchone()[0]
+            )
+            row["content"] = {marker: 1}
+            with db:
+                db.execute("UPDATE records SET data=? WHERE id=?", (json.dumps(row), key))
+
+        if case != "forget":
+            await owner.execute(corrupt)
+        return await execute(trace, conversation, actor, call, token, **kwargs)
+
+    monkeypatch.setattr(memory, "execute", intercept)
+    trace = await agent.receive(event(agent, text))
+    await agent.drain()
+    assert attempts == [change["tool_calls"][0]["arguments"]]
+    assert len(model.requests) == 2 and len(channel.sent) == 1
+    audits = await run_sync(agent.ledger, agent.ledger.rows, "audit")
+    assert_private(agent, audits, reason, marker)
+    (result,) = [a for a in audits if a["kind"] == "core.tool"]
+    assert result["trace_id"] == trace and result["tool"] == change["tool_calls"][0]["tool"]
+    messages = model.requests[-1].messages
+    calls = [c for m in messages for c in m.tool_calls]
+    replies = [m for m in messages if m.role == "tool"]
+    assert [c.call_id for c in calls] == [m.tool_call_id for m in replies] == ["first", "fake-call"]
+    assert calls[0].model_dump() == batch["tool_calls"][0]
+    assert calls[1].arguments == (attempts[0] if replace else {"target": label})
+    assert reason not in str(model.requests) and marker not in str(model.requests)
+    revisions = snapshot(memory.store.path)["revisions"]
+    if case == "forget":
+        assert result["status"] == "ok" and len(revisions) == 2
+        assert revisions[-1][7] == trace and revisions[-1][-1] == reason
+        assert text_parts(replies[-1].parts) == "已经不会再提了"
+    else:
+        assert result["status"] == "error" and result["error"]["code"] == "memory_unavailable"
+        assert len(revisions) == 1 and text_parts(replies[-1].parts) == "这次没有记住，请稍后再试"
+        assert [e[0] for e in agent.log.entries if e[1] == "memory.operation_failed"] == ["warning"]
 
 
 @pytest.mark.parametrize("case", ["rollback", "lost_ack", "after", "unknown", "audit"])

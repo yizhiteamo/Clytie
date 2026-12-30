@@ -151,6 +151,15 @@ def plugin_tool(declaration, granted_permissions):
     return ToolSpec.model_validate(spec)
 
 
+def _tool_call_for_history(call):
+    # The reason belongs to the revision, never to a later model request.
+    if call.tool != "core_forget" or "reason" not in call.arguments:
+        return call
+    arguments = dict(call.arguments)
+    del arguments["reason"]
+    return call.model_copy(update={"arguments": arguments})
+
+
 @dataclass
 class ReplyContext:
     source: list[ChatMessage]
@@ -2370,7 +2379,7 @@ class Agent:
                         parts=[TextPart(text=turn.text)]
                         if turn.text and on_accepted is None
                         else [],
-                        tool_calls=turn.tool_calls,
+                        tool_calls=[_tool_call_for_history(call) for call in turn.tool_calls],
                     )
                 )
                 next_links = set()

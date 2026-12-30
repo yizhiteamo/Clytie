@@ -506,7 +506,11 @@ class MemoryContext:
                             "visibility": args.get("visibility", "private"),
                         }
                     )
-                    original = self.store.get_raw(key)
+                    try:
+                        original = self.store.get_raw(key)
+                    except ValueError:
+                        # Decoding errors may include private fields, unlike tool limits.
+                        raise RuntimeError("memory_target_unavailable") from None
                     if (
                         call.tool == "core_remember"
                         and original is not None
