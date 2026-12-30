@@ -13,7 +13,7 @@ from clytie.plugin_host import updates
 from clytie.plugin_host.isolated import ToolFailure
 from clytie.plugin_host.locking import MetadataLockTimeout, OperationBusy, file_lock
 
-from .host_helpers import plugin
+from .host_helpers import ROOT, MockClock, PluginHost, plugin
 from .manifest_reuse import reuse_repository_manifests  # noqa: F401
 from .test_isolated_calls import invoke_worker
 from .test_isolated_tools import observe_echo, script, wait_for
@@ -22,6 +22,7 @@ from .test_storage_agent_lifecycle import inbound, ready_runtime
 from .tool_update_helpers import (
     PACKAGE,
     TOOL,
+    install,
     lifecycle,
     recorded,
     running,
@@ -33,6 +34,22 @@ from .tool_update_helpers import (
 CID = "companion_a"
 KEY = (CID, PACKAGE)
 pytestmark = pytest.mark.usefixtures("reuse_repository_manifests")
+
+
+@pytest.mark.parametrize("pilot", [False, True])
+def test_inactive_tool_plans_without_configuration(tmp_path, monkeypatch, pilot):
+    install(tmp_path)
+    if pilot:
+        select(monkeypatch)
+    host = PluginHost(ROOT, tmp_path, clock=MockClock())
+    for configured in (False, True):
+        if configured:
+            host.configure(CID)
+        for plan in (host.plan_disable, host.plan_uninstall):
+            result = plan(*KEY)
+            assert result.ok and result.steps == ()
+            assert result.config_patch == {"plugins": {}}
+            assert (CID in host.settings) is configured
 
 
 async def test_inspection_is_read_only_and_consumed_plans_cannot_launch(tmp_path, monkeypatch):

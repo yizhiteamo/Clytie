@@ -471,6 +471,7 @@ class PluginHost(MigrationMixin, ToolUpdates):
         identifier(companion_id)
         fingerprint, errors, steps = self._fingerprint(companion_id), [], ()
         previous = self._previous(companion_id, target)
+        configured = self.settings.get(companion_id, {}).get("plugins", {})
         if target in CORE_MODULES:
             errors.append("core_module: core modules cannot be disabled or uninstalled")
         elif target not in self.manifests:
@@ -527,7 +528,7 @@ class PluginHost(MigrationMixin, ToolUpdates):
             if (
                 target == self._update_target
                 and target not in steps
-                and self.settings[companion_id]["plugins"].get(target, {}).get("enabled")
+                and configured.get(target, {}).get("enabled")
                 and (
                     self.states.get(companion_id, {}).get(target, {}).get("status")
                     == "start_failed"
@@ -539,11 +540,7 @@ class PluginHost(MigrationMixin, ToolUpdates):
                 )
             ):
                 steps += (target,)
-        settings = (
-            self.settings.get(companion_id, {}).get("plugins", {})
-            if approval_base is None
-            else approval_base
-        )
+        settings = configured if approval_base is None else approval_base
         patch, requests = {}, {}
         for pid in steps:
             setting = settings.get(pid, {"enabled": (companion_id, pid) in self.unit_configs})
