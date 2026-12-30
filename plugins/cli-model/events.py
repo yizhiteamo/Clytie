@@ -24,7 +24,7 @@ def match_errors(result, profile, errors, *, unexpected_item=False):
     stderr = result.stderr.decode("utf8", errors="replace")
     for rule in profile.get("errors", ()):
         if any(s and re.search(rule["pattern"], s, re.I) for s in [*errors, stderr]):
-            raise CheckFailed(rule["code"])
+            raise CheckFailed(rule["code"], response_stage="matched_rule")
     if unexpected_item:
         raise CheckFailed("unexpected_error_item")
     if result.returncode or errors:
@@ -47,9 +47,9 @@ def parse_events(result, profile, stats, *, bait=False):
             event = json.loads(line)
         except ValueError:
             match_errors(result, profile, errors, unexpected_item=unexpected_item)
-            raise CheckFailed("invalid_event") from None
+            raise CheckFailed("invalid_event", response_stage="invalid_event") from None
         if not isinstance(event, dict):
-            raise CheckFailed("invalid_event")
+            raise CheckFailed("invalid_event", response_stage="invalid_event")
         kind = event.get("type")
         if kind == "turn.started":
             started = True
@@ -59,7 +59,7 @@ def parse_events(result, profile, stats, *, bait=False):
         item_type = lookup(event, "item.type")
         if (is_item and (bait or profile.get("agent"))) or item_type is not None:
             if not isinstance(item_type, str):
-                raise CheckFailed("invalid_event")
+                raise CheckFailed("invalid_event", response_stage="invalid_event")
             safe_type = (
                 item_type if re.fullmatch("[a-zA-Z][a-zA-Z0-9_.-]{0,63}", item_type) else "unknown"
             )
@@ -105,11 +105,10 @@ def parse_events(result, profile, stats, *, bait=False):
                 if type(n := lookup(value, path)) is int and n >= 0
             } or None
     match_errors(result, profile, errors, unexpected_item=unexpected_item)
-    if (
-        result.truncated
-        or (bait and not complete)
-        or not isinstance(final, str)
-        or not final.strip()
-    ):
-        raise CheckFailed("missing_final")
+    if result.truncated:
+        raise CheckFailed("missing_final", response_stage="truncated")
+    if (bait and not complete) or not isinstance(final, str):
+        raise CheckFailed("missing_final", response_stage="missing_final")
+    if not final.strip():
+        raise CheckFailed("missing_final", response_stage="blank_final")
     return final, usage

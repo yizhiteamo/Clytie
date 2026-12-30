@@ -186,6 +186,8 @@ class Model:
             code = "unavailable"
         except CheckFailed as exc:
             code = str(exc)
+            if code == "invalid_response" and self.profile.get("preset") == "codex":
+                stats["response_stage"] = exc.response_stage
         except (ValueError, TypeError):
             code = "invalid_request"
         finally:

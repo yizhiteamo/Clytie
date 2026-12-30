@@ -268,7 +268,7 @@ class FakeDocker:
                         ],
                     )
                 )
-                text = json.dumps({"result": obj})
+                text = "{" if self.case == "malformed" else json.dumps({"result": obj})
             if self.models == 5:
                 assert args[args.index("exec") :].count("-i") == 2
                 text = "RED AZ\nBLUE BY"
@@ -321,6 +321,7 @@ class FakeDocker:
     "case,expected,calls",
     [
         ("ok", None, 10),
+        ("malformed", "invalid_response", 2),
         *[(f"fail_{i}", "cli_failed", i) for i in range(1, 8)],
         ("extra", "switch_mismatch", 0),
         ("missing", "switch_mismatch", 0),
@@ -357,6 +358,7 @@ async def test_checkpoint_isolation_and_cleanup(tmp_path, case, expected, calls)
         if case == "ok":
             assert len(report["calls"]) == 10 and "startup_median_ms" in report
     saved = await ctx.storage.get("checkpoint:fixture")
+    assert "response_stage" not in str(saved) + str(ctx.log.entries)
     count = len(ctx.subprocess.calls)
     status = await plugin.status({})
     assert len(ctx.subprocess.calls) == count

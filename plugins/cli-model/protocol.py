@@ -131,24 +131,37 @@ def reject_constant(value):
 
 
 def decode(result, profile, names=None, *, stats=None):
+    # Mark only the operation that can reject the response. Construction errors stay unclassified.
+    stage = "other"
     try:
         if profile["output"] == "text":
             match_errors(result, profile, [])
+            stage = "text_decode"
             text, usage = result.stdout.decode(), None
+            stage = "other"
         else:
             text, usage = parse_events(result, profile, stats if stats is not None else {})
-        if result.truncated or not text.strip():
+        if result.truncated:
+            stage = "truncated"
+            raise ValueError
+        if not text.strip():
+            stage = "empty_output"
             raise ValueError
         if names is not None:
+            stage = "outer_json"
             obj = json.loads(text, parse_constant=reject_constant)
+            stage = "schema"
             validate(obj, schema(names))
+            stage = "other"
             obj = obj["result"]
             if obj["type"] == "tool_calls":
                 calls = []
                 for call in obj["calls"]:
+                    stage = "tool_arguments"
                     args = json.loads(call["arguments"], parse_constant=reject_constant)
                     if not isinstance(args, dict):
                         raise ValueError
+                    stage = "other"
                     calls.append(
                         ToolCall(
                             call_id="cli_" + secrets.token_hex(12),
@@ -159,11 +172,12 @@ def decode(result, profile, names=None, *, stats=None):
                 return ModelTurn(finish="tool_calls", tool_calls=calls, usage=usage or {})
             text = obj["text"]
             if not text.strip():
+                stage = "empty_reply"
                 raise ValueError
         return ModelTurn(text=text, finish="stop", usage=usage or {})
     except CheckFailed as exc:
         if str(exc) not in ("invalid_event", "unexpected_event", "missing_final"):
             raise
-        raise CheckFailed("invalid_response") from None
+        raise CheckFailed("invalid_response", response_stage=exc.response_stage) from None
     except (ValueError, TypeError, ValidationError, RecursionError):
-        raise CheckFailed("invalid_response") from None
+        raise CheckFailed("invalid_response", response_stage=stage) from None
