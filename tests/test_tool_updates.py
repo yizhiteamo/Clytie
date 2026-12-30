@@ -436,6 +436,40 @@ async def test_version_record_does_not_publish_a_worker(tmp_path, monkeypatch, f
             assert len(observed) == 1 and h.manifests[PACKAGE] is old.runtime.manifest
             assert plan.candidate.process.reaped(plan.candidate.child)
         assert (await h.apply_tool_update(plan)).outcome == "rejected"
+        if fault == "exit":
+            with monkeypatch.context() as restore:
+                restore.setattr(updates, "atomic_write", write)
+                restore.setattr(h, "emit", emit)
+                enabled = await h.apply(h.plan_enable(*KEY).plan_id)
+            assert enabled["enabled"] == [PACKAGE] and h.is_active(*KEY)
+            assert h.manifests[PACKAGE].data["version"] == "2.0.0"
+            assert h.runtimes[KEY].plugin is not plan.candidate
+
+
+@pytest.mark.parametrize("migration", [False, True])
+async def test_explicit_enable_rediscovers_stopped_tool(tmp_path, monkeypatch, migration):
+    async with running(tmp_path, monkeypatch) as (h, old, directory):
+        stage(directory)
+        path = directory / "plugin.json"
+        if migration:
+            manifest = json.loads(path.read_bytes())
+            manifest["data"] = {"version": 2, "on_uninstall": "keep"}
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+        disable = h.plan_disable(*KEY)
+        assert h.manifests[PACKAGE] is old.runtime.manifest
+        assert (await h.apply(disable.plan_id))["stopped"] == [PACKAGE]
+        assert old.exited_cleanly
+        enable = h.plan_enable(*KEY)
+        assert h.manifests[PACKAGE].data["version"] == "2.0.0"
+        assert not h.registrations(CID) and recorded(h)[PACKAGE]["plugin_version"] == "1.0.0"
+        result = await h.apply(enable.plan_id)
+        if migration:
+            assert result["failed"] == [PACKAGE] and not h.registrations(CID)
+            assert h.companion_state(CID).states[PACKAGE]["status"] == "missing_migration"
+            assert recorded(h)[PACKAGE]["plugin_version"] == "1.0.0"
+        else:
+            assert result["enabled"] == [PACKAGE] and h.is_active(*KEY)
+            assert recorded(h)[PACKAGE]["plugin_version"] == "2.0.0"
 
 
 async def test_capture_conflict_and_complete_publication(tmp_path, monkeypatch):
@@ -447,6 +481,7 @@ async def test_capture_conflict_and_complete_publication(tmp_path, monkeypatch):
         work.mkdir()
         async with waiting_for_version(h) as (task, candidate):
             assert not h.is_active(*KEY)
+            h.refresh()
             message = inbound(rt)
             specs, text = await rt.agent.tools(message.conversation, message.message.sender)
             assert not specs and f"{TOOL}: model_no_tools" in text

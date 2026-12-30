@@ -156,6 +156,8 @@ async def test_broken_pipe_keeps_live_child_pending_after_stop_fails(tmp_path, m
             assert old.child.returncode is None and old.runtime.stop_errors == ["ToolFailure"]
             assert result.outcome == "failed" and result.pending and not result.available
             assert PACKAGE in h.pending_workers(CID)
+            h.refresh()
+            assert h.manifests[PACKAGE] is old.runtime.manifest
         finally:
             release.set()
             await old.join()
@@ -209,6 +211,11 @@ async def test_private_start_fails_once_without_business_requests(tmp_path, monk
         (identity,) = requests
         assert identity[0] == candidate.run and identity[2:] == ["start", None]
         assert replies == [(identity, "ok" if phase in {"handshake", "late"} else "failed")]
+        if phase == "import":
+            assert h.companion_state(CID).states[PACKAGE]["status"] == "start_failed"
+            h.configure(CID, plugins={PACKAGE: {"enabled": False}})
+            assert PACKAGE not in h.companion_state(CID).states
+            assert not h.registrations(CID, "tool") and not result.available
 
 
 async def test_unresponsive_candidate_allows_control_then_forces_cleanup(tmp_path, monkeypatch):

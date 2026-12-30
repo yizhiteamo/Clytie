@@ -63,6 +63,41 @@ async def pilot(tmp_path, monkeypatch):
         await finish(agent)
 
 
+@pytest.mark.parametrize("restart", [False, True])
+async def test_failed_switch_reason_tracks_explicit_lifecycle(pilot, restart):
+    agent, _, _ = pilot
+    h, cid = agent.host, agent.cid
+    actor = event(agent).message.sender
+    directory = h.home / "plugins" / PACKAGE
+    entry, manifest = directory / "plugin.py", directory / "plugin.json"
+    original = entry.read_bytes(), manifest.read_bytes()
+
+    def check(reason):
+        states = h.companion_state(cid).states
+        assert states.get(PACKAGE, {}).get("status") == (
+            reason if reason == "start_failed" else None
+        )
+        assert any(r.key == TOOL for r in h.registrations(cid, "tool")) == (reason is None)
+        assert agent.reason(actor, TOOL) == reason
+        assert agent.reason(None, TOOL) == "permission"
+
+    stage(directory)
+    entry.write_bytes(b"raise RuntimeError()\n" + entry.read_bytes())
+    result = await h.update_tool(cid, PACKAGE)
+    assert result.outcome == "failed" and not result.pending
+    check("start_failed")
+    if restart:
+        entry.write_bytes(original[0])
+        manifest.write_bytes(original[1])
+        await enable(h, PACKAGE)
+        check(None)
+    disabled = await h.apply(h.plan_disable(cid, PACKAGE).plan_id)
+    assert disabled["patch"]["plugins"][PACKAGE]["enabled"] is False
+    assert h.runtimes[cid, PACKAGE].status == "disabled"
+    check("disabled")
+    assert any(f["point"] == "update_start" for f in h.failures)
+
+
 def results(request):
     return [(m.tool_call_id, text_parts(m.parts)) for m in request.messages if m.role == "tool"]
 

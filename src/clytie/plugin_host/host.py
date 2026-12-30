@@ -267,7 +267,17 @@ class PluginHost(MigrationMixin, ToolUpdates):
         )
         if self._tool_update and not self._tool_update.authorized():
             self._tool_update.withdraw()
+        if self._update_target and not (plugins or {}).get(self._update_target, {}).get("enabled"):
+            self._clear_tool_failure(companion_id, self._update_target)
         self.private_scenes[companion_id] = tuple(private_scenes)
+
+    def _clear_tool_failure(self, cid, pid):
+        states = self.states.get(cid, {})
+        if pid == self._update_target and states.get(pid, {}).get("status") == "start_failed":
+            states.pop(pid)
+            runtime = self.runtimes.get((cid, pid))
+            if runtime and runtime.status == "start_failed":
+                runtime.status = "disabled"
 
     def allows_video(self, companion_id, plugin_id):
         runtime = self.runtimes.get((companion_id, plugin_id))
@@ -512,6 +522,15 @@ class PluginHost(MigrationMixin, ToolUpdates):
             steps = tuple(
                 sorted((pid for pid in depths if pid in active), key=lambda p: (-depths[p], p))
             )
+            # A failed private start has already stopped A but left enabled intent.
+            if (
+                target == self._update_target
+                and target not in steps
+                and self.states.get(companion_id, {}).get(target, {}).get("status")
+                == "start_failed"
+                and self.settings[companion_id]["plugins"].get(target, {}).get("enabled")
+            ):
+                steps += (target,)
         settings = (
             self.settings.get(companion_id, {}).get("plugins", {})
             if approval_base is None
@@ -676,6 +695,7 @@ class PluginHost(MigrationMixin, ToolUpdates):
                 await self._stop(plan.companion_id, pid, reason)
                 stopped.append(pid)
                 settings.setdefault(pid, {}).update(planned[pid])
+                self._clear_tool_failure(plan.companion_id, pid)
                 if pid != plan.target:
                     record = {
                         "target": plan.target,
@@ -930,6 +950,7 @@ class PluginHost(MigrationMixin, ToolUpdates):
             if restart_from is not None:
                 storage._commit_start()
                 self._storages[key] = storage
+            self._clear_tool_failure(companion_id, plugin_id)
             await self.emit(
                 companion_id,
                 "plugin.enabled",
@@ -1696,7 +1717,22 @@ class PluginHost(MigrationMixin, ToolUpdates):
         )
         # An external edit is not publication. Unrelated operations and disable
         # plans must still work even while the staged manifest is incomplete.
-        pinned = self.manifests.get(self._update_target)
+        target = self._update_target
+        pinned = None
+        if target and (
+            self._tool_update
+            or self._pending_update_worker()
+            or any(
+                pid == target
+                and (
+                    runtime.status in {"starting", "active", "stopping"}
+                    or isinstance(runtime.plugin, IsolatedPackage)
+                    and runtime.plugin.unsettled
+                )
+                for (_, pid), runtime in self.runtimes.items()
+            )
+        ):
+            pinned = self.manifests.get(target)
         self.manifests = discover(
             self.repo_root / "plugins",
             self.home / "plugins",
