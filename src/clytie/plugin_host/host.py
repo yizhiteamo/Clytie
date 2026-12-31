@@ -1761,8 +1761,9 @@ class PluginHost(MigrationMixin):
             # stop() can save work completed since the last tick. Each start reads
             # that checkpoint and commits its own storage only after assembly.
             states = self.states.setdefault(cid, {})
+            # A late SDK write from an older instance can differ from this one's report.
             previous_state = json_copy(states.get(pid))
-            owned = current.reported_state is states.get(pid)
+            previous_report = json_copy(current.reported_state)
             if not await self._start(
                 cid, manifest, override=new_config, version_check=False, restart_from=current
             ):
@@ -1777,8 +1778,11 @@ class PluginHost(MigrationMixin):
                     version_check=False,
                     restart_from=current,
                 )
-                if restored and owned and states.get(pid) is previous_state:
-                    self.runtimes[key].reported_state = previous_state
+                if restored and previous_report is not None:
+                    # The reload lock still protects the runtime installed by this start.
+                    recovered = self.runtimes[key]
+                    if recovered.status == "active" and recovered.reported_state is None:
+                        recovered.reported_state = previous_report
                 return {"outcome": "rejected"}
             self.settings[cid]["plugins"][pid]["config"] = thaw(local.get("config", {}))
             self.settings[cid]["instance"][pid] = thaw(

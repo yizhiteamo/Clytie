@@ -1,5 +1,6 @@
 """U1a 配置读取、计划、写回和运行中切换。"""
 
+import asyncio
 import json
 from types import SimpleNamespace
 
@@ -23,6 +24,7 @@ PLAN = GET + "/plan"
 APPLY = "/companions/<cid>/config/apply"
 CREDENTIAL_MARKER = "x-clytie-secret"
 NUMBER = {"type": "integer", "minimum": 0, "maximum": 9, "default": 1}
+VIDEO = {"status": "unavailable", "reason": "ffmpeg_unavailable"}
 STATEFUL = """
 from clytie.sdk import PluginUnavailable
 
@@ -279,6 +281,7 @@ async def test_reload_stops_before_start_and_keeps_new_schedule(api, running_plu
     assert await apply(api, preview) == {"result": "applied"}
     current = h.runtimes[CID, PID]
     assert old.status == "disabled" and current.status == "active"
+    assert current.reported_state is None
     assert old.plugin.peak == old.plugin.live == 1
     assert old.plugin.calls == [
         ("start", 3, None),
@@ -304,6 +307,7 @@ async def test_reload_recovers_previous_config_on_failure_then_resets(api, runni
     assert await apply(api, await plan(api, reset=["/limit"])) == {"result": "applied"}
     assert h.runtimes[CID, PID].ctx.config["limit"] == 2
     assert restored.status == "disabled" and not notices
+    assert h.runtimes[CID, PID].reported_state is None
     assert "limit" not in h.settings[CID]["plugins"][PID]["config"]
 
 
@@ -314,10 +318,160 @@ async def test_reload_recovery_failure_uses_normal_start_failure(api, running_pl
     failed = h.runtimes[CID, PID]
     assert not h.is_active(CID, PID) and failed.status == "start_failed"
     assert failed.failure_code == h.states[CID][PID]["code"] == "recovery_failed"
+    assert failed.reported_state["status"] == "failed_trial"
     assert h.plugin_reason(CID, PID) == "start_failed"
     assert old.plugin.peak == 1 and old.plugin.live == 0
     assert await old.storage.get("schedule") == {"limit": 3, "completed": 7}
     assert list(notices) == [f"saved_not_applied:{CID}:{PID}"]
+
+
+@pytest.mark.parametrize("late", ["before-trial", "during-recovery"])
+async def test_reload_restores_current_report_despite_late_sdk_row(
+    api, running_plugin, monkeypatch, late
+):
+    h, old, notices = running_plugin
+    assert await apply(api, await plan(api, {"/limit": 5})) == {"result": "applied"}
+    current = h.runtimes[CID, PID]
+    assert current.reported_state is None
+    await current.ctx.state.set(VIDEO)
+    cls = type(current.plugin)
+    start = cls.start
+
+    async def delayed_start(self, ctx):
+        await start(self, ctx)
+        # Only recovery reaches this point. The trial raises during start.
+        if late == "during-recovery":
+            await old.ctx.state.set({"status": "ready"})
+
+    monkeypatch.setattr(cls, "start", delayed_start)
+    mark = len(h.events)
+    if late == "before-trial":
+        await old.ctx.state.set({"status": "ready"})
+    assert await apply(api, await plan(api, {"/limit": 9})) == {"result": "saved_not_applied"}
+    restored = h.runtimes[CID, PID]
+    assert restored is not current and h.is_active(CID, PID)
+    assert restored.ctx.config["limit"] == 5 and cls.peak == cls.live == 1
+    assert await restored.storage.get("schedule") == {"limit": 5, "completed": 7}
+    assert list(notices) == [f"saved_not_applied:{CID}:{PID}"]
+    assert h.states[CID][PID] == {"status": "ready"}
+    assert sum(e.name == "companion.state_changed" for e in h.events[mark:]) == 2
+    assert (
+        restored.reported_state == VIDEO and restored.reported_state is not current.reported_state
+    )
+    assert h.plugin_reason(CID, PID) == "unavailable"
+    assert h.plugin_warnings(CID) == {"unavailable", "video_reader_unavailable"}
+
+
+@pytest.fixture
+async def recovery_host(tmp_path):
+    plugin(
+        tmp_path,
+        PID,
+        STATEFUL,
+        hot_reload=True,
+        config={"type": "object", "properties": {"limit": NUMBER}},
+    )
+    h = host(tmp_path)
+    try:
+        current = await enable(h, PID)
+        trial = {"plugins": {PID: {"limit": 9}}, "config": {"plugins": {PID: {"enabled": True}}}}
+        yield h, current, SimpleNamespace(valid=True, plugin_configs={CID: trial})
+    finally:
+        await h.close()
+
+
+@pytest.mark.parametrize("stale", [False, True])
+async def test_silent_recovery_never_borrows_a_raw_report(recovery_host, stale):
+    h, old, trial = recovery_host
+    if stale:
+        await old.ctx.state.set(VIDEO)
+        assert (await h.reconfigure(CID, PID))["outcome"] == "applied"
+    assert h.runtimes[CID, PID].reported_state is None
+    assert await h.apply_config(CID, PID, trial) == {"outcome": "rejected"}
+    assert h.is_active(CID, PID) and h.runtimes[CID, PID].reported_state is None
+    assert h.states[CID] == ({PID: VIDEO} if stale else {})
+    assert h.plugin_reason(CID, PID) is None and not h.plugin_warnings(CID)
+
+
+@pytest.mark.parametrize(
+    "report,warnings",
+    [
+        ({"status": "ready"}, {"ready"}),
+        ({"status": "unavailable", "reason": "other"}, {"unavailable"}),
+        ({}, {"plugin_unavailable"}),
+        (VIDEO, {"unavailable", "video_reader_unavailable"}),
+    ],
+)
+async def test_recovery_own_report_wins_even_if_empty_or_equal(
+    recovery_host, monkeypatch, report, warnings
+):
+    h, current, trial = recovery_host
+    await current.ctx.state.set(VIDEO)
+    cls = type(current.plugin)
+    start = cls.start
+    published = []
+
+    async def reporting_start(self, ctx):
+        await start(self, ctx)
+        await ctx.state.set(report)
+        published.append(h.states[CID][PID])
+        await current.ctx.state.set({"status": "late"})
+
+    monkeypatch.setattr(cls, "start", reporting_start)
+    assert await h.apply_config(CID, PID, trial) == {"outcome": "rejected"}
+    assert h.is_active(CID, PID) and h.states[CID][PID] == {"status": "late"}
+    assert h.runtimes[CID, PID].reported_state is published[0]
+    assert h.plugin_reason(CID, PID) == report.get("status")
+    assert h.plugin_warnings(CID) == warnings
+
+
+async def test_repeated_recovery_snapshots_stop_report_before_trial(recovery_host, monkeypatch):
+    h, current, trial = recovery_host
+    h.configure("companion_b")
+    other = await enable(h, PID, "companion_b")
+    await other.ctx.state.set({"status": "ready"})
+    stop = current.plugin.stop
+    cls = type(current.plugin)
+    start = cls.start
+
+    async def reporting_stop():
+        await stop()
+        await current.ctx.state.set({**VIDEO, "detail": {"sample": 1}})
+
+    async def trial_with_late_report(self, ctx):
+        if ctx.config["limit"] == 9:
+            await current.ctx.state.set({"status": "late"})
+        await start(self, ctx)
+
+    monkeypatch.setattr(current.plugin, "stop", reporting_stop)
+    monkeypatch.setattr(cls, "start", trial_with_late_report)
+    assert await h.apply_config(CID, PID, trial) == {"outcome": "rejected"}
+    assert await h.apply_config(CID, PID, trial) == {"outcome": "rejected"}
+    report = h.runtimes[CID, PID].reported_state
+    assert h.is_active(CID, PID) and report == h.states[CID][PID] == {
+        **VIDEO,
+        "detail": {"sample": 1},
+    }
+    assert report["detail"] is not h.states[CID][PID]["detail"]
+    assert h.plugin_warnings(CID) == {"unavailable", "video_reader_unavailable"}
+    assert h.runtimes["companion_b", PID] is other and h.plugin_warnings("companion_b") == {"ready"}
+
+
+async def test_cancelled_recovery_does_not_inherit_previous_report(recovery_host, monkeypatch):
+    h, current, trial = recovery_host
+    await current.ctx.state.set(VIDEO)
+    cls = type(current.plugin)
+    start = cls.start
+
+    async def cancel_recovery(self, ctx):
+        await start(self, ctx)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(cls, "start", cancel_recovery)
+    with pytest.raises(asyncio.CancelledError):
+        await h.apply_config(CID, PID, trial)
+    assert not h.is_active(CID, PID) and h.runtimes[CID, PID].reported_state is None
+    assert h.plugin_reason(CID, PID) is None and not h.plugin_warnings(CID)
 
 
 async def test_reload_missing_dependency_leaves_running_state_untouched(tmp_path):
