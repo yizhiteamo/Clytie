@@ -140,6 +140,8 @@ class Runtime:
     owned_websocket: object = None
     processes: ProcessPool = field(default_factory=ProcessPool)
     granted_permissions: frozenset[str] = frozenset()
+    _update_failure: dict | None = field(default=None, repr=False, compare=False)
+    _version_timeout: IsolatedPackage | None = field(default=None, repr=False, compare=False)
 
 
 class PluginHost(MigrationMixin, ToolUpdates):
@@ -278,6 +280,48 @@ class PluginHost(MigrationMixin, ToolUpdates):
             runtime = self.runtimes.get((cid, pid))
             if runtime and runtime.status == "start_failed":
                 runtime.status = "disabled"
+
+    def _current_state(self, cid, pid):
+        """Return the effective row and whether this tool's version timeout has settled."""
+        row = self.states.get(cid, {}).get(pid)
+        if pid != self._update_target:
+            return row, False
+        runtime = self.runtimes.get((cid, pid))
+        worker = runtime._version_timeout if runtime else None
+        if (
+            worker is None
+            or runtime.plugin is not worker
+            or worker.host is not self
+            or worker.runtime is not runtime
+            or (runtime.companion_id, runtime.manifest.id) != (cid, pid)
+            or runtime.status != "disabled"
+            or runtime.registrations
+            or not worker.exited_cleanly
+            or self._pending_update_worker()
+        ):
+            return row, False
+        # State.set replaces the row. A later failure can also add a code in place.
+        if row is runtime._update_failure and row == {"status": "start_failed"}:
+            return None, True
+        return row, True
+
+    def plugin_status(self, cid, pid):
+        row, _ = self._current_state(cid, pid)
+        return row.get("status") if row else None
+
+    def current_states(self, cid):
+        rows = self.states.get(cid, {})
+        target = self._update_target
+        if target in rows and self._current_state(cid, target)[0] is None:
+            return {pid: row for pid, row in rows.items() if pid != target}
+        return rows
+
+    def _retire_tool_failure(self, cid, pid):
+        # Recheck under the package lock before losing the worker that proves settlement.
+        if pid == self._update_target:
+            row, settled = self._current_state(cid, pid)
+            if settled and row is None:
+                self.states.get(cid, {}).pop(pid, None)
 
     def allows_video(self, companion_id, plugin_id):
         runtime = self.runtimes.get((companion_id, plugin_id))
@@ -523,23 +567,14 @@ class PluginHost(MigrationMixin, ToolUpdates):
             steps = tuple(
                 sorted((pid for pid in depths if pid in active), key=lambda p: (-depths[p], p))
             )
-            # Both exits can leave enabled intent without an active worker.
-            runtime = self.runtimes.get((companion_id, target))
             if (
                 target == self._update_target
                 and target not in steps
                 and configured.get(target, {}).get("enabled")
-                and (
-                    self.states.get(companion_id, {}).get(target, {}).get("status")
-                    == "start_failed"
-                    or (
-                        runtime is not None
-                        and runtime.status == "disabled"
-                        and runtime.failure_code == "version_record_timeout"
-                    )
-                )
             ):
-                steps += (target,)
+                row, settled = self._current_state(companion_id, target)
+                if settled or (row and row.get("status") == "start_failed"):
+                    steps += (target,)
         settings = configured if approval_base is None else approval_base
         patch, requests = {}, {}
         for pid in steps:
@@ -816,7 +851,9 @@ class PluginHost(MigrationMixin, ToolUpdates):
                 return False
             if previous.status == "quiescing":
                 await self._stop(*key, reason="worker_exit")
+        self._retire_tool_failure(*key)
         runtime = None
+        recording_worker = prior_failure = None
         path = self.snapshots.state_path(*key)
         status, detail = self._before_load(companion_id, manifest.id)
         if status:
@@ -940,7 +977,13 @@ class PluginHost(MigrationMixin, ToolUpdates):
             runtime.registrations = tuple(registrations)
             runtime.status = "active"
             if version_check:
+                if plugin_id == self._update_target:
+                    recording_worker = runtime.plugin
+                    row = self.states.get(companion_id, {}).get(plugin_id)
+                    if previous and row is previous._update_failure:
+                        prior_failure = row
                 await self._record_version(companion_id, manifest)
+                recording_worker = None
                 if version and version["plugin_version"] != manifest.data["version"]:
                     await self.emit(
                         companion_id,
@@ -1021,15 +1064,16 @@ class PluginHost(MigrationMixin, ToolUpdates):
             _, cancelled_during_cleanup = await finish_cleanup(cleanup_start())
             if (
                 metadata_timeout
-                and plugin_id == self._update_target
+                and isinstance(recording_worker, IsolatedPackage)
                 and self.runtimes.get(key) is runtime
+                and runtime.plugin is recording_worker
                 and runtime.status == "disabled"
-                and isinstance(runtime.plugin, IsolatedPackage)
-                and runtime.plugin.exited_cleanly
-                and not self._pending_update_worker()
+                and not runtime.registrations
             ):
-                runtime.failure_code = "version_record_timeout"
-                self._clear_tool_failure(companion_id, plugin_id)
+                # Bounded cleanup can return before the original child wait or reader.
+                runtime._version_timeout = recording_worker
+                runtime._update_failure = prior_failure
+                self._retire_tool_failure(*key)
             self._failure(runtime, "start", exc)
             if cancelled_during_cleanup:
                 raise asyncio.CancelledError
@@ -1645,7 +1689,7 @@ class PluginHost(MigrationMixin, ToolUpdates):
             )
 
     def companion_state(self, companion_id):
-        return CompanionState(companion_id=companion_id, states=self.states.get(companion_id, {}))
+        return CompanionState(companion_id=companion_id, states=self.current_states(companion_id))
 
     async def apply_config(self, cid, pid, report):
         """Rebuild one unbound plugin using exactly the validated, saved layers."""

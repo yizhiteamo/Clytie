@@ -341,7 +341,8 @@ class ToolUpdate:
             except BaseException as exc:
                 if not runtime.registrations and not isinstance(exc, asyncio.CancelledError):
                     old.status = "start_failed"
-                    h.states.setdefault(cid, {})[pid] = {"status": "start_failed"}
+                    old._update_failure = {"status": "start_failed"}
+                    h.states.setdefault(cid, {})[pid] = old._update_failure
                 h._failure(runtime, "update_start" if not runtime.registrations else "update", exc)
                 runtime.status, runtime.registrations = "disabled", ()
                 h._cleanup_worker = b

@@ -203,7 +203,7 @@ async def companion_operation(runtime, op, args):
                 "id": pid,
                 "version": m.data["version"],
                 "enabled": host.is_active(cid, pid),
-                "reason": host.states.get(cid, {}).get(pid, {}).get("status"),
+                "reason": host.plugin_status(cid, pid),
                 "backup": host.backup_support(cid, pid),
             }
             if args.get("detail") and (unit := host.runtimes.get((cid, pid))):

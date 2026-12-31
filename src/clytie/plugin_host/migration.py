@@ -228,6 +228,7 @@ class MigrationMixin:
             (cid, pid), FileStorage(self.snapshots.state_path(cid, pid), self.clock)
         )
         migration = Runtime(cid, manifest, storage, manifest.priority, status="migrating")
+        self._retire_tool_failure(cid, pid)
         self.runtimes[cid, pid] = migration
         step = "context"
         try:

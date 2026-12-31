@@ -832,7 +832,7 @@ class Agent:
         paused = target and self.host.tool_maintenance(self.cid, pid)
         reg = next((r for r in self.host.registrations(self.cid, "tool") if r.key == tool), None)
         if reg is None and not paused:
-            state = self.host.states.get(self.cid, {}).get(pid, {}).get("status", "disabled")
+            state = self.host.plugin_status(self.cid, pid)
             return state if state in {"start_failed", "migrating"} else "disabled"
         if actor.role != "owner" and declaration.get("heavy") and self.protection.active:
             return "protection_mode"

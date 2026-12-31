@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -57,28 +58,35 @@ def observe_launches(monkeypatch):
     return launched
 
 
+@contextmanager
+def hold_child_wait(monkeypatch, child):
+    release, waiting = asyncio.Event(), asyncio.Event()
+    wait = child.wait
+
+    async def delayed():
+        waiting.set()
+        await release.wait()
+        return await wait()
+
+    monkeypatch.setattr(child, "wait", delayed)
+    try:
+        yield waiting
+    finally:
+        release.set()
+
+
 async def test_exit_event_does_not_replace_real_wait_on_original_child(tmp_path, monkeypatch):
     async with running(tmp_path, monkeypatch) as (h, old, directory):
         stage(directory)
         launched = observe_launches(monkeypatch)
-        child, release, waiting = old.child, asyncio.Event(), asyncio.Event()
-        wait = child.wait
-
-        async def delayed():
-            waiting.set()
-            await release.wait()
-            return await wait()
-
-        monkeypatch.setattr(child, "wait", delayed)
-        update = asyncio.create_task(h.update_tool(CID, PACKAGE))
-        try:
+        child = old.child
+        with hold_child_wait(monkeypatch, child) as waiting:
+            update = asyncio.create_task(h.update_tool(CID, PACKAGE))
             await wait_for(lambda: waiting.is_set() or update.done())
             assert old.process._exited.is_set() and child.returncode == 0
             assert waiting.is_set() and not old.process.reaped(child)
             assert old.unsettled and not old.exited_cleanly and not launched
             assert not update.done() and not h.registrations(CID, "tool")
-        finally:
-            release.set()
         await wait_for(update.done)
         assert (await update).outcome == "published"
         (new,) = launched

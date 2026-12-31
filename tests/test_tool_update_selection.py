@@ -9,6 +9,7 @@ import pytest
 
 from clytie.agent.policy import text_parts
 from clytie.config import thaw
+from clytie.plugin_host import PlanStale
 from clytie.plugin_host.locking import MetadataLockTimeout, file_lock
 from clytie.sdk.types import ModelTurn
 
@@ -23,6 +24,7 @@ from .test_model_outage import audits, failure
 from .test_model_routing import install as install_routes
 from .test_task_ack import tool_turn
 from .test_tool_update_joint import begin_update
+from .test_tool_update_worker import hold_child_wait
 from .tool_update_helpers import PACKAGE, TOOL, install, select, stage, turn
 
 pytestmark = pytest.mark.usefixtures("reuse_repository_manifests")
@@ -64,6 +66,16 @@ async def pilot(tmp_path, monkeypatch):
         await finish(agent)
 
 
+async def fail_private_start(h, cid, directory):
+    stage(directory)
+    entry = directory / "plugin.py"
+    candidate = entry.read_bytes()
+    entry.write_bytes(b"raise RuntimeError()\n" + candidate)
+    result = await h.update_tool(cid, PACKAGE)
+    assert result.outcome == "failed" and not result.pending
+    return candidate
+
+
 @pytest.mark.parametrize(
     "restart, timeout",
     [
@@ -95,11 +107,7 @@ async def test_failed_switch_reason_tracks_explicit_lifecycle(pilot, restart, ti
         await h.apply(h.plan_disable(cid, PACKAGE).plan_id)
         check("disabled")
     else:
-        stage(directory)
-        candidate = entry.read_bytes()
-        entry.write_bytes(b"raise RuntimeError()\n" + candidate)
-        result = await h.update_tool(cid, PACKAGE)
-        assert result.outcome == "failed" and not result.pending
+        candidate = await fail_private_start(h, cid, directory)
         check("start_failed")
         if timeout == "repair_B":
             entry.write_bytes(candidate)
@@ -142,6 +150,75 @@ async def test_failed_switch_reason_tracks_explicit_lifecycle(pilot, restart, ti
     assert h.runtimes[cid, PACKAGE].status == "disabled"
     check("disabled")
     assert any(f["point"] == "update_start" for f in h.failures)
+
+
+@pytest.mark.parametrize("action", ["disable", "restart", "uninstall"])
+async def test_version_timeout_outlives_start_cleanup(pilot, monkeypatch, action):
+    agent, _, _ = pilot
+    h, cid = agent.host, agent.cid
+    directory = h.home / "plugins" / PACKAGE
+    entry = directory / "plugin.py"
+    if action == "uninstall":
+        # Enabled intent without a preceding failure must not imply settlement.
+        await h.apply(h.plan_disable(cid, PACKAGE).plan_id)
+        h.configure(cid, plugins={PACKAGE: {"enabled": True}})
+        assert PACKAGE not in h.states.get(cid, {})
+    else:
+        candidate = await fail_private_start(h, cid, directory)
+        entry.write_bytes(candidate)
+    versions = h._versions_path(cid)
+    before = versions.read_bytes()
+    plan = h.plan_enable(cid, PACKAGE)
+    with file_lock(versions.with_suffix(".lock"), {"operation": "version_record"}):
+        task = asyncio.create_task(h.apply(plan.plan_id))
+        await wait_for(lambda: task.done() or h.runtimes[cid, PACKAGE].registrations)
+        assert not task.done()
+        runtime = h.runtimes[cid, PACKAGE]
+        worker = runtime.plugin
+        child = worker.child
+        with hold_child_wait(monkeypatch, child) as waiting:
+            await h.clock.advance_and_drain(5)
+            await wait_for(waiting.is_set)
+            assert child.returncode == 0 and not worker.process.reaped(child)
+            await h.clock.advance_and_drain(5)
+            await wait_for(task.done)
+            with pytest.raises(MetadataLockTimeout):
+                await task
+            assert PACKAGE in h.pending_workers(cid) and not runtime.registrations
+            snapshot = h.companion_state(cid)
+            if action == "uninstall":
+                stale = h.plan_disable(cid, PACKAGE)
+                assert PACKAGE not in stale.steps
+            else:
+                assert snapshot.states[PACKAGE]["status"] == "start_failed"
+    await worker.reaper
+    await worker.reader
+    assert worker.exited_cleanly and worker.process.reaped(child)
+    assert versions.read_bytes() == before
+    if action == "restart":
+        # No intervening status read. A new startup error must own its own state.
+        entry.write_bytes(b"raise RuntimeError()\n")
+        assert (await h.apply(h.plan_enable(cid, PACKAGE).plan_id))["failed"] == [PACKAGE]
+        assert h.runtimes[cid, PACKAGE].status == "start_failed"
+        assert PACKAGE not in h.states[cid]
+        return
+    if action == "uninstall":
+        with pytest.raises(PlanStale):
+            await h.apply(stale.plan_id)
+        plan = h.plan_uninstall(cid, PACKAGE)
+        assert plan.config_patch["plugins"][PACKAGE]["approved_permissions"] is None
+    else:
+        msg = event(agent)
+        _, text = await agent.tools(msg.conversation, msg.message.sender)
+        assert f"{TOOL}: disabled" in text
+        assert agent.reason(None, TOOL) == "permission"
+        assert PACKAGE not in h.companion_state(cid).states
+        assert snapshot.states[PACKAGE]["status"] == "start_failed"
+        assert h.states[cid][PACKAGE] == {"status": "start_failed"}
+        plan = h.plan_disable(cid, PACKAGE)
+    assert plan.steps == (PACKAGE,)
+    assert (await h.apply(plan.plan_id))["patch"]["plugins"][PACKAGE]["enabled"] is False
+    assert entry.is_file() and versions.read_bytes() == before
 
 
 def results(request):

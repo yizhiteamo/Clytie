@@ -191,7 +191,7 @@ class Companion:
                 continue
             await self.host.apply(plan.plan_id)
             if not self.host.is_active(self.cid, pid) and pid in required:
-                state = self.host.states.get(self.cid, {}).get(pid, {}).get("status")
+                state = self.host.plugin_status(self.cid, pid)
                 if state in {
                     "recovery_incomplete",
                     "migration_pending",
@@ -364,9 +364,10 @@ class Companion:
             if not self.host.is_active(self.cid, video.fetcher):
                 notices.add("video_fetcher_unavailable")
         notices.update(self.agent.appearance_warnings)
+        plugin_states = self.host.current_states(self.cid)
         if any(
             state.get("reason") == "ffmpeg_unavailable" and pid != video.fetcher
-            for pid, state in self.host.states.get(self.cid, {}).items()
+            for pid, state in plugin_states.items()
         ):
             notices.add("video_reader_unavailable")
         if any(not c.channel.features().supports_history for c in self.catch_up.values()):
@@ -425,7 +426,7 @@ class Companion:
                 notices
                 | {
                     row.get("status", "plugin_unavailable")
-                    for row in self.host.states.get(self.cid, {}).values()
+                    for row in plugin_states.values()
                     if row.get("status") not in {"active", "disabled"}
                 }
             ),
