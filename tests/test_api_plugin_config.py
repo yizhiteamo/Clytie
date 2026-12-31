@@ -299,6 +299,7 @@ async def test_reload_recovers_previous_config_on_failure_then_resets(api, runni
     assert old.plugin.calls[-2:] == [("stop", 9), ("start", 3, {"limit": 3, "completed": 7})]
     assert await restored.storage.get("schedule") == {"limit": 3, "completed": 7}
     assert h.states[CID][PID] == {"status": "ready"}
+    assert h.plugin_reason(CID, PID) == "ready" and "start_failed" not in h.plugin_warnings(CID)
     assert list(notices) == [f"saved_not_applied:{CID}:{PID}"]
     assert await apply(api, await plan(api, reset=["/limit"])) == {"result": "applied"}
     assert h.runtimes[CID, PID].ctx.config["limit"] == 2
@@ -313,6 +314,7 @@ async def test_reload_recovery_failure_uses_normal_start_failure(api, running_pl
     failed = h.runtimes[CID, PID]
     assert not h.is_active(CID, PID) and failed.status == "start_failed"
     assert failed.failure_code == h.states[CID][PID]["code"] == "recovery_failed"
+    assert h.plugin_reason(CID, PID) == "start_failed"
     assert old.plugin.peak == 1 and old.plugin.live == 0
     assert await old.storage.get("schedule") == {"limit": 3, "completed": 7}
     assert list(notices) == [f"saved_not_applied:{CID}:{PID}"]

@@ -173,13 +173,15 @@ class Events:
 
 
 class State:
-    def __init__(self, host, companion_id, plugin_id):
-        self._host, self._companion, self._plugin = host, companion_id, plugin_id
+    def __init__(self, host, runtime):
+        self._host, self._runtime = host, runtime
+        self._companion, self._plugin = runtime.companion_id, runtime.manifest.id
 
     async def set(self, payload):
         payload = json_copy(payload)
         if not isinstance(payload, dict):
             raise ValueError("plugin state must be a JSON object")
+        self._runtime.reported_state = payload
         self._host.states.setdefault(self._companion, {})[self._plugin] = payload
         await self._host.emit(
             self._companion,
@@ -431,7 +433,7 @@ def build_context(host, runtime, config, backends, *, permissions=None, migratio
             manifest.id,
             manifest.data["contributes"].get("events", {}).get("publish", ()),
         ),
-        "state": State(host, runtime.companion_id, manifest.id),
+        "state": State(host, runtime),
         "assets": ReadAssets(backends.get("assets"), runtime.companion_id, manifest.id),
     }
     if "appearance.read" in granted and not migration:

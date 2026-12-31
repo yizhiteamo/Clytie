@@ -132,6 +132,9 @@ class Plugin:
     result = await h.apply(h.plan_enable("companion_a", "dependent").plan_id)
     assert result["failed"] == ["failed", "dependent"]
     assert h.registrations("companion_a") == ()
+    assert h.plugin_reason("companion_a", "dependent") == "dependency_unavailable"
+    assert h.settings["companion_a"]["plugins"] == {} and result["patch"] == {"plugins": {}}
+    assert h.plan_disable("companion_a", "failed", approval_base={}).steps == ()
     assert "fictional-sensitive-body" not in json.dumps(h.log.entries)
 
 

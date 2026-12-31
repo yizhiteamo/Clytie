@@ -11,6 +11,7 @@ from clytie.agent.policy import text_parts
 from clytie.api import local_status
 from clytie.api.operations import companion_operation
 
+from .host_helpers import plugin
 from .test_agent import event, finish, make_agent
 from .test_agent_acceptance import ECHO
 from .test_config import ROOT, make_home, write_yaml
@@ -122,6 +123,75 @@ async def test_disabled_tool_state_respects_role_privacy(tmp_path, private):
             assert ("echo: disabled" in status) == (role == "owner" or not private)
             if private and role != "owner":
                 assert "echo:" not in status
+    finally:
+        await finish(agent)
+
+
+async def test_selected_tool_startup_failure_respects_access_and_denies_calls(tmp_path):
+    pid, name = "sample-tool", "sample_echo"
+    template = json.loads((ROOT / "plugins/echo-tool/plugin.json").read_bytes())
+    tool = dict(template["contributes"]["tools"][0], name=name)
+    plugin(
+        tmp_path,
+        pid,
+        contributes={"tools": [tool]},
+        source="""
+class Plugin:
+    async def start(self, ctx):
+        await ctx.state.set({"code": "fictional_diagnostic"})
+        raise RuntimeError("fictional_exception")
+    async def stop(self):
+        pass
+""",
+    )
+    call = dict(ECHO["tool_calls"][0], tool=name)
+    agent, _, model = await make_agent(
+        tmp_path,
+        dict(ECHO, tool_calls=[call]),
+        changes={
+            "plugins": {"echo-tool": {"enabled": True}, pid: {"enabled": True}},
+            "tool_scopes": {name: {"group": []}},
+        },
+    )
+    try:
+        host, cid = agent.host, agent.cid
+        host.configure(cid, plugins=agent.config["plugins"])
+        assert (await host.apply(host.plan_start(cid, pid).plan_id))["failed"] == [pid]
+        assert host.companion_state(cid).states[pid]["code"] == "fictional_diagnostic"
+        group = event(agent, role="member", scene="public_group")
+        _, status = await agent.tools(group.conversation, group.message.sender)
+        assert name not in status
+        assert agent.reason(group.message.sender, name) == "permission"
+        incoming = event(agent)
+        owner = incoming.message.sender
+        assert agent.reason(owner, name, group.conversation) == "permission"
+        await agent.receive(incoming)
+        await agent.drain()
+        request, reply = model.requests
+        assert "echo" in request.callable_tools and name not in request.callable_tools
+        assert name not in {spec.name for spec in request.tools}
+        assert not agent.ledger.rows("invocation")
+        assert "fictional_diagnostic" not in str(model.requests)
+        assert "fictional_exception" not in str(model.requests)
+        status = next(
+            line
+            for m in request.messages
+            for line in text_parts(m.parts).splitlines()
+            if line.startswith(f"{name}:")
+        )
+        assert status == f"{name}: start_failed 这个能力暂时维护中"
+        result = next(m for m in reply.messages if m.role == "tool")
+        assert text_parts(result.parts) == "这个能力暂时维护中"
+        features = agent.features
+        agent.features = features.model_copy(update={"supports_tools": False})
+        assert agent.reason(owner, name) == "model_no_tools"
+        agent.features = features
+        runtime = SimpleNamespace(home=tmp_path, agent=agent, clock=agent.clock, cid=cid, host=host)
+        plan = await companion_operation(runtime, "plugins/plan", {"op": "disable", "target": pid})
+        await companion_operation(runtime, "plugins/apply", {"plan_id": plan["plan_id"]})
+        assert not agent.config["plugins"][pid]["enabled"]
+        assert name not in agent.ability_catalog().names
+        assert agent.reason(owner, name) == "disabled"
     finally:
         await finish(agent)
 
