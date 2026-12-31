@@ -317,6 +317,11 @@ async def test_structured_stage(tmp_path, expected, proc, mode):
         ("invalid_event", response("[]", 1, b"marker_rule"), {}),
         ("invalid_event", result(dict(type="item.started", item={})), {}),
         ("invalid_event", response("{"), dict(cut=True)),
+        (
+            "invalid_event",
+            response("[" * 5000, stderr=b"marker_rule"),
+            dict(cut=True, rule="invalid_request"),
+        ),
         ("cli_failed", response("{", 1), {}),
         ("matched_rule", response("{", 1, b"marker_rule marker_stderr"), {}),
         ("matched_rule", response("{", stderr=b"marker_rule"), dict(rule="invalid_event")),

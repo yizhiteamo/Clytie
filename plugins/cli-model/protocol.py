@@ -133,6 +133,11 @@ def reject_constant(value):
 def decode(result, profile, names=None, *, stats=None):
     # Mark only the operation that can reject the response. Construction errors stay unclassified.
     stage = "other"
+
+    def mark_invalid_event():
+        nonlocal stage
+        stage = "invalid_event"
+
     try:
         if profile["output"] == "text":
             match_errors(result, profile, [])
@@ -140,7 +145,12 @@ def decode(result, profile, names=None, *, stats=None):
             text, usage = result.stdout.decode(), None
             stage = "other"
         else:
-            text, usage = parse_events(result, profile, stats if stats is not None else {})
+            text, usage = parse_events(
+                result,
+                profile,
+                stats if stats is not None else {},
+                on_line_recursion=mark_invalid_event,
+            )
         if result.truncated:
             stage = "truncated"
             raise ValueError

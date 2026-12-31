@@ -31,7 +31,7 @@ def match_errors(result, profile, errors, *, unexpected_item=False):
         raise CheckFailed("cli_failed")
 
 
-def parse_events(result, profile, stats, *, bait=False):
+def parse_events(result, profile, stats, *, bait=False, on_line_recursion=None):
     selectors = profile["selectors"]
     warnings = selectors.get("ignore_errors", ())
     stats.update(item_types=[], startup_warnings=0)
@@ -45,6 +45,11 @@ def parse_events(result, profile, stats, *, bait=False):
             continue
         try:
             event = json.loads(line)
+        except RecursionError:
+            # Preserve propagation to the caller without consulting error rules.
+            if on_line_recursion is not None:
+                on_line_recursion()
+            raise
         except ValueError:
             match_errors(result, profile, errors, unexpected_item=unexpected_item)
             raise CheckFailed("invalid_event", response_stage="invalid_event") from None
