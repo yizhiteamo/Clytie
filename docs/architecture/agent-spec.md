@@ -200,6 +200,8 @@ B13 起改为：固定开头 → 聊天记录 → 本次消息 → 本轮状态�
 
 **Offline exception for [PLUGIN-02](stateless-tool-updates-spec.md#2-admission-and-model-requests).** A temporary pause in admission uses the maintenance wording above for otherwise eligible callers. Track it separately inside the host. It does not imply disablement, permission denial, startup failure or migration. The normal visibility rules still apply.
 
+For [ordinary startup failures](plugin-host-spec.md#21-plugin-startup-failures-and-explicit-disablement), an otherwise eligible visible tool uses `start_failed` while the selected plugin is unavailable for that reason. After explicit disablement, use the existing disabled or hidden behavior. Never grant a call or disclose plugin diagnostics through this explanation.
+
 - 不可用的工具**不**放进 `ModelRequest.tools`，模型无法调用。
   - B13 起，对声明 SDK 0.27 及以上的模型插件，不可用的工具仍在 `tools` 中，但不在 `callable_tools` 中，模型无法调用（prompt-cache-spec §8）。
 - 权限：说话人的角色在 `permissions` 中没有列出这个工具，或不在工具清单的 `audience` 中，就是不可用。
