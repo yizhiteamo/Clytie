@@ -11,7 +11,7 @@ from clytie.cli import main
 from clytie.config import load_home, thaw
 from clytie.config.permissions import CONSENT_DESCRIPTIONS
 
-from .host_helpers import host, plugin
+from .host_helpers import SOURCE, host, plugin
 from .test_api_management import management
 from .test_config import make_home, write_yaml
 
@@ -252,6 +252,65 @@ async def test_disabling_enabled_plugin_without_record_keeps_record_absent(tmp_p
     try:
         await h.apply(h.plan_start(CID, PID).plan_id)
         await apply(manager, await plan(manager, "disable"))
+        assert yaml.safe_load(path.read_bytes())["plugins"][PID] == {**binding, "enabled": False}
+    finally:
+        await h.close()
+
+
+@pytest.mark.parametrize("active", [False, True], ids=["withdrawal", "active-stop"])
+async def test_disable_repreview_cannot_revalidate_an_old_confirmation(short_tmp_path, active):
+    home, _, _, companion = make_home(short_tmp_path)
+    plugin(
+        home,
+        PID,
+        SOURCE if active else "raise ImportError",
+        permissions=[APPEARANCE],
+        config={"type": "object", "properties": {"level": {"type": "integer"}}},
+    )
+    path = home / "companions" / CID / "companion.yaml"
+    history = path.parent / "config-history"
+    binding = {
+        "enabled": True,
+        "priority": 7,
+        "approved_permissions": [APPEARANCE],
+        "config": {"level": 4},
+    }
+    companion["plugins"][PID] = binding
+    write_yaml(path, companion)
+    manager = management(home)
+    manager.svc.companions = [CID]
+    manager.svc.rows[CID]["state"] = "running"
+    h = managed_host(home, manager)
+    try:
+        started = await h.apply(h.plan_start(CID, PID).plan_id)
+        assert started["enabled" if active else "failed"] == [PID]
+        first = await plan(manager, "disable")
+        old = {"plan_id": first["plan_id"]}
+        binding["priority"] = 8
+        write_yaml(path, companion)
+        changed = path.read_bytes()
+        assert load_home(home).valid
+
+        async def reject_old():
+            with pytest.raises(APIError, match="plan_stale"):
+                await apply(manager, old)
+            assert path.read_bytes() == changed and not history.exists()
+            assert h.settings[CID]["plugins"][PID]["enabled"] and h.is_active(CID, PID) is active
+
+        await reject_old()
+        current = await plan(manager, "disable")
+        assert current["configuration"] != first["configuration"]
+        await reject_old()
+        assert current["plan_id"] != old["plan_id"]
+        assert (await plan(manager, "disable"))["plan_id"] == current["plan_id"]
+        confirm, password, _ = await manager.policy(
+            ROUTE + "/apply", {"cid": CID}, {"plan_id": current["plan_id"]}
+        )
+        assert confirm and not password and not current["permission_requests"]
+        result = await apply(manager, current)
+        assert result["stopped"] == ([PID] if active else [])
+        assert result["patch"] == {"plugins": {PID: {"enabled": False}}}
+        assert [p.read_bytes() for p in history.iterdir()] == [changed]
         assert yaml.safe_load(path.read_bytes())["plugins"][PID] == {**binding, "enabled": False}
     finally:
         await h.close()

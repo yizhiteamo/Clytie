@@ -1249,11 +1249,21 @@ class Management:
             plan = await self.transfer(cid, "plugins/plan", data)
             if self.fingerprint() != fingerprint:
                 raise APIError("plan_stale", 409)
-            plan.update(stopped_companions=stopped, configuration=fingerprint)
+            plan = dict(plan, stopped_companions=stopped, configuration=fingerprint)
             if stopped:
                 plan["stopped_companions_notice"] = STOPPED_UNINSTALL_NOTICE
-            self.plans[plan["plan_id"]] = plan
-            return plan
+            # A host plan can stay identical across edits to the saved configuration.
+            # Never rebind an existing disable confirmation to a different preview.
+            key = plan["plan_id"]
+            previous = self.plans.get(key)
+            if (
+                plan["operation"] == "disable"
+                and previous
+                and previous["configuration"] != fingerprint
+            ):
+                key = hashlib.sha256(f"{key}:{fingerprint}".encode()).hexdigest()[:32]
+            self.plans[key] = plan
+            return {**plan, "plan_id": key}
         plan = self.plans.get(data.get("plan_id"))
         if (
             not plan

@@ -181,7 +181,9 @@ class State:
         payload = json_copy(payload)
         if not isinstance(payload, dict):
             raise ValueError("plugin state must be a JSON object")
-        self._runtime.reported_state = payload
+        # Keep the failed attempt's report even if cleanup publishes another SDK row.
+        if not self._runtime.cleaning_start and self._runtime.status != "start_failed":
+            self._runtime.reported_state = payload
         self._host.states.setdefault(self._companion, {})[self._plugin] = payload
         await self._host.emit(
             self._companion,
@@ -413,7 +415,9 @@ class WebSocket:
         return Connection()
 
 
-def build_context(host, runtime, config, backends, *, permissions=None, migration=False):
+def build_context(
+    host, runtime, config, backends, *, permissions=None, migration=False, state_owner=None
+):
     manifest = runtime.manifest
     declared = frozenset(manifest.data["permissions"])
     granted = (
@@ -433,7 +437,7 @@ def build_context(host, runtime, config, backends, *, permissions=None, migratio
             manifest.id,
             manifest.data["contributes"].get("events", {}).get("publish", ()),
         ),
-        "state": State(host, runtime),
+        "state": State(host, state_owner or runtime),
         "assets": ReadAssets(backends.get("assets"), runtime.companion_id, manifest.id),
     }
     if "appearance.read" in granted and not migration:

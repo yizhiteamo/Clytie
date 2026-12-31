@@ -335,8 +335,7 @@ class PluginHost(MigrationMixin):
                     return None
                 return None if runtime.cleanup_pending else runtime.startup_reason
             if runtime.status in {"disabled", "starting", "active", "stopping", "quiescing"}:
-                if row is None or not any(unit.reported_state is row for unit in runtime.units):
-                    return None
+                row = runtime.reported_state
         status = row.get("status", missing_status) if row is not None else None
         return status if isinstance(status, str) and status != "start_failed" else None
 
@@ -349,12 +348,11 @@ class PluginHost(MigrationMixin):
             )
             if reason and reason not in {"active", "disabled"}:
                 warnings.add(reason)
-            if (
-                reason == "unavailable"
-                and pid != video_fetcher
-                and rows.get(pid, {}).get("reason") == "ffmpeg_unavailable"
-            ):
-                warnings.add("video_reader_unavailable")
+            if reason == "unavailable" and pid != video_fetcher:
+                runtime = self.runtimes.get((cid, pid))
+                report = runtime.reported_state if runtime else rows.get(pid)
+                if report and report.get("reason") == "ffmpeg_unavailable":
+                    warnings.add("video_reader_unavailable")
         return warnings
 
     def configure_report(self, report):
@@ -928,6 +926,7 @@ class PluginHost(MigrationMixin):
         if status:
             return await self._blocked_start(companion_id, manifest, status, detail)
         failure_reason = None
+        schedules_started = False
         try:
             for dependency, spec in manifest.data.get("dependencies", {}).items():
                 if (
@@ -1025,7 +1024,8 @@ class PluginHost(MigrationMixin):
                     if restart_from is not None
                     else self._config(companion_id, manifest, layout["config"])
                 )
-                unit.ctx = build_context(self, unit, config, backends)
+                # Units share this attempt's report, never a successor's SDK row.
+                unit.ctx = build_context(self, unit, config, backends, state_owner=runtime)
                 unit.plugin = cls()
                 with bind_scene():
                     await runtime.startup_call(unit.plugin.start(unit.ctx), self.clock)
@@ -1057,7 +1057,10 @@ class PluginHost(MigrationMixin):
                             "to": manifest.data["version"],
                         },
                     )
+            schedules_started = True
+            failure_reason = "start_failed"
             self._register_schedules(companion_id, runtime)
+            failure_reason = None
             if restart_from is not None:
                 storage._commit_start()
                 self._storages[key] = storage
@@ -1077,14 +1080,13 @@ class PluginHost(MigrationMixin):
             runtime.failure_code = exc.code if isinstance(exc, PluginUnavailable) else None
             metadata_timeout = isinstance(exc, MetadataLockTimeout)
             runtime.cleaning_start = True
-            report = self.states.get(companion_id, {}).get(plugin_id)
-            if (
-                report
-                and report.get("status") == "unavailable"
-                and any(unit.reported_state is report for unit in runtime.units)
-            ):
+            report = runtime.reported_state
+            if report and report.get("status") == "unavailable":
                 failure_reason = "unavailable"
 
+            # Withdraw registrations before yielding to the scheduler or cleanup hooks.
+            runtime.status = "disabled" if metadata_timeout else "start_failed"
+            runtime.registrations = ()
             runtime.model_lifetime.cancel("start_failed")
 
             async def cleanup_start():
@@ -1094,8 +1096,9 @@ class PluginHost(MigrationMixin):
                     await runtime.processes.close()
 
             async def cleanup_units():
-                if restart_from is not None and companion_id in self.schedulers:
-                    await self.schedulers[companion_id].remove(plugin_id)
+                scheduler = self.schedulers.get(companion_id)
+                if scheduler and (schedules_started or restart_from is not None):
+                    await scheduler.remove(plugin_id)
                 for unit in reversed(runtime.units or [runtime]):
                     if unit.plugin is None:
                         if unit.public_proxy is not None:
@@ -1117,10 +1120,6 @@ class PluginHost(MigrationMixin):
                             await unit.owned_http.close()
                         if unit.owned_websocket is not None:
                             await unit.owned_websocket.close()
-                runtime.status, runtime.registrations = (
-                    ("disabled" if metadata_timeout else "start_failed"),
-                    (),
-                )
                 await self.emit(
                     companion_id,
                     "plugin.disabled",

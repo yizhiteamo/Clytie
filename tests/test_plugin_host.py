@@ -138,6 +138,46 @@ class Plugin:
     assert "fictional-sensitive-body" not in json.dumps(h.log.entries)
 
 
+async def test_second_schedule_failure_leaves_no_jobs_and_allows_retry(tmp_path):
+    cid, pid = "companion_a", "timed-worker"
+    source = SOURCE + "\n    async def on_tick(self, tick): self.seen.append(tick.schedule_id)\n"
+    items = [{"id": key, "every": "PT1M", "handler": "on_tick"} for key in ("first", "second")]
+    plugin(tmp_path, "control", source, contributes={"schedule": items})
+    # Discovery accepts this extension, but the scheduler rejects the second declaration.
+    items[1]["x-note"] = 1
+    path = plugin(tmp_path, pid, source, contributes={"schedule": items})
+    h = host(tmp_path)
+    h.configure(cid, plugins={pid: {"enabled": True}})
+    try:
+        control = await enable(h, "control")
+        scheduler = h.schedulers[cid]
+        assert (await h.apply(h.plan_start(cid, pid).plan_id))["failed"] == [pid]
+        failed = h.runtimes[cid, pid]
+        await h.clock.advance_and_drain(60)
+        assert control.plugin.seen == ["first", "second"] and not failed.plugin.seen
+        assert set(scheduler.jobs) == {("control", "first"), ("control", "second")}
+        assert not h.is_active(cid, pid) and not failed.registrations
+        assert h.plugin_reason(cid, pid) == "start_failed"
+        assert h.plugin_warnings(cid) == {"start_failed"}
+        plan = h.plan_disable(cid, pid)
+        assert plan.ok and plan.steps == (pid,)
+        result = await h.apply(plan.plan_id)
+        assert result["stopped"] == [] and result["patch"] == {"plugins": {pid: {"enabled": False}}}
+        assert not h.plugin_warnings(cid)
+
+        data = json.loads(path.read_bytes())
+        del data["contributes"]["schedule"][1]["x-note"]
+        path.write_text(json.dumps(data), encoding="utf-8")
+        retried = await enable(h, pid)
+        await h.clock.advance_and_drain(60)
+        assert retried.plugin.seen == ["first", "second"] and not failed.plugin.seen
+        assert control.plugin.seen == ["first", "second"] * 2
+    finally:
+        await h.close()
+        if cid in h.schedulers:
+            await h.schedulers[cid].close()
+
+
 async def test_behavior_exception_uses_default_and_other_plugin_runs(tmp_path):
     bad = (
         SOURCE

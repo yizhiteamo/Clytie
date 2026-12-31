@@ -15,6 +15,8 @@ from .test_host_lifecycle import SERVICE, WORKER, pump
 CID, PID = "companion_a", "worker"
 SELECTED = {PID: {"enabled": True}}
 PATCH = {"plugins": {PID: {"enabled": False}}}
+READY = {"status": "ready"}
+VIDEO = {"status": "unavailable", "reason": "ffmpeg_unavailable"}
 
 
 async def start(h, cid=CID):
@@ -72,6 +74,73 @@ async def test_failure_report_belongs_to_the_attempt_that_published_it(tmp_path)
     assert h.plugin_warnings(CID) == {"start_failed"}
     assert h.plugin_reason("companion_b", PID) == "unavailable"
     await h.close()
+
+
+@pytest.mark.parametrize(
+    "delay,old,current",
+    [
+        pytest.param(1, READY, VIDEO, id="before-report"),
+        pytest.param(3, READY, VIDEO, id="between-report-and-error"),
+        pytest.param(5, READY, VIDEO, id="after-error"),
+        pytest.param(5, VIDEO, {"status": "unavailable", "reason": "other"}, id="stale-warning"),
+        pytest.param(3, VIDEO, None, id="no-current-report"),
+    ],
+)
+async def test_late_stop_report_cannot_change_replacement_failure(tmp_path, delay, old, current):
+    source = f"""import asyncio
+class Plugin:
+    async def start(self, ctx):
+        self.ctx = ctx
+        if ctx.config.get("replace"):
+            await ctx.clock.sleep(2)
+            report = {current!r}
+            if report:
+                await ctx.state.set(report)
+            await ctx.clock.sleep(2)
+            raise ValueError
+    async def stop(self):
+        if self.ctx.config.get("replace"):
+            return
+        try:
+            await self.ctx.clock.sleep(20)
+        except asyncio.CancelledError:
+            await self.ctx.clock.sleep({delay})
+            await self.ctx.state.set({old!r})
+"""
+    schema = {"type": "object", "properties": {"replace": {"type": "boolean"}}}
+    plugin(tmp_path, PID, source, hot_reload=True, config=schema)
+    h = host(tmp_path)
+    h.configure(CID, plugins=SELECTED)
+    assert (await start(h))["enabled"] == [PID]
+    replacing = asyncio.create_task(h.reconfigure(CID, PID, {"replace": True}))
+    try:
+        # Stop times out at 10s. The replacement reports at 12s and fails at 14s.
+        await h.clock.advance_and_drain(14)
+        await pump(h.clock, replacing.done)
+        assert (await replacing)["outcome"] == "rejected"
+        reason = "unavailable" if current else "start_failed"
+        warnings = {reason}
+        if current == VIDEO:
+            warnings.add("video_reader_unavailable")
+        if delay == 5:
+            assert h.companion_state(CID).states[PID] == current
+            assert h.plugin_warnings(CID) == warnings
+            await h.clock.advance_and_drain(1)
+        reports = [e.payload["state"] for e in h.events if e.name == "companion.state_changed"]
+        expected = [current] if current else []
+        expected.insert(0 if delay == 1 else len(expected), old)
+        assert reports == expected and h.companion_state(CID).states[PID] == expected[-1]
+        assert h.plugin_reason(CID, PID) == reason and h.plugin_warnings(CID) == warnings
+        plan = h.plan_disable(CID, PID)
+        patch = {"plugins": {}} if current else PATCH
+        assert plan.ok and plan.steps == (() if current else (PID,))
+        assert plan.config_patch == patch
+        result = await h.apply(plan.plan_id)
+        assert result["patch"] == patch and not result["stopped"]
+        assert h.settings[CID]["plugins"][PID]["enabled"] is bool(current)
+    finally:
+        await h.clock.advance_and_drain(1)
+        await h.close()
 
 
 async def test_withdrawal_removes_only_its_own_warning_and_keeps_the_sdk_snapshot(tmp_path):
