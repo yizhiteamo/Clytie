@@ -334,6 +334,16 @@ class PluginHost(MigrationMixin):
                 ):
                     return None
                 return None if runtime.cleanup_pending else runtime.startup_reason
+            # A late SDK report cannot supersede the current host's migration decision.
+            if runtime.status in {
+                "pending_migration",
+                "missing_migration",
+                "data_newer_than_code",
+                "private_state_missing",
+                "migration_failed",
+                "recovery_incomplete",
+            }:
+                return runtime.status
             if runtime.status in {"disabled", "starting", "active", "stopping", "quiescing"}:
                 row = runtime.reported_state
         status = row.get("status", missing_status) if row is not None else None
