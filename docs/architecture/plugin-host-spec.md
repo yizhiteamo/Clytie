@@ -18,6 +18,44 @@ api_route、webui_panel 在 A2 只登记并校验命名空间；CLI 处理函数
 
 代码由外部更新；宿主不安装、移动、替换或删除插件代码。卸载仅从本实例的可装配集合移除，标记保存在 `plugins/.host/uninstalled.json`；公开源包、私有状态及版本记录保留。其他伴侣仍运行该插件时，要求先确认它们的停用计划，避免一次确认影响未列出的伴侣。本体模块始终拒绝停用和卸载。
 
+### 2.1 Plugin startup failures and explicit disablement
+
+This section covers ordinary startup failures of an installed, optional plugin that the companion can disable independently. It applies to the existing host, management API and CLI. It does not change required bindings, dependency policy, uninstall, shutdown or worker recovery.
+
+#### Describe the current attempt
+
+- Derive one read-only answer in the host for the current companion, plugin and startup attempt. A failure during import, construction, `start` or extension assembly leaves no usable registration. Startup failure alone preserves the saved selection. A failed first enable does not commit a new selection or consent.
+- For a selected plugin with an ordinary failure, the live list and live detail report `enabled=false` and `reason=start_failed`. Health includes `start_failed` once while any such failure remains. An otherwise eligible, visible tool uses the maintenance explanation in [Agent §5](agent-spec.md) and stays uncallable. Preserve model support, role, privacy, scene and tool declaration rules. A stopped companion has no live observation.
+- Prefer a verified, more specific current reason such as `dependency_unavailable` or a plugin's applicable `unavailable` report on management surfaces. Only a cause attributable to this attempt takes precedence. Keep dedicated health notices and the existing Agent vocabulary. A missing dependency that blocks planning does not imply an attempted import. A code alone, a historical event or a matching status string cannot identify the current cause. Do not reclassify cancellation, migration, recovery blocks, version lock timeouts, shutdown or pending cleanup as ordinary failures.
+- Keep host conclusions separate from raw [SDK state](sdk-spec.md). Never insert a synthetic failure into `CompanionState.states`, remove plugin data by value, or copy arbitrary payloads or exception text into public reasons, model input or new diagnostics. Retain existing sanitized history.
+- A successful replacement, an applied disable or a later attempt supersedes only the old ordinary failure for that target. Report the outcome of the current attempt, including a failed recovery. Reads have no lifecycle effects. No query, delayed callback or cleanup for an earlier attempt can revive or clear another attempt's failure. An unselected first failure can remain visible in management without making the tool available or changing the next startup.
+
+#### Withdraw a saved selection
+
+1. Require an existing explicit `enabled=true` selection, a current ordinary failure and completed cleanup, with no live or quiescing target and no selected or running dependent that requires it. Recheck bindings, dependencies and operational safety. Unavailability alone is insufficient. Preserve normal stops and their existing cascade order.
+2. Use the supplied management configuration snapshot for saved selection and consent, including an explicitly empty snapshot. Direct host planning without a snapshot uses its configured selection. Do not infer selection from a runtime, a permission or an error. For an inactive target with no entry or an explicit false selection, leave its disable steps and patch empty and preserve consent. If sources disagree about selection, reject the withdrawal unless the verified unsaved case in step 7 applies.
+3. Plan without side effects. For an eligible withdrawal the target appears once in `steps`, the affected plugins shown for confirmation. Both the planned `config_patch` and the successful result's `patch` contain only `{"plugins":{"sample-tool":{"enabled":false}}}` for the example target `sample-tool`. No permission request is needed. Require the usual disable confirmation.
+4. Under the existing locks, revalidate the plan, configuration, current attempt and cleanup before applying. Reject stale, busy or unverified operations through the existing mechanisms. An unchanged fingerprint cannot establish ownership or exit. Do not transfer evidence between workers. Where a worker exists, require actual wait and completed cleanup of that worker. Revocation, a released lock, a missing PID or an exit code alone is insufficient.
+5. For this configuration-only operation, return `enabled=[]`, `stopped=[]`, `failed=[]` with the actual patch. The earlier failure belongs to startup. Keep normal active stop results unchanged. Do not call stop again, report an instance as stopped, emit another stop event or fabricate a cascade. Preserve the existing last-disable bookkeeping. Neither a plan ID nor a successful response alone proves persistence.
+6. Apply the actual change to the host and Agent selections. The management service saves the actual patch under [API §4.4](api-spec.md). Preserve configuration, priority, comments, unrelated entries and [all saved approvals](image-input-spec.md), including absent records and approvals awaiting restart. Do not grant access. Only uninstall clears the approval record under the existing rules.
+7. Reject unsafe previews before runtime changes. After runtime application, a failed save retains `applied_not_saved` and the existing warning and recovery rules. Never retry automatically. If disk still selects the target after this withdrawal, a new request may save that same change only under a fresh plan and confirmation, with the prior application attributable to this target and the safety checks still satisfied. If that cannot be verified, report a conflict and require reconciliation. Never acknowledge an empty patch as a successful withdrawal while that selection remains.
+
+### 2.2 Acceptance for ordinary startup failures
+
+Use offline fixtures and preserve existing positive and negative assertions. Check both the host and management path. Compare actual responses, runtime facts and saved files. Exercise both supported CI platforms.
+
+| Case | Required observation |
+|---|---|
+| Q01 | Import, construction, start and assembly failures, repeated failures, recovery and a subsequent failure belong to the correct attempt and companion. No partial registrations or execution. |
+| Q02 | Missing, equal, updated and code-only state, specific reports and unrelated warnings preserve raw SDK data, privacy and access checks. No stale warning or exception disclosure. |
+| Q03 | Preserve dependency, version, cancellation, migration and recovery outcomes. A failed reload followed by successful restoration reports the restored runtime. Failed restoration retains its own cause. |
+| Q04 | With and without prior reads, confirm a withdrawal, verify the exact patch, no extra stop, saved consent and zero target imports on a fresh startup. Repeat disable, then re-enable normally. Compare a real active stop. |
+| Q05 | Invalidate changed plans. Recheck an identical failure on a different runtime, including unsettled cleanup. Never reuse an earlier attempt's exit evidence. |
+| Q06 | Check preview rejection, configuration drift, save failure, validation and restoration, unsaved warnings and a new explicit request. Verify the original file, backup and final selection separately. |
+| Q07 | Preserve empty plans for missing or disabled selections, failed first enable, uninstall, approval rules, core and binding protections, companion isolation and dependency order. No new implicit configuration or cascade. |
+| Q08 | Exercise live list, detail, health, tool eligibility and denial, stopped detail and the CLI through the API. Verify confirmation and persistence independently of the display. |
+| Q09 | During shutdown, lock contention or incomplete cleanup, do not admit an unsafe operation. Once settled, require fresh validation. Late cleanup cannot overwrite a successor. |
+
 ## 3. ctx 与服务
 
 始终属性按 SDK 提供；可选方法只在清单声明、授权且本体注入相应后端时出现。缺少后端就报告启动失败，不创建真实网络、模型或进程后端。memory 的写入、读取、修订分别使用不同的方法集合；调用场景由 ContextVar 绑定，服务/事件/定时/生命周期按 public_group，调用结束后撤销其场景租约。

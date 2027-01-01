@@ -595,6 +595,9 @@ async def test_faults(tmp_path, mode, error, reason):
             )
         turn = await generate(p, req)
         assert turn.error.code == error
+        stage = {"malformed": "outer_json", "empty": "missing_final"}.get(mode)
+        fields = logged(ctx)
+        assert fields.get("response_stage") == stage and ("response_stage" in fields) == bool(stage)
         if reason:
             await spin(lambda: len(ctx.subprocess.servers) == 2)
             assert server.closed
@@ -671,6 +674,7 @@ async def test_check_uses_separate_server(tmp_path, failure):
         assert job.done()
         report = job.result()
         assert report["passed"] is (failure is None), report
+        assert "response_stage" not in str(report) + str(ctx.log.entries)
         if failure:
             assert report["failed_step"] == 8 and report["code"] == failure
         assert report["startup_median_ms"] >= 0
@@ -723,6 +727,87 @@ async def test_parallel_correlates_out_of_order(tmp_path):
         srv.complete(srv.turns[0][0], "first")
         assert (await a).text == "first" and (await b).text == "second"
         assert not srv.threads
+    finally:
+        await p.stop()
+
+
+async def test_parallel_response_stages(tmp_path):
+    ctx = await context(tmp_path, max_concurrent=4)
+    p = await boot(ctx)
+    try:
+        (srv,) = ctx.subprocess.servers
+        srv.mode = "hold"
+        spec = ToolSpec(
+            name="marker_tool", description="fixture", when_not_to_use="none", parameters={}
+        )
+        req = sample_request(ctx.clock).model_copy(update=dict(tools=[spec]))
+        token = CancelToken()
+        jobs = []
+        for i in range(4):
+            jobs.append(asyncio.create_task(generate(p, req, token if i == 2 else None)))
+            await spin(lambda: len(srv.turns) == len(jobs))
+        bad = dict(name="marker_tool", arguments="marker_argument")
+        srv.complete(srv.turns[3][0], json.dumps(dict(result=dict(type="tool_calls", calls=[bad]))))
+        assert (await jobs[3]).error.code == "invalid_response"
+        srv.complete(srv.turns[1][0], json.dumps(dict(result=dict(type="reply", text="ok"))))
+        assert (await jobs[1]).text == "ok"
+        token.cancel()
+        assert (await jobs[2]).finish == "cancelled"
+        srv.complete(srv.turns[0][0], "marker_output")
+        assert (await jobs[0]).error.code == "invalid_response"
+        calls = [f for _, tag, f in ctx.log.entries if tag == "cli_model.call"]
+        assert [f["code"] for f in calls] == ["invalid_response", None, None, "invalid_response"]
+        assert "marker_" not in str(ctx.log.entries) + str(ctx.storage._values) + str(
+            await profile_status(p)
+        )
+        for fields, stage in zip(calls, ["tool_arguments", None, None, "outer_json"], strict=True):
+            assert fields.get("response_stage") == stage and ("response_stage" in fields) == bool(
+                stage
+            )
+    finally:
+        await p.stop()
+
+
+async def test_response_stage_on_tool_continuation(tmp_path):
+    ctx = await context(tmp_path, sessions=True)
+    p = await boot(ctx)
+    try:
+        (srv,) = ctx.subprocess.servers
+        spec = ToolSpec(name="echo", description="fixture", when_not_to_use="none", parameters={})
+        req = chat(ctx, "same", key="marker_session", tools=[spec], tail="echo please")
+        first = await generate(p, req)
+        assert first.finish == "tool_calls" and logged(ctx)["session"] == "new"
+        follow = req.model_copy(
+            update=dict(
+                messages=[
+                    *req.messages,
+                    ChatMessage(role="assistant", tool_calls=first.tool_calls),
+                    message("marker_result", "tool", tool_call_id=first.tool_calls[0].call_id),
+                ],
+                callable_tools=[],
+            )
+        )
+        srv.mode = "malformed"
+        assert (await generate(p, follow)).error.code == "invalid_response"
+        assert "thread/revert" not in srv.methods and not srv.threads
+        assert srv.turns[-1][1]["outputSchema"] == checks.schema([])
+        srv.mode = "ok"
+        assert (await generate(p, req)).finish == "tool_calls"
+        srv.mode = "empty"
+        changed = chat(ctx, "changed", key="marker_session")
+        assert (await generate(p, changed)).error.code == "invalid_response"
+        assert (
+            await generate(p, chat(ctx, "fresh", key="another"))
+        ).error.code == "invalid_response"
+        calls = [f for _, tag, f in ctx.log.entries if tag == "cli_model.call"]
+        assert [f["session"] for f in calls] == ["new", "continued", "rebuilt", "rebuilt", "new"]
+        assert calls[2]["session_reason"] == "error"
+        assert "marker_" not in str(ctx.log.entries) + str(ctx.storage._values)
+        stages = [None, "outer_json", None, "missing_final", "missing_final"]
+        for fields, stage in zip(calls, stages, strict=True):
+            assert fields.get("response_stage") == stage and ("response_stage" in fields) == bool(
+                stage
+            )
     finally:
         await p.stop()
 
@@ -986,6 +1071,7 @@ async def test_discard_only_failed_thread(tmp_path, case):
     ("mode", "step", "code"),
     [
         ("ok", None, None),
+        ("malformed", 3, "invalid_response"),
         ("read_null", 8, "session_mismatch"),
         ("read_other", 8, "session_mismatch"),
         ("leak_a", 9, "session_leaked"),
@@ -1021,6 +1107,7 @@ async def test_retention_controls(tmp_path, monkeypatch, mode, step, code):
     assert job.done()
     report = job.result()
     assert (report.get("failed_step"), report.get("code")) == (step, code), report
+    assert "response_stage" not in str(report) + str(ctx.log.entries)
     (srv,) = ctx.subprocess.servers
     assert len(srv.turns) == len(report["calls"]) <= 13
     assert srv.closed and not srv.threads

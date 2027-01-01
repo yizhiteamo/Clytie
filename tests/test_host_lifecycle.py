@@ -198,6 +198,7 @@ async def test_start_cleanup_resists_repeated_cancel_and_cleans_all_units(tmp_pa
     with pytest.raises(asyncio.CancelledError):
         await task
     assert runtime.status == "start_failed" and runtime.registrations == ()
+    assert h.plugin_reason("companion_a", "worker") is None
     assert all(unit.plugin.stopping for unit in runtime.units)
     assert any(e.name == "plugin.disabled" and e.payload["plugin_id"] == "worker" for e in h.events)
     assert not h._version("companion_a", "worker")

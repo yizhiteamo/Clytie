@@ -191,7 +191,7 @@ class Companion:
                 continue
             await self.host.apply(plan.plan_id)
             if not self.host.is_active(self.cid, pid) and pid in required:
-                state = self.host.plugin_status(self.cid, pid)
+                state = self.host.plugin_reason(self.cid, pid)
                 if state in {
                     "recovery_incomplete",
                     "migration_pending",
@@ -364,12 +364,7 @@ class Companion:
             if not self.host.is_active(self.cid, video.fetcher):
                 notices.add("video_fetcher_unavailable")
         notices.update(self.agent.appearance_warnings)
-        plugin_states = self.host.current_states(self.cid)
-        if any(
-            state.get("reason") == "ffmpeg_unavailable" and pid != video.fetcher
-            for pid, state in plugin_states.items()
-        ):
-            notices.add("video_reader_unavailable")
+        notices.update(self.host.plugin_warnings(self.cid, video.fetcher))
         if any(not c.channel.features().supports_history for c in self.catch_up.values()):
             notices.add("catch_up.unsupported")
         failed = sum(c.failed for c in self.catch_up.values())
@@ -422,14 +417,7 @@ class Companion:
             ),
             model_plugin=self.agent.model_health_plugin,
             silenced=self.kernel.delivery.silenced,
-            warnings=sorted(
-                notices
-                | {
-                    row.get("status", "plugin_unavailable")
-                    for row in plugin_states.values()
-                    if row.get("status") not in {"active", "disabled"}
-                }
-            ),
+            warnings=sorted(notices),
             quota_exhausted=self.agent.model_error_code == "quota_exhausted",
         )
         if self.agent.appearance_summary is not None:

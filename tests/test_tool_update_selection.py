@@ -96,7 +96,8 @@ async def test_failed_switch_reason_tracks_explicit_lifecycle(pilot, restart, ti
 
     def check(reason):
         states = h.companion_state(cid).states
-        assert states.get(PACKAGE, {}).get("status") == (
+        assert PACKAGE not in states
+        assert h.plugin_reason(cid, PACKAGE, selected_only=True) == (
             reason if reason == "start_failed" else None
         )
         assert any(r.key == TOOL for r in h.registrations(cid, "tool")) == (reason is None)
@@ -186,11 +187,13 @@ async def test_version_timeout_outlives_start_cleanup(pilot, monkeypatch, action
                 await task
             assert PACKAGE in h.pending_workers(cid) and not runtime.registrations
             snapshot = h.companion_state(cid)
+            for p in [h.plan_disable(cid, PACKAGE), h.plan_uninstall(cid, PACKAGE)]:
+                assert not p.ok and not p.steps
             if action == "uninstall":
                 stale = h.plan_disable(cid, PACKAGE)
                 assert PACKAGE not in stale.steps
             else:
-                assert snapshot.states[PACKAGE]["status"] == "start_failed"
+                assert PACKAGE not in snapshot.states
     await worker.reaper
     await worker.reader
     assert worker.exited_cleanly and worker.process.reaped(child)
@@ -200,7 +203,8 @@ async def test_version_timeout_outlives_start_cleanup(pilot, monkeypatch, action
         entry.write_bytes(b"raise RuntimeError()\n")
         assert (await h.apply(h.plan_enable(cid, PACKAGE).plan_id))["failed"] == [PACKAGE]
         assert h.runtimes[cid, PACKAGE].status == "start_failed"
-        assert PACKAGE not in h.states[cid]
+        assert PACKAGE not in h.states.get(cid, {})
+        assert h.plugin_reason(cid, PACKAGE) == "start_failed"
         return
     if action == "uninstall":
         with pytest.raises(PlanStale):
@@ -213,11 +217,15 @@ async def test_version_timeout_outlives_start_cleanup(pilot, monkeypatch, action
         assert f"{TOOL}: disabled" in text
         assert agent.reason(None, TOOL) == "permission"
         assert PACKAGE not in h.companion_state(cid).states
-        assert snapshot.states[PACKAGE]["status"] == "start_failed"
-        assert h.states[cid][PACKAGE] == {"status": "start_failed"}
+        assert PACKAGE not in snapshot.states
+        assert PACKAGE not in h.states.get(cid, {})
         plan = h.plan_disable(cid, PACKAGE)
     assert plan.steps == (PACKAGE,)
-    assert (await h.apply(plan.plan_id))["patch"]["plugins"][PACKAGE]["enabled"] is False
+    result = await h.apply(plan.plan_id)
+    assert result["patch"]["plugins"][PACKAGE]["enabled"] is False
+    assert result["stopped"] == []
+    if action == "uninstall":
+        assert result["patch"]["plugins"][PACKAGE]["approved_permissions"] is None
     assert entry.is_file() and versions.read_bytes() == before
 
 

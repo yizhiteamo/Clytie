@@ -378,7 +378,10 @@ async def test_do_not_remember_rule_in_request_without_granting_non_owner_tools(
     await finish(agent)
 
 
-async def test_recall_storage_failure_has_distinct_message_and_no_retry(tmp_path, monkeypatch):
+@pytest.mark.parametrize("validation", [False, True])
+async def test_recall_storage_failure_has_distinct_message_and_no_retry(
+    tmp_path, monkeypatch, validation
+):
     import sqlite3
 
     agent, _, _ = await make_agent(tmp_path)
@@ -386,6 +389,8 @@ async def test_recall_storage_failure_has_distinct_message_and_no_retry(tmp_path
 
     async def failed(*args, **kwargs):
         calls.append(args)
+        if validation:
+            raise ValueError("fictional private detail")
         raise sqlite3.OperationalError("fictional storage failure")
 
     monkeypatch.setattr(agent.memory.retrieval, "search", failed)
@@ -402,6 +407,28 @@ async def test_recall_storage_failure_has_distinct_message_and_no_retry(tmp_path
     assert "没有记住" not in result.content
     assert len(calls) == 1
     assert any(e[:2] == ("warning", "memory.operation_failed") for e in agent.log.entries)
+    assert "fictional private detail" not in str(agent.log.entries)
+    assert sum(e[1] == "memory.operation_failed" for e in agent.log.entries) == 1
+    session = agent.memory.session("recall-error")
+    assert session.recalls == 1
+    session.recalls = 3
+    for name, message in [
+        ("core_recall", "本次回复的回想次数已用完"),
+        ("core_remember", "只有主人可以使用这个记忆工具"),
+        ("core_forget", "本次回复的记忆写入次数已用完"),
+    ]:
+        session.writes = 5
+        result = await agent.memory.execute(
+            "recall-error",
+            incoming.conversation,
+            None if name == "core_remember" else incoming.message.sender,
+            ToolCall(call_id=name, tool=name, arguments={}),
+            CancelToken(),
+        )
+        assert result.error.code == "memory_limit" and result.content == message
+        assert (session.recalls, session.writes) == (3, 5)
+    assert len(calls) == 1
+    assert sum(e[1] == "memory.operation_failed" for e in agent.log.entries) == 1
     await finish(agent)
 
 

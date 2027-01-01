@@ -200,6 +200,8 @@ API 拒绝文件路径参数。CLI 最多读取 20 MiB 图片。保存前显示�
   - 运行时已经生效、但写回失败时，返回错误码 `applied_not_saved`，说明"已生效，但没有保存，下次启动会恢复原状"，并在 `status` 中提醒，直到下一次成功写入或伴侣重启。
 - 需要重启才能生效的插件（不支持热加载），按宿主的 `restart_required` 返回，由主人决定何时重启伴侣。
 
+For [ordinary startup failures](plugin-host-spec.md#21-plugin-startup-failures-and-explicit-disablement), live `enabled` describes availability. A confirmed disable can change the saved selection without stopping an instance. Show the affected target in `steps`, keep `stopped` empty in this case and save the returned nonempty `patch`. The CLI uses this same plan and confirmation.
+
 ### 4.5 管理口令
 
 | 方法与路径 | 说明 | 确认 | 口令 |

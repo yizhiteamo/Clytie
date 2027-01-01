@@ -192,6 +192,10 @@ class ManagedProcess:
     def returncode(self):
         return self._process.returncode
 
+    @property
+    def waited(self):
+        return self.reaped(self._process)
+
     def reaped(self, child):
         """A pipe closing or process_exited alone does not prove wait() succeeded."""
         return (

@@ -30,6 +30,10 @@ class MemoryTaskUnavailable(StorageFailed):
     """The running task could not be matched to a trustworthy record."""
 
 
+class _MemoryLimit(Exception):
+    """Only fixed, model-safe business messages may cross this boundary."""
+
+
 class _WriteStop(Enum):
     FAILED = StorageFailed.code
     CANCELLED = "cancelled"
@@ -374,7 +378,7 @@ class MemoryContext:
         if call.tool == "core_recall":
             try:
                 if session.recalls >= 3:
-                    raise ValueError("本次回复的回想次数已用完")
+                    raise _MemoryLimit("本次回复的回想次数已用完")
                 session.recalls += 1
                 rows = await self.retrieval.search(
                     call.arguments["query"],
@@ -481,11 +485,11 @@ class MemoryContext:
                 content = "\n".join(lines) or "记忆和任务记录里都没有找到相关的事"
             else:
                 if actor is None or actor.role != "owner":
-                    raise ValueError("只有主人可以使用这个记忆工具")
+                    raise _MemoryLimit("只有主人可以使用这个记忆工具")
                 if session.writes >= self.store.config.get("memory", {}).get(
                     "max_writes_per_record", 5
                 ):
-                    raise ValueError("本次回复的记忆写入次数已用完")
+                    raise _MemoryLimit("本次回复的记忆写入次数已用完")
                 session.writes += 1
                 reference = (
                     args.get("replaces") if call.tool == "core_remember" else args.get("target")
@@ -506,11 +510,7 @@ class MemoryContext:
                             "visibility": args.get("visibility", "private"),
                         }
                     )
-                    try:
-                        original = self.store.get_raw(key)
-                    except ValueError:
-                        # Decoding errors may include private fields, unlike tool limits.
-                        raise RuntimeError("memory_target_unavailable") from None
+                    original = self.store.get_raw(key)
                     if (
                         call.tool == "core_remember"
                         and original is not None
@@ -557,7 +557,7 @@ class MemoryContext:
             )
         except KeyError:
             content, status, error = "找不到这条记忆", "error", {"code": "not_found", "message": ""}
-        except ValueError as exc:
+        except _MemoryLimit as exc:
             content, status, error = str(exc), "error", {"code": "memory_limit", "message": ""}
         except Exception:
             self.log.warning("memory.operation_failed", tool=call.tool)

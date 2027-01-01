@@ -220,9 +220,11 @@ async def test_private_start_fails_once_without_business_requests(tmp_path, monk
         assert identity[0] == candidate.run and identity[2:] == ["start", None]
         assert replies == [(identity, "ok" if phase in {"handshake", "late"} else "failed")]
         if phase == "import":
-            assert h.companion_state(CID).states[PACKAGE]["status"] == "start_failed"
+            assert PACKAGE not in h.companion_state(CID).states
+            assert h.plugin_reason(CID, PACKAGE, selected_only=True) == "start_failed"
             h.configure(CID, plugins={PACKAGE: {"enabled": False}})
             assert PACKAGE not in h.companion_state(CID).states
+            assert h.plugin_reason(CID, PACKAGE, selected_only=True) is None
             assert not h.registrations(CID, "tool") and not result.available
 
 

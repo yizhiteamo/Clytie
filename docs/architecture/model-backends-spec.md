@@ -469,7 +469,32 @@ Docker 的固定参数：
    - 删除本次写入的文件和交换目录。只删本次创建的这一个目录。
 7. 插件启动时，清理上次异常退出留下的交换目录；超过 1 天的残留目录逐个删除，并记一行日志，写明删了几个。
 
-日志只记接入名、退出码、耗时、错误码、输出字节数、附图数量。不记输入、输出和标准错误的内容。
+**Codex response diagnostics**
+
+Limit `cli_model.call` to the existing profile, exit code, duration, error code, output byte count, image count, the metadata specified in §§10.5, 12.6 and 12.7, and the conditional field below. Never log input, output or stderr content.
+
+For an effective `preset: codex` profile, add exactly one `response_stage` string to an existing `cli_model.call` event if and only if its own `code` is `invalid_response`. This applies to single runs and resident calls, including reused sessions. Omit the field on all other events and profiles. Do not create a call event where none exists. Older logs may lack the field. Do not backfill them.
+
+Use the first failure that determines the existing result, following the current evaluation order. Table order does not set precedence. Keep classification local to the call. Do not parse again, catch additional failures or infer a stage from exception text.
+
+| Value | Failure that determined the result |
+|---|---|
+| `matched_rule` | A configured `errors` rule determined the result, directly or through the existing error mapping. |
+| `invalid_event` | The JSONL parser rejected a line, an event object or a checked item type as invalid. |
+| `truncated` | The decoder rejected the output at its truncation check. |
+| `missing_final` | The final selector yielded no value or its last match did not yield a string. |
+| `blank_final` | The last selected string was empty or whitespace only. |
+| `text_decode` | Strict UTF-8 decoding failed in text mode. |
+| `empty_output` | Decoded text-mode output was empty or whitespace only. |
+| `outer_json` | Parsing the required structured response failed. |
+| `schema` | The parsed response failed output schema validation. |
+| `tool_arguments` | A schema-valid call's argument string failed JSON parsing or decoded to a non-object. |
+| `empty_reply` | A schema-valid reply contained an empty or whitespace-only text field. |
+| `other` | An existing `invalid_response` has no reliable classification above. |
+
+Preserve rule matching, event handling and last-match semantics. A malformed JSONL line can fail before the truncation check. Only classify structured output when the request uses the output schema, including when no declared tool is callable. Stop at the first failing argument in tool order. A category describes a rejection point and makes no claim about its cause.
+
+Only the literal values above are allowed. Never add payloads, exception details, validation paths, rule text, tool names, identifiers, digests, counts or timing fields. Keep the field out of model results, plugin storage, self-check reports, audits, status and notifications. Preserve log event counts, retention, error codes, session handling, usage accounting, fallback, retry and notification behavior.
 
 ### 10.5 工具协议、输出和出错
 
@@ -665,6 +690,7 @@ model_routing:
    - 下一轮输入中带上调用和结果；
    - 中途从 API 退回到命令行后端时，请求完整（B23a §9.5）。
 5. **出错**：第 10.5 节表中每一行；日志和审计中没有输入、输出和标准错误的内容。
+   - For §10.4, test every category, rule collisions, competing errors and successful controls with fictional inputs. Compare against the unchanged behavior after removing the new field. Check that markers from inputs, outputs and exceptions never enter diagnostics. Verify field absence on other profiles, other results and self-checks.
 6. **超时和取消**：假程序会再启动一个子进程，结束时整个进程树都已结束；Docker 时执行了 `docker kill` 且容器名正确；每种结束方式下交换目录都已删除；启动时清理残留目录。
 7. **并发**：超过 `max_concurrent` 时等待；等不到时返回 `busy`，B23a 换下一个且不冷却。
 8. **Docker 参数**：只读、权限、资源限制、不传环境变量、只有交换目录和命名卷两类挂载、容器内路径正确；不能挂主机目录。
@@ -1003,6 +1029,7 @@ B23c 第一步上线后，主人觉得私聊回复变慢。只读排查（2026-1
 3. 容器参数和现在一样：只读、去掉权限、不带 `-e`；挂载只有登录卷和内存盘，没有交换目录；索引库和日志目录在 `/tmp`。附图以 `data:` 地址放进请求。
 4. 每次调用用一个新的临时会话，结束后丢弃。两次调用之间不共享会话。
 5. 输出格式、出错规则、事件分类的现有测试在常驻方式下全部通过。
+   - Exercise §10.4 through the resident call path. Separate RPC failures from rejected final messages. Interleave calls and check session reuse, cancellation and failure recovery. Verify unchanged routing, usage records, notifications and self-check reports.
 6. 超时和取消时中断这一轮；中断超过 10 秒就重建容器。
 7. 常驻服务退出、协议出错、`tool_activity`、`unexpected_error_item` 时重建容器；定期重建等进行中的调用结束。
 8. 常驻服务不可用时返回 `unavailable`；启动时 Docker 没准备好时为 `environment_pending`。

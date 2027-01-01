@@ -84,6 +84,10 @@ def owned_task(ledger, task_id, *, full=False):
 
 async def companion_operation(runtime, op, args):
     home, clock, cid, host = runtime.home, runtime.clock, runtime.cid, runtime.host
+    if op in {"plugins/plan", "plugins/apply"} and (
+        getattr(runtime, "_closing", None) or getattr(runtime, "stop_requested", lambda: False)()
+    ):
+        raise APIError("companion_busy", 409)
     if op == "upload/start":
         pid = args["plugin"]
         if not host.is_active(cid, pid) or "uploads" not in host.runtimes[cid, pid].manifest.data:
@@ -203,13 +207,11 @@ async def companion_operation(runtime, op, args):
                 "id": pid,
                 "version": m.data["version"],
                 "enabled": host.is_active(cid, pid),
-                "reason": host.plugin_status(cid, pid),
+                "reason": host.plugin_reason(cid, pid),
                 "backup": host.backup_support(cid, pid),
             }
             if args.get("detail") and (unit := host.runtimes.get((cid, pid))):
                 row["granted_permissions"] = sorted(unit.granted_permissions)
-                if not row["enabled"] and unit.status == "start_failed":
-                    row["reason"] = "start_failed"
             rows.append(row)
         return rows
     if op == "plugins/plan":
@@ -234,6 +236,9 @@ async def companion_operation(runtime, op, args):
     if op == "plugins/apply":
         from clytie.plugin_host.host import PlanStale
 
+        plan = host._plans.get(args["plan_id"])
+        if not plan or plan.companion_id != cid:
+            raise APIError("plan_stale", 409)
         try:
             result = await host.apply(args["plan_id"], coordinated=args.get("coordinated", False))
             # Keep the running companion's selection in step with the applied plan.

@@ -270,6 +270,197 @@ def active(ctx, p):
     return backend
 
 
+def stage_cases():
+    # Equal-size responses with indistinguishable legacy call fields.
+    def calls(*args, name="marker_tool"):
+        items = [dict(name=name, arguments=a) for a in args]
+        return json.dumps(dict(result=dict(type="tool_calls", calls=items)))
+
+    def answer(text):
+        return json.dumps(dict(result=dict(type="reply", text=text)))
+
+    for stage, text in [
+        ("blank_final", ""),
+        ("outer_json", "marker_output"),
+        ("schema", calls(1)),
+        ("tool_arguments", calls("marker_argument")),
+        ("tool_arguments", calls("[]")),
+        ("empty_reply", answer(" ")),
+        ("outer_json", "NaN"),
+        ("schema", calls()),
+        ("schema", calls(*(["{}"] * 5))),
+        ("schema", calls("{}", name="unknown")),
+        ("schema", answer(None)),
+        ("schema", '{"result":{"type":"reply"}}'),
+        ("schema", '{"result":{"type":"reply","text":"ok","extra":0}}'),
+        ("tool_arguments", calls("{}", "NaN", "bad")),
+        ("stop", answer("ok")),
+        ("tool_calls", calls("{}")),
+        ("tool_calls", calls(*(["{}"] * 4))),
+    ]:
+        # Pad after JSON encoding so escapes do not change the logged byte count.
+        yield stage, response(json.dumps(turn(text)).ljust(512)), "tools"
+    yield "schema", result(turn(calls("{}"))), "none_allowed"
+    yield "stop", result(turn(answer("ok"))), "none_allowed"
+    yield "stop", result(turn("marker_output")), "plain"
+
+
+@pytest.mark.parametrize("expected,proc,mode", list(stage_cases()))
+async def test_structured_stage(tmp_path, expected, proc, mode):
+    await check_call(tmp_path, proc, expected, mode=mode)
+
+
+@pytest.mark.parametrize(
+    "expected,proc,options",
+    [
+        ("invalid_event", response("{"), {}),
+        ("invalid_event", response("[]", 1, b"marker_rule"), {}),
+        ("invalid_event", result(dict(type="item.started", item={})), {}),
+        ("invalid_event", response("{"), dict(cut=True)),
+        (
+            "invalid_event",
+            response("[" * 5000, stderr=b"marker_rule"),
+            dict(cut=True, rule="invalid_request"),
+        ),
+        ("cli_failed", response("{", 1), {}),
+        ("matched_rule", response("{", 1, b"marker_rule marker_stderr"), {}),
+        ("matched_rule", response("{", stderr=b"marker_rule"), dict(rule="invalid_event")),
+        ("matched_rule", response("{", stderr=b"marker_rule"), dict(rule="unexpected_event")),
+        ("matched_rule", response("x", stderr=b"marker_rule"), dict(rule="missing_final")),
+        ("matched_rule", response('{"type":"error","message":"marker_rule"}\n{'), {}),
+        ("invalid_request", response("{", stderr=b"marker_rule"), dict(rule="invalid_request")),
+        ("truncated", result(turn("ok")), dict(cut=True)),
+        ("missing_final", response(""), {}),
+        ("missing_final", result(dict(type="item.updated", item=turn("x")["item"])), {}),
+        ("missing_final", result(turn("ok"), turn(None)), {}),
+        ("missing_final", result(turn(1)), {}),
+        ("blank_final", result(turn("ok"), turn(" \t")), {}),
+        ("stop", result(turn(""), turn("ok")), {}),
+        (
+            "stop",
+            result(dict(type="error", message=next(iter(codex.STARTUP_WARNINGS))), turn("ok")),
+            {},
+        ),
+        ("unexpected_error_item", result(dict(type="item.completed", item=dict(type="error"))), {}),
+        (
+            "tool_activity",
+            result(dict(type="item.started", item=dict(type="command_execution"))),
+            {},
+        ),
+        ("empty_output", response(""), dict(output="text")),
+        ("empty_output", response(" "), dict(output="text")),
+        ("truncated", response(" "), dict(output="text", cut=True)),
+        (
+            "text_decode",
+            response("").model_copy(update=dict(stdout=b"\xff")),
+            dict(output="text", cut=True),
+        ),
+        (
+            "matched_rule",
+            response("", stderr=b"marker_rule").model_copy(update=dict(stdout=b"\xff")),
+            dict(output="text"),
+        ),
+        ("stop", response("marker_output"), dict(output="text")),
+        ("invalid_response", response(""), dict(custom=True)),
+    ],
+)
+async def test_event_stage(tmp_path, expected, proc, options):
+    await check_call(tmp_path, proc, expected, **options)
+
+
+async def check_call(
+    tmp_path,
+    proc,
+    expected,
+    *,
+    mode="plain",
+    cut=False,
+    custom=False,
+    output="jsonl",
+    rule="invalid_response",
+):
+    ctx = ctx_for(tmp_path)
+    p = profile(
+        runner=dict(kind="direct"),
+        output=output,
+        errors=[
+            dict(pattern="marker_rule", code=rule),
+            dict(pattern="marker_rule", code="invalid_request"),
+        ],
+    )
+    backend = active(ctx, p)
+    if custom:
+        p.pop("preset")
+        backend.name = "codex"
+    req = sample_request(ctx.clock)
+    ref = await ctx.asset_writer.put(b"marker_image", "image/png", "fixture")
+    req = req.model_copy(
+        update=dict(
+            messages=[
+                ChatMessage(
+                    role="user", parts=[TextPart(text="marker_input"), ImagePart(asset=ref)]
+                )
+            ]
+        )
+    )
+    if mode != "plain":
+        spec = ToolSpec(
+            name="marker_tool", description="fixture", when_not_to_use="none", parameters={}
+        )
+        req = req.model_copy(
+            update=dict(tools=[spec], callable_tools=[] if mode == "none_allowed" else None)
+        )
+
+    async def run(args, *, input, **opts):
+        assert ("--output-schema" in args) == (mode != "plain")
+        assert b"marker_input" in input and ("marker_tool" in input.decode()) == (mode != "plain")
+        return proc.model_copy(update=dict(truncated=cut))
+
+    ctx.subprocess.run = run
+    answer = await backend.generate(req, CancelToken())
+    (entry,) = ctx.log.entries
+    level, event, fields = entry
+    assert (level, event) == ("info", "cli_model.call")
+    assert fields["output_bytes"] == len(proc.stdout) and fields["images"] == 1
+    stage = None
+    if expected in ("stop", "tool_calls"):
+        assert answer.finish == expected and fields["code"] is None
+        if expected == "tool_calls":
+            assert len(answer.tool_calls) == len(
+                json.loads(json.loads(proc.stdout)["item"]["text"])["result"]["calls"]
+            )
+    else:
+        code = expected
+        if expected not in (
+            "invalid_request",
+            "cli_failed",
+            "tool_activity",
+            "unexpected_error_item",
+            "invalid_response",
+        ):
+            code, stage = "invalid_response", expected
+        assert answer.error.code == fields["code"] == code and answer.error.message == ""
+        assert await ctx.storage.get("last_error:" + backend.name) == code
+    assert "marker_" not in str(entry) + str(ctx.storage._values) + str(answer.error)
+    assert "response_stage" not in str(ctx.storage._values) + str(answer)
+    assert fields.get("response_stage") == stage and ("response_stage" in fields) == bool(stage)
+
+
+async def test_result_stage(tmp_path, monkeypatch):
+    def fail(**kwargs):
+        raise ValueError("marker_exception")
+
+    monkeypatch.setattr(protocol, "ModelTurn", fail)
+    await check_call(tmp_path, result(turn("ok")), "other")
+
+    def propagate(**kwargs):
+        raise RuntimeError("marker_exception")
+
+    monkeypatch.setattr(protocol, "ModelTurn", propagate)
+    with pytest.raises(RuntimeError, match="marker_exception"):
+        await check_call(tmp_path, result(turn("ok")), "stop")
+
+
 def plain(**extra):
     return dict(
         runner=dict(kind="direct"),
@@ -349,6 +540,8 @@ async def test_busy_cancel_deadline_cleanup(tmp_path, case):
         ctx.clock.advance(60)
     assert (await running).finish == ("cancelled" if case == "cancel" else "deadline")
     assert not backend.gate.locked() and not list((ctx.storage.path / "exchange").iterdir())
+    calls = [f for _, tag, f in ctx.log.entries if tag == "cli_model.call"]
+    assert len(calls) == 1 and "response_stage" not in calls[0]
 
 
 @pytest.mark.parametrize(
@@ -362,6 +555,53 @@ def test_prefer_validation(tmp_path, key, value):
     write_yaml(path, config)
     report = load_home(home)
     assert not report.valid and "prefer" in str(report.errors)
+
+
+async def test_stage_stays_on_failed_backend(runtime, tmp_path):
+    agent, _, primary = runtime
+    ctx = ctx_for(tmp_path, agent.clock)
+    backend = active(ctx, profile(runner=dict(kind="direct")))
+
+    async def malformed(*args, **kwargs):
+        return result(turn("marker_output"))
+
+    ctx.subprocess.run = malformed
+    primary.turns.extend(
+        [backend.generate, backend.generate, dict(finish="stop", text="ok"), backend.generate]
+    )
+    spare = ScriptModel(
+        dict(
+            finish="tool_calls",
+            tool_calls=[dict(tool="echo", call_id="first", arguments=dict(text="sample"))],
+        ),
+        dict(finish="stop", text="done"),
+        dict(finish="stop", text="done"),
+        failure("invalid_request"),
+    )
+    install(agent, spare)
+    notices = []
+    agent.forward_model_route = notices.append
+    for i in range(3):
+        assert (await reply(agent, text=f"fixture {i}"))["exec_status"] == "ok"
+    await reply(agent, text="fixture last")
+    usage = audits(agent, "model.usage")
+    assert [x["backend"] for x in usage] == ["model:2", "model:2", "model:2", "model", "model:2"]
+    assert [x["finish"] for x in usage] == ["tool_calls", "stop", "stop", "stop", "error"]
+    assert [x["fallback_from"] for x in usage] == [
+        [dict(backend="model", code="invalid_response")] if i in (0, 2, 4) else [] for i in range(5)
+    ]
+    assert len(primary.requests) == len(spare.requests) == 4 and not agent.routing.cooling
+    changes = audits(agent, "model.route_changed")
+    assert [x["code"] for x in changes] == ["invalid_response", "recovered"]
+    assert [n["direction"] for n in notices] == ["away", "back"]
+    assert len(agent.ledger.rows("invocation")) == 1
+    assert "marker_" not in str([usage, changes, notices, ctx.log.entries])
+    assert "response_stage" not in str([usage, changes, notices])
+    calls = [f for _, tag, f in ctx.log.entries if tag == "cli_model.call"]
+    assert len(calls) == 3
+    stage = "outer_json"
+    for fields in calls:
+        assert fields.get("response_stage") == stage and ("response_stage" in fields) == bool(stage)
 
 
 async def test_prefer_order_cursor_and_exclusions(runtime):

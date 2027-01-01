@@ -336,13 +336,14 @@ class ToolUpdate:
                 h.manifests[pid] = self.manifest
                 h.runtimes[cid, pid] = runtime
                 runtime.status = "active"
-                h.states.get(cid, {}).pop(pid, None)
+                h._switch_failure = None
                 self.result.outcome = "published"
             except BaseException as exc:
                 if not runtime.registrations and not isinstance(exc, asyncio.CancelledError):
+                    # The visible failure belongs to this switch. Only B can prove its cleanup.
                     old.status = "start_failed"
-                    old._update_failure = {"status": "start_failed"}
-                    h.states.setdefault(cid, {})[pid] = old._update_failure
+                    old.startup_reason = "start_failed"
+                    h._switch_failure = (cid, pid, old, b)
                 h._failure(runtime, "update_start" if not runtime.registrations else "update", exc)
                 runtime.status, runtime.registrations = "disabled", ()
                 h._cleanup_worker = b

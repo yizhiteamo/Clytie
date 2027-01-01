@@ -17,7 +17,9 @@ RESIDENT_TMPFS = tuple(
 
 
 class CheckFailed(Exception):
-    pass
+    def __init__(self, code, *, response_stage="other"):
+        super().__init__(code)
+        self.response_stage = response_stage
 
 
 def _clean(path):

@@ -15,7 +15,7 @@ from clytie.backup.coordination import run_sync
 from clytie.storage.owner import StorageOwner
 from clytie.storage.runtime import CompanionResources, bind_handles
 
-from .test_agent import event, make_agent
+from .test_agent import event, finish, make_agent
 from .test_memory_agent import tool, write
 from .test_storage_kernel_finalizers import spin
 from .test_task_ack import FINAL, declare_heavy_echo, tool_turn
@@ -581,3 +581,58 @@ async def test_task_write_outcome(owned_agent, monkeypatch, case):
             await kernel.seal(trace, "error", error={"code": "storage_owner_failed", "message": ""})
             responsibility.failed = False
             responsibility.release()
+
+
+@pytest.mark.parametrize("case", ["healthy", "field", "json"])
+async def test_chat_remember_private_failure(tmp_path, monkeypatch, case):
+    agent, channel, model = await make_agent(
+        tmp_path,
+        tool("core_remember", content="虚构的月球花园", kind="fact"),
+        {"finish": "stop", "text": "继续聊吧"},
+    )
+    store = agent.memory.store
+    write(agent, "虚构的旧星图", visibility="private")
+    await agent._memory_rebuilding  # Finish indexing the seed before simulating disk damage.
+    marker = "fictional malformed detail"
+    if case != "healthy":
+        row = json.loads(store.db.execute("SELECT data FROM records").fetchone()[0])
+        row["content"] = {marker: 1}
+        data = json.dumps(row) if case == "field" else "{" + marker
+        with store.db:
+            store.db.execute("UPDATE records SET data=?", (data,))
+    before = snapshot(store.path)
+    attempts, changes = [], []
+    original = store.write
+
+    def counted(*args, **kwargs):
+        attempts.append(kwargs["trace"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(store, "write", counted)
+    monkeypatch.setattr(store, "changed", lambda: changes.append(True))
+    trace = await agent.receive(event(agent, "我喜欢虚构的月球花园"))
+    await agent.drain()
+    await finish(agent)
+    with closing(sqlite3.connect(agent.ledger.path.as_uri() + "?mode=ro", uri=True)) as db:
+        audits = [json.loads(r[0]) for r in db.execute("SELECT data FROM audit")]
+        assert json.loads(db.execute("SELECT data FROM record").fetchone()[0])["kind"] == "chat"
+    after = snapshot(store.path)
+    assert attempts == [trace] and len(model.requests) == 2 and len(channel.sent) == 1
+    (result,) = [a for a in audits if a["kind"] == "core.tool"]
+    assert result["trace_id"] == trace and result["tool"] == "core_remember"
+    (reply,) = [m for m in model.requests[1].messages if m.role == "tool"]
+    assert reply.tool_call_id == "fake-call"
+    warnings = [e[0] for e in agent.log.entries if e[1] == "memory.operation_failed"]
+    assert_private(agent, audits, marker, "validation error", "JSONDecodeError")
+    for detail in (marker, "validation error", "JSONDecodeError", "input_value"):
+        assert detail not in str(channel.sent) and detail not in str(model.requests)
+    if case == "healthy":
+        assert changes == [True] and not warnings and result["status"] == "ok"
+        assert len(after["revisions"]) == 2 and after["revisions"][-1][7] == trace
+        assert text_parts(reply.parts) == "记下了"
+    else:
+        assert not changes and after["revisions"] == before["revisions"]
+        assert after["records"] == before["records"]
+        assert text_parts(reply.parts) == "这次没有记住，请稍后再试"
+        assert result["status"] == "error" and result["error"]["code"] == "memory_unavailable"
+        assert warnings == ["warning"]
