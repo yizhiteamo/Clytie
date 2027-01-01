@@ -43,6 +43,21 @@ async def prepared(tmp_path):
     return h, path, old
 
 
+async def test_late_report_keeps_current_migration_block(tmp_path):
+    h, path, old = await prepared(tmp_path)
+    update(path, script=MIGRATE)
+    cid, pid = "companion_a", "stateful"
+    try:
+        await h.apply(h.plan_enable(cid, pid).plan_id)
+        assert h.runtimes[cid, pid].status == "pending_migration"
+        await old.ctx.state.set({"status": "ready"})
+        assert h.companion_state(cid).states[pid] == {"status": "ready"}
+        assert h.plugin_reason(cid, pid) == "pending_migration"
+        assert h.plugin_warnings(cid) == {"pending_migration"}
+    finally:
+        await h.close()
+
+
 @pytest.mark.parametrize("failure", [None, "migration", "start", "cancel"])
 async def test_in_place_migration_success_or_preserved_failure(tmp_path, failure):
     h, path, old = await prepared(tmp_path)

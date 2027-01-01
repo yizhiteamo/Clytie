@@ -11,6 +11,7 @@ from clytie.agent.proactive_pause import ProactivePause
 from clytie.backup.coordination import CaptureError
 from clytie.backup.io_budget import IoBudgetError
 from clytie.config import load_home, thaw
+from clytie.config.plugin_fields import bindings
 from clytie.kernel.query import local_task
 from clytie.plugin_host.locking import OperationBusy, file_lock, process_identity
 from clytie.plugin_host.snapshots import identifier
@@ -47,6 +48,7 @@ class Management:
         self.plugin_config = plugin_config.PluginConfig(self)
         supervisor.adjust_setting = self.adjust_setting
         self.plans, self.unsaved = {}, {}
+        self._saved_withdrawals = {}
         self.serial = asyncio.Lock()
         self.api_port = None
         self.operations = set()
@@ -1223,7 +1225,8 @@ class Management:
             # A saved approval may still await restart. Plan against disk without changing
             # the running grant, and forward only the consent fields to the child.
             report = await asyncio.to_thread(self.configuration)
-            settings = report.plugin_configs.get(cid, {}).get("config", {}).get("plugins", {})
+            config = report.plugin_configs.get(cid, {}).get("config", {})
+            settings = config.get("plugins", {})
             records = {
                 pid: {
                     key: thaw(entry[key])
@@ -1234,16 +1237,40 @@ class Management:
                 if not pid.startswith("x-") and isinstance(entry, Mapping)
             }
             data = {**data, "approval_base": records}
+            if data.get("op") == "disable" and records.get(data["target"], {}).get("enabled"):
+                target = data["target"]
+                # The child knows what it applied. Only the writer knows whether it saved.
+                if self._saved_withdrawals.get((cid, target)) == self.svc.rows[cid].get(
+                    "restart_count", 0
+                ):
+                    raise APIError("plan_stale", 409)
+                if any(b.get("plugin") == target for b in bindings(config)):
+                    raise APIError("plan_stale", 409)
             plan = await self.transfer(cid, "plugins/plan", data)
             if self.fingerprint() != fingerprint:
                 raise APIError("plan_stale", 409)
-            plan.update(stopped_companions=stopped, configuration=fingerprint)
+            plan = dict(plan, stopped_companions=stopped, configuration=fingerprint)
             if stopped:
                 plan["stopped_companions_notice"] = STOPPED_UNINSTALL_NOTICE
-            self.plans[plan["plan_id"]] = plan
-            return plan
+            # A host plan can stay identical across edits to the saved configuration.
+            # Never rebind an existing disable confirmation to a different preview.
+            key = plan["plan_id"]
+            previous = self.plans.get(key)
+            if (
+                plan["operation"] == "disable"
+                and previous
+                and previous["configuration"] != fingerprint
+            ):
+                key = hashlib.sha256(f"{key}:{fingerprint}".encode()).hexdigest()[:32]
+            self.plans[key] = plan
+            return {**plan, "plan_id": key}
         plan = self.plans.get(data.get("plan_id"))
-        if not plan or plan["configuration"] != self.fingerprint():
+        if (
+            not plan
+            or plan.get("companion_id", cid) != cid
+            or plan.get("errors")
+            or plan["configuration"] != self.fingerprint()
+        ):
             raise APIError("plan_stale", 409)
         if (
             plan["operation"] == "uninstall"
@@ -1252,10 +1279,14 @@ class Management:
             raise APIError("plan_stale", 409)
         patch = plan["config_patch"]
         await asyncio.to_thread(self.writer.preview, cid, patch)
+        if plan["configuration"] != self.fingerprint():
+            raise APIError("plan_stale", 409)
         result = await self.transfer(
             cid, "plugins/apply", {"plan_id": plan["plan_id"], "coordinated": True}
         )
         if result.get("patch", {}).get("plugins"):
+            for pid in result.get("enabled", ()):
+                self._saved_withdrawals.pop((cid, pid), None)
             try:
                 self.writer.save(
                     cid, result["patch"], lambda: self.fingerprint() == plan["configuration"]
@@ -1275,6 +1306,10 @@ class Management:
                         "description": "已生效，但没有保存，下次启动会恢复原状",
                     },
                 ) from None
+            if plan["operation"] == "disable" and result.get("stopped") == []:
+                self._saved_withdrawals[cid, plan["target"]] = self.svc.rows[cid].get(
+                    "restart_count", 0
+                )
             self.unsaved.pop(cid, None)
             if hasattr(self.svc, "board"):
                 self.svc.board.unsaved(self.unsaved)

@@ -138,6 +138,7 @@ class IsolatedPackage:
         self.run = uuid4().hex
         self.withdrawn = CancelToken()
         self.process = self.reaper = self.reader = None
+        self._reaped = None
         self.pending = self.wake = None
         self.identity = None
 
@@ -147,10 +148,14 @@ class IsolatedPackage:
 
     @property
     def unsettled(self):
-        if self.process and self.process.returncode is None:
+        if self._reaped is not self.process:
             return True
-        return self.reaper is not None and (
-            not self.reaper.done() or self.reaper.cancelled() or self.reaper.exception() is not None
+        if self.process is not None and (not self.process.waited or self.reaper is None):
+            return True
+        return any(
+            not task.done() or task.cancelled() or task.exception() is not None
+            for task in (self.reaper, self.reader)
+            if task is not None
         )
 
     @property
@@ -235,12 +240,13 @@ class IsolatedPackage:
 
     async def _reap(self, graceful):
         # A failed kill or slow OS notification must not release the record lease.
-        cleanup = asyncio.create_task(self.process.reap_worker(graceful=graceful))
+        process = self.process
+        cleanup = asyncio.create_task(process.reap_worker(graceful=graceful))
         try:
             await timed(asyncio.shield(cleanup), self.clock, 5)
         except Exception:
             self.log.error("plugin.worker_exit_pending", plugin_id=self.runtime.manifest.id)
-            await self.process.wait_exit()
+            await process.wait_exit()
             await asyncio.gather(cleanup, return_exceptions=True)
         if self.callbacks:
             await asyncio.gather(*self.callbacks, return_exceptions=True)
@@ -255,6 +261,7 @@ class IsolatedPackage:
             except (OSError, ValueError):
                 self.log.error("plugin.exchange_cleanup_failed", plugin_id=self.runtime.manifest.id)
                 raise
+        self._reaped = process
 
     async def stop(self):
         if self.process is None:

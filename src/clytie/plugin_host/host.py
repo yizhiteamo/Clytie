@@ -139,6 +139,27 @@ class Runtime:
     owned_websocket: object = None
     processes: ProcessPool = field(default_factory=ProcessPool)
     granted_permissions: frozenset[str] = frozenset()
+    reported_state: dict | None = None
+    startup_reason: str | None = None
+    startup_tasks: set = field(default_factory=set)
+    cleaning_start: bool = False
+    withdrawal: HostPlan | None = None
+
+    async def startup_call(self, operation, clock):
+        # A hook can outlive cancellation at its deadline. Keep its owner until it exits.
+        task = asyncio.ensure_future(operation)
+        self.startup_tasks.add(task)
+        task.add_done_callback(self.startup_tasks.discard)
+        return await timed(task, clock, 10, join_cancelled=isinstance(self.plugin, IsolatedPackage))
+
+    @property
+    def cleanup_pending(self):
+        return (
+            self.cleaning_start
+            or any(not task.done() for task in self.startup_tasks)
+            or isinstance(self.plugin, IsolatedPackage)
+            and self.plugin.unsettled
+        )
 
 
 class PluginHost(MigrationMixin):
@@ -214,6 +235,7 @@ class PluginHost(MigrationMixin):
         )
         self.manifests = {pid: m for pid, m in self.manifests.items() if pid not in self._excluded}
         self.runtimes = {}
+        self._closing = False
         self.settings, self.private_scenes, self.states = {}, {}, {}
         self.unit_configs, self.identities = {}, {}
         self.recollection_models = {}
@@ -295,6 +317,53 @@ class PluginHost(MigrationMixin):
                 if not dep.startswith("x-") and not spec.get("optional", False)
             )
         )
+
+    def plugin_reason(self, cid, pid, *, selected_only=False, missing_status=None):
+        """Project the current attempt without modifying the last SDK report."""
+        runtime = self.runtimes.get((cid, pid))
+        row = self.states.get(cid, {}).get(pid)
+        if runtime:
+            if runtime.withdrawal:
+                return None
+            if runtime.status == "start_failed":
+                selected = self.settings.get(cid, {}).get("plugins", {}).get(pid, {})
+                if (
+                    selected_only
+                    and runtime.startup_reason == "start_failed"
+                    and not selected.get("enabled")
+                ):
+                    return None
+                return None if runtime.cleanup_pending else runtime.startup_reason
+            # A late SDK report cannot supersede the current host's migration decision.
+            if runtime.status in {
+                "pending_migration",
+                "missing_migration",
+                "data_newer_than_code",
+                "private_state_missing",
+                "migration_failed",
+                "recovery_incomplete",
+            }:
+                return runtime.status
+            if runtime.status in {"disabled", "starting", "active", "stopping", "quiescing"}:
+                row = runtime.reported_state
+        status = row.get("status", missing_status) if row is not None else None
+        return status if isinstance(status, str) and status != "start_failed" else None
+
+    def plugin_warnings(self, cid, video_fetcher=None):
+        warnings = set()
+        rows = self.states.get(cid, {})
+        for pid in rows.keys() | {pid for companion, pid in self.runtimes if companion == cid}:
+            reason = self.plugin_reason(
+                cid, pid, selected_only=True, missing_status="plugin_unavailable"
+            )
+            if reason and reason not in {"active", "disabled"}:
+                warnings.add(reason)
+            if reason == "unavailable" and pid != video_fetcher:
+                runtime = self.runtimes.get((cid, pid))
+                report = runtime.reported_state if runtime else rows.get(pid)
+                if report and report.get("reason") == "ffmpeg_unavailable":
+                    warnings.add("video_reader_unavailable")
+        return warnings
 
     def configure_report(self, report):
         if not report.valid:
@@ -451,6 +520,68 @@ class PluginHost(MigrationMixin):
         }
         return hashlib.sha256(canonical(state)).hexdigest()
 
+    def _required_by_selection(self, cid, target, *selections):
+        # Include transitive requirements even if the intermediate plugin never started.
+        pending = {
+            pid
+            for settings in selections
+            for pid, entry in settings.items()
+            if not pid.startswith("x-") and entry.get("enabled") is True
+        }
+        pending.update(pid for companion, pid in self.unit_configs if companion == cid)
+        pending.update(
+            pid
+            for (companion, pid), runtime in self.runtimes.items()
+            if companion == cid
+            and runtime.status in {"starting", "active", "stopping", "quiescing"}
+        )
+        seen = set()
+        while pending:
+            pid = pending.pop()
+            if pid in seen or pid == target:
+                continue
+            seen.add(pid)
+            manifest = self.manifests.get(pid)
+            if manifest is None:
+                continue
+            for dep, spec in manifest.data.get("dependencies", {}).items():
+                if not dep.startswith("x-") and not spec.get("optional"):
+                    if dep == target:
+                        return True
+                    pending.add(dep)
+        return False
+
+    def _withdrawal(self, cid, target, settings, steps, errors):
+        runtime = self.runtimes.get((cid, target))
+        configured = self.settings.get(cid, {}).get("plugins", {})
+        selected = settings.get(target, {}).get("enabled") is True
+        local = configured.get(target, {}).get("enabled")
+        prior = runtime.withdrawal if runtime else None
+        retry = (
+            selected
+            and local is False
+            and prior
+            and runtime.status == "disabled"
+            and prior.approval_base is not None
+            and prior.approval_base.get(target) == settings[target]
+        )
+        if selected != (local is True) and not retry:
+            errors.append("selection changed; reconcile configuration before disabling")
+            return False
+        if not selected or not runtime:
+            return False
+        if not retry and self.plugin_reason(cid, target) != "start_failed":
+            return False
+        if (
+            steps
+            or (cid, target) in self.unit_configs
+            or self._required_by_selection(cid, target, settings, configured)
+            or self._load_status(cid, self.manifests[target])[0]
+        ):
+            errors.append("cannot withdraw this plugin independently")
+            return False
+        return True
+
     def _plan(self, operation, companion_id, target, restore=False, approval_base=None):
         identifier(companion_id)
         fingerprint, errors, steps = self._fingerprint(companion_id), [], ()
@@ -511,6 +642,23 @@ class PluginHost(MigrationMixin):
             if approval_base is None
             else approval_base
         )
+        retry = None
+        if operation in {"disable", "uninstall"} and not errors:
+            runtime = self.runtimes.get((companion_id, target))
+            if self._closing or (
+                runtime
+                and runtime.status != "active"
+                and (runtime.cleanup_pending or runtime.status in {"starting", "stopping"})
+            ):
+                errors.append("plugin cleanup or shutdown in progress")
+                steps = ()
+            elif operation == "disable" and target not in steps:
+                if self._withdrawal(companion_id, target, settings, steps, errors):
+                    steps = (target,)
+                    if runtime.withdrawal:
+                        retry = runtime.withdrawal.plan_id
+                elif errors:
+                    steps = ()
         patch, requests = {}, {}
         for pid in steps:
             setting = settings.get(pid, {"enabled": (companion_id, pid) in self.unit_configs})
@@ -527,7 +675,7 @@ class PluginHost(MigrationMixin):
                         patch[pid]["enabled"] = True
             elif operation in {"disable", "uninstall"}:
                 patch[pid] = {"enabled": False}
-        if operation == "uninstall" and (target in settings or target in patch):
+        if operation == "uninstall" and not errors and (target in settings or target in patch):
             patch[target] = {"enabled": False, "approved_permissions": None}
         payload = {
             "operation": operation,
@@ -541,6 +689,8 @@ class PluginHost(MigrationMixin):
             "patch": patch,
             "approval_base": approval_base,
         }
+        if retry:
+            payload["retry"] = retry
         plan_id = hashlib.sha256(canonical(payload)).hexdigest()[:32]
         plan = HostPlan(
             plan_id,
@@ -633,6 +783,11 @@ class PluginHost(MigrationMixin):
             return {"patch": plan.config_patch, "restart_required": bool(planned)}
         enabled, stopped, failed = [], [], []
         settings = self.settings.setdefault(plan.companion_id, {}).setdefault("plugins", {})
+        withdraw = (
+            plan.operation == "disable"
+            and plan.steps == (plan.target,)
+            and plan.target not in self._active(plan.companion_id)
+        )
         for pid in plan.steps:
             if plan.operation in {"enable", "start"}:
                 if self.is_active(plan.companion_id, pid):
@@ -653,6 +808,12 @@ class PluginHost(MigrationMixin):
                         settings.setdefault(pid, {}).update(planned[pid])
                 else:
                     failed.append(pid)
+            elif withdraw:
+                # Replanning under the operation locks just verified this exact runtime.
+                runtime = self.runtimes[plan.companion_id, pid]
+                runtime.status = "disabled"
+                runtime.withdrawal = plan
+                settings[pid].update(planned[pid])
             else:
                 reason = (
                     "cascade"
@@ -706,7 +867,7 @@ class PluginHost(MigrationMixin):
                 "plugins": {
                     pid: change
                     for pid, change in planned.items()
-                    if pid in enabled or pid in stopped or plan.operation == "uninstall"
+                    if pid in enabled or plan.operation in {"disable", "uninstall"}
                 }
             },
         }
@@ -764,9 +925,9 @@ class PluginHost(MigrationMixin):
         key = companion_id, plugin_id
         isolated = plugin_id in self._offline_tools
         previous = self.runtimes.get(key)
+        if previous and previous.cleanup_pending:
+            return False
         if previous and isinstance(previous.plugin, IsolatedPackage):
-            if previous.plugin.unsettled:
-                return False
             if previous.status == "quiescing":
                 await self._stop(*key, reason="worker_exit")
         runtime = None
@@ -774,6 +935,8 @@ class PluginHost(MigrationMixin):
         status, detail = self._before_load(companion_id, manifest.id)
         if status:
             return await self._blocked_start(companion_id, manifest, status, detail)
+        failure_reason = None
+        schedules_started = False
         try:
             for dependency, spec in manifest.data.get("dependencies", {}).items():
                 if (
@@ -781,6 +944,7 @@ class PluginHost(MigrationMixin):
                     and not spec.get("optional", False)
                     and not self.is_active(companion_id, dependency)
                 ):
+                    failure_reason = "dependency_unavailable"
                     self.states.setdefault(companion_id, {})[plugin_id] = {
                         "status": "dependency_unavailable",
                         "dependency": dependency,
@@ -814,6 +978,7 @@ class PluginHost(MigrationMixin):
                     **permission_notice(companion_id, plugin_id, permission),
                 )
             self.runtimes[key] = runtime
+            failure_reason = "start_failed"
             if isolated and (restart_from is not None or key in self.unit_configs):
                 raise ToolFailure()
             if restart_from is not None:
@@ -869,12 +1034,11 @@ class PluginHost(MigrationMixin):
                     if restart_from is not None
                     else self._config(companion_id, manifest, layout["config"])
                 )
-                unit.ctx = build_context(self, unit, config, backends)
+                # Units share this attempt's report, never a successor's SDK row.
+                unit.ctx = build_context(self, unit, config, backends, state_owner=runtime)
                 unit.plugin = cls()
                 with bind_scene():
-                    await timed(
-                        unit.plugin.start(unit.ctx), self.clock, 10, join_cancelled=isolated
-                    )
+                    await runtime.startup_call(unit.plugin.start(unit.ctx), self.clock)
             registrations = []
             for index, unit in enumerate(runtime.units):
                 with bind_scene():
@@ -888,6 +1052,7 @@ class PluginHost(MigrationMixin):
                     )
             if isolated and runtime.plugin.reaper:
                 raise ToolFailure()
+            failure_reason = None
             runtime.registrations = tuple(registrations)
             runtime.status = "active"
             if version_check:
@@ -902,7 +1067,10 @@ class PluginHost(MigrationMixin):
                             "to": manifest.data["version"],
                         },
                     )
+            schedules_started = True
+            failure_reason = "start_failed"
             self._register_schedules(companion_id, runtime)
+            failure_reason = None
             if restart_from is not None:
                 storage._commit_start()
                 self._storages[key] = storage
@@ -921,7 +1089,14 @@ class PluginHost(MigrationMixin):
 
             runtime.failure_code = exc.code if isinstance(exc, PluginUnavailable) else None
             metadata_timeout = isinstance(exc, MetadataLockTimeout)
+            runtime.cleaning_start = True
+            report = runtime.reported_state
+            if report and report.get("status") == "unavailable":
+                failure_reason = "unavailable"
 
+            # Withdraw registrations before yielding to the scheduler or cleanup hooks.
+            runtime.status = "disabled" if metadata_timeout else "start_failed"
+            runtime.registrations = ()
             runtime.model_lifetime.cancel("start_failed")
 
             async def cleanup_start():
@@ -931,8 +1106,9 @@ class PluginHost(MigrationMixin):
                     await runtime.processes.close()
 
             async def cleanup_units():
-                if restart_from is not None and companion_id in self.schedulers:
-                    await self.schedulers[companion_id].remove(plugin_id)
+                scheduler = self.schedulers.get(companion_id)
+                if scheduler and (schedules_started or restart_from is not None):
+                    await scheduler.remove(plugin_id)
                 for unit in reversed(runtime.units or [runtime]):
                     if unit.plugin is None:
                         if unit.public_proxy is not None:
@@ -944,7 +1120,7 @@ class PluginHost(MigrationMixin):
                         continue
                     try:
                         with bind_scene():
-                            await timed(unit.plugin.stop(), self.clock, 10, join_cancelled=isolated)
+                            await runtime.startup_call(unit.plugin.stop(), self.clock)
                     except (Exception, asyncio.CancelledError) as cleanup_error:
                         self._failure(runtime, "start_cleanup", cleanup_error)
                     finally:
@@ -954,10 +1130,6 @@ class PluginHost(MigrationMixin):
                             await unit.owned_http.close()
                         if unit.owned_websocket is not None:
                             await unit.owned_websocket.close()
-                runtime.status, runtime.registrations = (
-                    ("disabled" if metadata_timeout else "start_failed"),
-                    (),
-                )
                 await self.emit(
                     companion_id,
                     "plugin.disabled",
@@ -969,11 +1141,13 @@ class PluginHost(MigrationMixin):
                 )
 
             _, cancelled_during_cleanup = await finish_cleanup(cleanup_start())
+            runtime.cleaning_start = False
             self._failure(runtime, "start", exc)
             if cancelled_during_cleanup:
                 raise asyncio.CancelledError
             if isinstance(exc, (asyncio.CancelledError, MetadataLockTimeout)):
                 raise
+            runtime.startup_reason = failure_reason
             return False
 
     async def _blocked_start(self, companion_id, manifest, status, detail):
@@ -1597,7 +1771,9 @@ class PluginHost(MigrationMixin):
             # stop() can save work completed since the last tick. Each start reads
             # that checkpoint and commits its own storage only after assembly.
             states = self.states.setdefault(cid, {})
+            # A late SDK write from an older instance can differ from this one's report.
             previous_state = json_copy(states.get(pid))
+            previous_report = json_copy(current.reported_state)
             if not await self._start(
                 cid, manifest, override=new_config, version_check=False, restart_from=current
             ):
@@ -1605,13 +1781,18 @@ class PluginHost(MigrationMixin):
                     states.pop(pid, None)
                 else:
                     states[pid] = previous_state
-                await self._start(
+                restored = await self._start(
                     cid,
                     manifest,
                     override=previous_config,
                     version_check=False,
                     restart_from=current,
                 )
+                if restored and previous_report is not None:
+                    # The reload lock still protects the runtime installed by this start.
+                    recovered = self.runtimes[key]
+                    if recovered.status == "active" and recovered.reported_state is None:
+                        recovered.reported_state = previous_report
                 return {"outcome": "rejected"}
             self.settings[cid]["plugins"][pid]["config"] = thaw(local.get("config", {}))
             self.settings[cid]["instance"][pid] = thaw(
@@ -1690,6 +1871,7 @@ class PluginHost(MigrationMixin):
     async def close(self):
         from clytie.supervisor.common import finish_shutdown
 
+        self._closing = True
         return await finish_shutdown(self._close_all())
 
     def pending_workers(self, cid):

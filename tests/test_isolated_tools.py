@@ -16,7 +16,7 @@ from clytie.backup.coordination import run_sync
 from clytie.clock import SystemClock
 from clytie.kernel.ledger import Ledger
 from clytie.kernel.query import task_view
-from clytie.plugin_host import PluginHost
+from clytie.plugin_host import PlanStale, PluginHost
 from clytie.plugin_host.locking import process_identity
 from clytie.sdk.types import ModelTurn
 
@@ -171,12 +171,14 @@ async def test_factory_hang_expires_before_registration(tmp_path, monkeypatch, p
         if pending:
             retry = h.plan_enable("companion_a", "probe-tool")
             assert (await h.apply(retry.plan_id))["failed"] == ["probe-tool"]
+            assert not h.plan_uninstall("companion_a", "probe-tool").ok
             for _ in range(2):
                 closing = asyncio.create_task(h.close())
                 await h.clock.advance_and_drain(10)
                 await wait_for(closing.done)
                 assert process_identity(int(pid))["pid"] == worker.pid
                 assert "probe-tool" in (await closing)["companion_a"]["not_stopped"]
+                assert not h.plan_uninstall("companion_a", "probe-tool").ok
         else:
             with pytest.raises(OSError):
                 process_identity(int(pid))
@@ -190,6 +192,90 @@ async def test_factory_hang_expires_before_registration(tmp_path, monkeypatch, p
     assert not result["companion_a"]["not_stopped"]
     if pending:
         await check_exit(worker)
+
+
+async def test_start_failure_requires_current_worker_wait_and_cleanup(tmp_path, monkeypatch):
+    select(monkeypatch)
+    path = install_probe(tmp_path) / "plugin.py"
+    # Exit cleanly inside the probe's child-only guard, before registration.
+    source = path.read_text(encoding="utf-8").replace('mark("factory")', "os._exit(0)")
+    path.write_text(source, encoding="utf-8")
+    h = host(tmp_path)
+    cid, target = "companion_a", "probe-tool"
+    h.configure(cid, plugins={target: {"enabled": True}})
+    waited = []
+    interrupted, retrying, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    wait = asyncio.subprocess.Process.wait
+
+    async def observe_wait(process):
+        if waited and process is not waited[0]:
+            if not interrupted.is_set():
+                interrupted.set()
+                raise OSError("fictional wait failure")
+            retrying.set()
+            await release.wait()
+        result = await wait(process)
+        waited.append(process)
+        return result
+
+    async def fail_start():
+        start = asyncio.create_task(h.apply(h.plan_start(cid, target).plan_id))
+        await wait_for(start.done)
+        assert (await start)["failed"] == [target]
+        worker = h.runtimes[cid, target].plugin
+        await check_exit(worker)
+        assert worker.process.returncode == 0 and not h.registrations(cid, "tool")
+        return worker
+
+    def check_blocked():
+        assert target in h.pending_workers(cid)
+        assert not h.plan_disable(cid, target).ok
+        assert not h.plan_uninstall(cid, target).ok
+        assert h.settings[cid]["plugins"][target]["enabled"]
+
+    monkeypatch.setattr(asyncio.subprocess.Process, "wait", observe_wait)
+    second = retry = None
+    try:
+        first = await fail_start()
+        assert waited == [first.process._process]
+        old = h.plan_disable(cid, target)
+        second = await fail_start()
+        assert second is not first and interrupted.is_set()
+        assert old.ok and old.steps == (target,)
+        with pytest.raises(PlanStale):
+            await h.apply(old.plan_id)
+        await first.process.reap_worker()
+        assert waited == [first.process._process] * 2
+        check_blocked()
+        retry = asyncio.create_task(second.process.reap_worker())
+        await wait_for(retrying.is_set)
+        check_blocked()
+        release.set()
+        await wait_for(retry.done)
+        await retry
+        assert waited[-1] is second.process._process
+        # A successful wait alone cannot stand in for successful package cleanup.
+        with monkeypatch.context() as patch:
+            cancelled = asyncio.get_running_loop().create_future()
+            cancelled.cancel()
+            patch.setattr(second, "reaper", cancelled)
+            check_blocked()
+            failed = asyncio.get_running_loop().create_future()
+            failed.set_exception(OSError("fictional cleanup failure"))
+            patch.setattr(second, "reaper", failed)
+            check_blocked()
+        plan = h.plan_disable(cid, target)
+        assert plan.ok and plan.steps == (target,)
+        result = await h.apply(plan.plan_id)
+        assert result["stopped"] == []
+        assert result["patch"] == {"plugins": {target: {"enabled": False}}}
+    finally:
+        release.set()
+        if retry:
+            await asyncio.gather(retry, return_exceptions=True)
+        elif second:
+            await second.process.reap_worker()
+        await h.close()
 
 
 async def test_unresponsive_stop_reports_failure_and_reaps_worker(tmp_path, monkeypatch):

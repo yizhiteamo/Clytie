@@ -179,6 +179,7 @@ class ManagedProcess:
 
     def __init__(self, process, exited, job, control, limit, clock, log, stderr_reader):
         self._process, self._exited = process, exited
+        self._waited = None
         self._job, self._control = job, control
         self._limit, self._clock, self._log = limit, clock, log
         self._stderr = asyncio.create_task(stderr_reader(process.stderr))
@@ -190,6 +191,10 @@ class ManagedProcess:
     @property
     def returncode(self):
         return self._process.returncode
+
+    @property
+    def waited(self):
+        return self._waited is self._process and self.returncode is not None
 
     def _end_tree(self):
         self._job.close()
@@ -258,7 +263,9 @@ class ManagedProcess:
                 # if the plugin stopped before consuming all its output.
                 async with self._read_lock:
                     await _discard(self._process.stdout)
-                await self._process.wait()
+                process = self._process
+                await process.wait()
+                self._waited = process
 
 
 class ProcessPool:
