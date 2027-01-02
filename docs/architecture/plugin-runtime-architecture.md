@@ -2,7 +2,7 @@
 
 **目标架构 v0.2 · 分阶段验证**
 
-本文说明目标和迁移顺序。[普通工具进程隔离试点](plugin-isolation-pilot-spec.md)和 [2A 网页文本工具](plugin-isolation-web-text-spec.md)已完成离线验证。下一批范围见 [2B 网页图片规格](plugin-isolation-web-images-spec.md)，实施须另行批准。现有部署继续遵守已生效的规格。
+本文说明目标和迁移顺序。[普通工具进程隔离试点](plugin-isolation-pilot-spec.md)、[2A 网页文本工具](plugin-isolation-web-text-spec.md)和 [2B 网页图片](plugin-isolation-web-images-spec.md)已完成离线验证。现有部署继续遵守已生效的规格。
 
 ## 1. 从三件事判断改造是否值得
 
