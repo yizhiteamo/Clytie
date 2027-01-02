@@ -364,6 +364,16 @@ class PluginHost(MigrationMixin, ToolUpdates):
                     and not selected.get("enabled")
                 ):
                     return None
+                # A still owns the visible runtime, but only B can settle its failed start.
+                failed = self._update_target and self._switch_failure
+                if (
+                    failed
+                    and failed[:2] == (cid, pid)
+                    and runtime.startup_reason == "start_failed"
+                    and failed[2] is runtime
+                    and failed[3].unsettled
+                ):
+                    return None
                 return None if runtime.cleanup_pending else runtime.startup_reason
             # A late SDK report cannot supersede the current host's migration decision.
             if runtime.status in {

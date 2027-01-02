@@ -24,7 +24,7 @@ from .test_model_outage import audits, failure
 from .test_model_routing import install as install_routes
 from .test_task_ack import tool_turn
 from .test_tool_update_joint import begin_update
-from .test_tool_update_worker import hold_child_wait
+from .test_tool_update_worker import hold_child_wait, observe_launches
 from .tool_update_helpers import PACKAGE, TOOL, install, select, stage, turn
 
 pytestmark = pytest.mark.usefixtures("reuse_repository_manifests")
@@ -74,6 +74,63 @@ async def fail_private_start(h, cid, directory):
     result = await h.update_tool(cid, PACKAGE)
     assert result.outcome == "failed" and not result.pending
     return candidate
+
+
+async def test_private_failure_is_visible_only_after_candidate_cleanup(pilot, monkeypatch):
+    agent, _, _ = pilot
+    h, cid = agent.host, agent.cid
+    actor = event(agent).message.sender
+    old = h.runtimes[cid, PACKAGE].plugin
+    echo = h.runtimes[cid, "echo-tool"]
+    await echo.ctx.state.set({"status": "unavailable"})
+    directory = h.home / "plugins" / PACKAGE
+    stage(directory)
+    entry = directory / "plugin.py"
+    entry.write_bytes(b"raise RuntimeError()\n" + entry.read_bytes())
+    launched = observe_launches(monkeypatch)
+    entered, release = asyncio.Event(), asyncio.Event()
+    wait = asyncio.subprocess.Process.wait
+
+    async def gated_wait(child):
+        if launched and child is launched[0].child:
+            entered.set()
+            await release.wait()
+        return await wait(child)
+
+    monkeypatch.setattr(asyncio.subprocess.Process, "wait", gated_wait)
+    task = asyncio.create_task(h.update_tool(cid, PACKAGE))
+    try:
+        await wait_for(lambda: task.done() or (entered.is_set() and h._cleanup_worker))
+        assert not task.done()
+        (candidate,) = launched
+        await h.clock.advance_and_drain(5)
+        await wait_for(task.done)
+        result = await task
+        assert result.outcome == "failed" and result.write == "none" and result.pending
+        assert old.exited_cleanly and not candidate.process.reaped(candidate.child)
+        assert not result.available and PACKAGE in h.pending_workers(cid)
+        assert h.plugin_reason(cid, PACKAGE) is None
+        assert h.plugin_reason(cid, PACKAGE, selected_only=True) is None
+        assert "start_failed" not in h.plugin_warnings(cid)
+        assert "unavailable" in h.plugin_warnings(cid)
+        assert agent.reason(actor, TOOL) == "disabled"
+        assert agent.reason(None, TOOL) == "permission"
+        for plan in (h.plan_disable(cid, PACKAGE), h.plan_uninstall(cid, PACKAGE)):
+            assert not plan.ok and not plan.steps
+    finally:
+        release.set()
+    await candidate.reaper
+    await candidate.reader
+    assert candidate.process.reaped(candidate.child) and not result.pending
+    assert h.plugin_reason(cid, PACKAGE) == agent.reason(actor, TOOL) == "start_failed"
+    assert "start_failed" in h.plugin_warnings(cid)
+    plan = h.plan_disable(cid, PACKAGE)
+    assert plan.ok and plan.steps == (PACKAGE,)
+    applied = await h.apply(plan.plan_id)
+    assert applied["patch"] == {"plugins": {PACKAGE: {"enabled": False}}}
+    assert applied["stopped"] == []
+    assert h.plugin_reason(cid, PACKAGE) is None
+    assert "unavailable" in h.plugin_warnings(cid)
 
 
 @pytest.mark.parametrize(
