@@ -8,14 +8,19 @@
 
 | ID | Milestone | Short name | Status and scope |
 |---|---|---|---|
-| EXEC-01 | Memory Write Protection After Cancellation | memory-write-protection | Specification approved. Implementation pending. See the [memory specification (Chinese)](architecture/memory-spec.md), §2.6 and §11, item 16. |
 | NEWS-01 | Breaking News Deduplication Across Event Merges | breaking-news-deduplication | Out-of-tree feasibility study only. Prevent duplicate alerts when news events merge. See the [news rules (Chinese)](architecture/content-spec.md). |
 | NEWS-02 | News Judgment Recovery After Restart | news-judgment-recovery | Deferred. Recovery policy pending for judgments without a saved outcome. See the [news rules (Chinese)](architecture/content-spec.md). |
-| PLUGIN-02 | Live Updates for Stateless Tools | stateless-tool-updates | Offline specification. Implementation pending. One resident tool in one host may be tested ahead of phase 2C. See [joint acceptance H01–H10](architecture/stateless-tool-updates-spec.md#6-joint-acceptance). |
+
+## Merged milestones
+
+| ID | Milestone | Short name | Status and scope |
+|---|---|---|---|
+| EXEC-01 | Memory Write Protection After Cancellation | memory-write-protection | Merged in [#429](https://github.com/yizhiteamo/Clytie/pull/429). For a task with a slot and a recorded deadline, a committed cancellation blocks new `core_remember` and `core_forget` operations. See the [memory specification (Chinese)](architecture/memory-spec.md), §2.6 and §11, item 16. |
+| PLUGIN-02 | Live Updates for Stateless Tools | stateless-tool-updates | Merged in [#432](https://github.com/yizhiteamo/Clytie/pull/432). The offline pilot covers one resident stateless tool in one host. See [joint acceptance H01–H10](architecture/stateless-tool-updates-spec.md#6-joint-acceptance). |
 
 ## 当前状态
 
-- **当前优先项**　普通工具进程隔离试点和 2A 网页文本工具离线验证已完成。下一批是[2B 网页图片隔离](architecture/plugin-isolation-web-images-spec.md)，规格已确认，实施须另行批准。下文各项保留原记录日期。
+- **Plugin isolation**　[Offline trials](#插件进程隔离) are complete for ordinary tools, web text (2A) and web images (2B). Subscriptions (2C) still need a separate specification. Production defaults remain unchanged. Earlier entries retain their original dates.
 
 - 阶段一（A1 至 A4.3）已全部合入 `main`。A4.3 经 [PR #71](https://github.com/yizhiteamo/Clytie/pull/71) 合并，tag `a4-3`。
 - A4.3 的已知限制：备份结束后约 699 ms 的尾部停顿、loop_delay 观测不足，以及延期的其余三场性能测量，见 [Issue #77](https://github.com/yizhiteamo/Clytie/issues/77)。不宣称 Linux 或大资产场景的性能已通过。2026-11-21 用户决定不再执行这些延期测量和完整比较，以后出现真实性能问题再单独立项；测量工具按 [Issue #81](https://github.com/yizhiteamo/Clytie/issues/81) 退役。
@@ -920,7 +925,7 @@ B20 上线后，配置表单中每个可开放的项下面都有一个"让她自
 
 - **第一阶段**　[PR #415](https://github.com/yizhiteamo/Clytie/pull/415) 修复领取前取消的收尾问题。[PR #416](https://github.com/yizhiteamo/Clytie/pull/416) 完成[普通工具离线试点 P01–P08](architecture/plugin-isolation-pilot-spec.md#6-验收清单)，验证执行者卡住或退出时的无关聊天、其他工具、账本和收尾行为。
 - **2A 网页文本工具**　[PR #418](https://github.com/yizhiteamo/Clytie/pull/418) 完成[离线验收 A01–A08](architecture/plugin-isolation-web-text-spec.md#6-离线验收)。原版 `web-tools` 在关闭取图时可在独立进程搜索、读页和查找候选网页。
-- **2B 网页图片**　[PR #419](https://github.com/yizhiteamo/Clytie/pull/419) 已独立修复 Windows 上的正式资产身份校验兼容问题。2B 将按[离线验收 B01–B08](architecture/plugin-isolation-web-images-spec.md#6-离线验收)验证并发取图、来源配对、临时读权、分享交付与收尾。预计[开发与自检 6–8 人日](architecture/plugin-isolation-web-images-spec.md#7-预算测量与停止条件)，第 2 个工作日核对双图来源及计时交错，第 4–5 日核对超时与回收。
+- **2B · Web images**　[#421](https://github.com/yizhiteamo/Clytie/pull/421) completed [offline validation B01–B08](architecture/plugin-isolation-web-images-spec.md#6-离线验收) after the Windows asset identity fix in [#419](https://github.com/yizhiteamo/Clytie/pull/419). In B03, a delayed acknowledgement for one image can cause the next image to time out early. See [measurements required before production use](architecture/plugin-isolation-web-images-spec.md#7-预算测量与停止条件).
 - **2C 订阅**　依据 2B 的实测结果另定规格。三批离线验证完成后，再结合内存、延迟和兼容差异评估是否试行显式启用。
 
 ### 一个实例一个伴侣的代码落实（可选，未排期，2026-12-15 记录）

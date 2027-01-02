@@ -1,10 +1,10 @@
 # PLUGIN-02 · Live Updates for Stateless Tools
 
-**Offline specification v0.1 · Implementation pending** · [Roadmap (Chinese)](../roadmap.md#planned-work)
+**Offline specification v0.1 · Merged in [#432](https://github.com/yizhiteamo/Clytie/pull/432)** · [Roadmap (Chinese)](../roadmap.md#merged-milestones)
 
 A tool call has been claimed and is waiting for a task slot. An operator places a new version of the tool on disk and requests a switch. The old worker must handle the task unless normal cancellation or failure intervenes. Other conversations must keep moving. After the old worker exits and the new one is published, a fresh request can use the new version without a companion restart.
 
-This is an early offline exercise for phase 3 of the [runtime design (Chinese)](plugin-runtime-architecture.md), §§7 and 10. It leaves phase 2C, the decision on explicit enablement, stateful updates and on-demand startup separate. All acceptance cases below are requirements for a future implementation.
+This is an early offline exercise for phase 3 of the [runtime design (Chinese)](plugin-runtime-architecture.md), §§7 and 10. It leaves phase 2C, the decision on explicit enablement, stateful updates and on-demand startup separate. All acceptance cases below apply to this offline pilot.
 
 ## 1. Eligible packages
 
