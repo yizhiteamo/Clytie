@@ -191,7 +191,7 @@ class Companion:
                 continue
             await self.host.apply(plan.plan_id)
             if not self.host.is_active(self.cid, pid) and pid in required:
-                state = self.host.states.get(self.cid, {}).get(pid, {}).get("status")
+                state = self.host.plugin_reason(self.cid, pid)
                 if state in {
                     "recovery_incomplete",
                     "migration_pending",
@@ -434,6 +434,8 @@ class Companion:
             self.kernel.delivery.session_ending = True
 
     async def stop(self, mode="cancel", *, orphan=False):
+        if self.host and self.host._update_target:
+            self.host._shutdown_updates()
         if self.kernel:
             self.kernel.delivery.feed_config = None
         if orphan:

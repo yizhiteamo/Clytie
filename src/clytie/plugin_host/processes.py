@@ -194,7 +194,18 @@ class ManagedProcess:
 
     @property
     def waited(self):
-        return self._waited is self._process and self.returncode is not None
+        return self.reaped(self._process)
+
+    def reaped(self, child):
+        """A pipe closing or process_exited alone does not prove wait() succeeded."""
+        return (
+            child is self._process
+            and self._exited.is_set()
+            and self.returncode is not None
+            and self._waited is not None
+            and self._waited[0] is child
+            and self._waited[1] == self.returncode
+        )
 
     def _end_tree(self):
         self._job.close()
@@ -263,9 +274,8 @@ class ManagedProcess:
                 # if the plugin stopped before consuming all its output.
                 async with self._read_lock:
                     await _discard(self._process.stdout)
-                process = self._process
-                await process.wait()
-                self._waited = process
+                child = self._process
+                self._waited = child, await child.wait()
 
 
 class ProcessPool:

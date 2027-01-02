@@ -262,7 +262,10 @@ class Request:
                     files = state.exchange = Exchange(payload[1])
                     payload = await files.run(files.unpack, self.identity, "call", payload)
                 manifest = Manifest(Path.cwd() / "plugin.json", payload)
-                cls, _ = PluginHost._entry(manifest, 1)
+                digest = payload.get("entry_digest")
+                if digest is not None and manifest.id != Path.cwd().name:
+                    raise ValueError("unexpected worker package")
+                cls, _ = PluginHost._entry(manifest, 1, entry_digest=digest)
                 state.plugin = cls()
                 ctx = SimpleNamespace(clock=state.clock, config=freeze(payload["config"]))
                 if state.exchange:
@@ -285,7 +288,10 @@ class Request:
                 state.tools = {
                     reg.key: reg.implementation for reg in assemble(runtime) if reg.point == "tool"
                 }
-                self.send("ok", list(state.tools))
+                ready = list(state.tools)
+                if digest is not None:
+                    ready = [manifest.id, self.identity[0], digest, ready]
+                self.send("ok", ready)
             elif op == "stop":
                 await state.plugin.stop()
                 self.send("ok", None)

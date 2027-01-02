@@ -4,10 +4,11 @@ from dataclasses import dataclass, field
 
 from clytie.config import thaw
 from clytie.kernel.projection import redact
-from clytie.sdk.types import ToolSpec
+from clytie.sdk.types import ModelRequest, ToolSpec
 
 from . import self_config
 from .routing import Call
+from .tool_selection import ToolSelection
 from .video import WATCH, watch_audit_schema
 
 _MARK = "x-clytie-sensitive"
@@ -78,6 +79,8 @@ class ReplyCall(Call):
     # Stable tools may include non-callable names. Keep the two declarations
     # separate, and replace the dispatched snapshot on each actual fallback.
     execution_tools: tuple[ToolSpec, ...] = field(default=(), repr=False)
+    selection: ToolSelection | None = field(default=None, repr=False)
+    sent_request: ModelRequest | None = field(default=None, repr=False)
     sent_tools: tuple[ToolSpec, ...] = field(default=(), repr=False)
     image_schemas: dict = field(default_factory=dict, repr=False)
 

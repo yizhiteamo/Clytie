@@ -377,6 +377,8 @@ class Kernel:
         if scope:
             try:
                 key = await key
+                if isinstance(key, Denial):
+                    return key
             except ToolFailure as exc:
                 return await preparation_failure(exc)
         complete_key = [

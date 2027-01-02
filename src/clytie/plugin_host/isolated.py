@@ -121,8 +121,11 @@ class IsolatedTool:
 
 
 class IsolatedPackage:
-    def __init__(self, runtime, clock, log, check=None, host=None):
+    def __init__(self, runtime, clock, log, check=None, host=None, *, entry_digest=None):
         self.host = host
+        self.entry_digest = entry_digest
+        self.child = self._verified = None
+        self._stopped = self._clean_eof = False
         self.image_tool = self.images = self.page_deadline = None
         self.io_tasks = set()
         self.inflight = {}
@@ -150,12 +153,65 @@ class IsolatedPackage:
     def unsettled(self):
         if self._reaped is not self.process:
             return True
+        if (
+            self.entry_digest is not None
+            and self.process
+            and (
+                not self.process.reaped(self.child)
+                or not self.reaper
+                or (self.reader and not self.reader.done())
+                or self.busy
+                or self.inflight
+                or self.callbacks
+                or self.serving
+                or self.packing
+                or self.http_tasks
+                or self.io_tasks
+                or self.runtime.calls
+            )
+        ):
+            return True
         if self.process is not None and (not self.process.waited or self.reaper is None):
             return True
         return any(
             not task.done() or task.cancelled() or task.exception() is not None
             for task in (self.reaper, self.reader)
             if task is not None
+        )
+
+    def _binding(self):
+        return (
+            self.runtime.companion_id,
+            self.runtime.manifest.id,
+            self.run,
+            self.entry_digest,
+            self.process,
+            self.child,
+        )
+
+    @property
+    def ready(self):
+        return (
+            self._verified is not None
+            and self._verified == self._binding()
+            and self.process._process is self.child
+            and self.process.returncode is None
+            and not self.child.stdin.is_closing()
+            and not self.withdrawn.cancelled
+            and self.reaper is None
+            and not self.reader.done()
+        )
+
+    @property
+    def exited_cleanly(self):
+        return (
+            self._stopped
+            and self._clean_eof
+            and self._verified is not None
+            and self._verified == self._binding()
+            and not self.unsettled
+            and self.process.returncode == 0
+            and not self.runtime.stop_errors
         )
 
     @property
@@ -178,6 +234,10 @@ class IsolatedPackage:
             raise ToolFailure()
         tools = [dict(name=d["name"], factory=d["factory"]) for d in contributions["tools"]]
         payload = dict(id=manifest.id, entry=data["entry"], contributes={"tools": tools}, config={})
+        expected = [d["name"] for d in tools]
+        if self.entry_digest is not None:
+            payload["entry_digest"] = self.entry_digest
+            expected = [manifest.id, self.run, self.entry_digest, expected]
         if self.check and (
             set(data["permissions"]) != {"network.public", "assets.write"}
             or self.runtime.granted_permissions != set(data["permissions"])
@@ -200,6 +260,8 @@ class IsolatedPackage:
                 withdrawn=self.withdrawn,
             )
         )
+        self.child = self.process._process
+        binding = self._binding() if self.entry_digest is not None else None
         try:
             if cancelled:
                 raise asyncio.CancelledError
@@ -215,8 +277,12 @@ class IsolatedPackage:
                     zone=getattr(zone, "key", None) or zone.utcoffset(None).total_seconds(),
                 )
             self.reader = asyncio.create_task(self._listen())
-            if await self.request("start", None, payload) != [d["name"] for d in tools]:
+            if await self.request("start", None, payload) != expected:
                 raise ToolFailure()
+            if binding is not None:
+                self._verified = binding
+                if not self.ready:
+                    raise ToolFailure()
         except BaseException:
             self._retire()
             raise
@@ -269,10 +335,17 @@ class IsolatedPackage:
         try:
             if self.reaper is None:
                 await self.request("stop", None, None)
+                self._stopped = self.reaper is None
                 self._retire(graceful=True)
-        finally:
+        except BaseException:
+            # Keep the original stop error even if cleanup is also delayed.
             self._retire()
-            await self.join()
+            try:
+                await self.join()
+            except Exception:
+                self.log.error("plugin.worker_exit_pending", plugin_id=self.runtime.manifest.id)
+            raise
+        await self.join()
 
     async def join(self):
         if self.reaper is not None:
@@ -630,6 +703,8 @@ class IsolatedPackage:
                     if kind == "broken" or self.outstanding:
                         break
                     self.pending.set_result((kind, value))
+            else:
+                self._clean_eof = True
         except (
             OSError,
             ValueError,

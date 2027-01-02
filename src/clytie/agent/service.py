@@ -101,6 +101,7 @@ from .reply_references import parse_reply
 from .routing import Call, Cursor, Routing
 from .safety_belt import SafetyBelt
 from .task_context import TaskHistory
+from .tool_selection import ToolSelection, restrict_offline_tools
 from .video import WATCH, VideoService
 from .vision import ImageFetcher, detach_media
 
@@ -124,6 +125,7 @@ REASONS = {
     "disabled": "这个能力已停用",
     "start_failed": "这个能力暂时维护中",
     "migrating": "这个能力暂时维护中",
+    "maintenance": "这个能力暂时维护中",
     "model_no_tools": "当前模型不支持使用工具",
 }
 
@@ -176,6 +178,7 @@ class ReplyContext:
     web_messages: dict[int, list[Slot]] = field(default_factory=dict)
     media_reminded: bool = False
     web_reminder_key: tuple | None = None
+    selection: ToolSelection | None = field(default=None, repr=False)
 
     def add_web_images(
         self, tool_message, invocation_id, host, assets, first_frames, *, cached=False
@@ -296,6 +299,7 @@ class Capability:
     ):
         self.host, self.cid, self.reg = host, cid, reg
         self._isolated = reg if isinstance(reg.implementation, IsolatedTool) else None
+        self.selection = None
         self.material_budget = material_budget
         self.web_allowed = None
         self.image_reader, self.image_frame = image_reader, image_frame
@@ -308,20 +312,33 @@ class Capability:
 
     def idempotency_key(self, call, inv):
         if self._isolated:
-            return self.host.invoke(
-                self.cid,
-                self.reg.plugin_id,
-                "tool",
-                self.reg.key,
-                call,
-                inv,
-                method="idempotency_key",
-                expected_tool=self.reg,
-                scene=inv.conversation.scene,
-                conversation_id=inv.conversation.conversation_id,
-            )
+            return self._isolated_key(call, inv)
         with bind_scene(inv.conversation.scene, inv.conversation.conversation_id):
             return self.reg.implementation.idempotency_key(call, inv)
+
+    async def _isolated_key(self, call, inv):
+        if self.reg.plugin_id == self.host._update_target:
+            # Kernel access checks and the ledger read have now completed.
+            # No suspension between revalidation and registering ownership.
+            reason = self.selection.check() if self.selection else None
+            if not reason and not self.host.accept_tool(self.cid, self.reg):
+                reason = "disabled" if self.host._tool_closing else "maintenance"
+                if self.selection:
+                    self.selection.denied = reason
+            if reason:
+                return Denial(reason_code=reason, message_for_model=REASONS[reason])
+        return await self.host.invoke(
+            self.cid,
+            self.reg.plugin_id,
+            "tool",
+            self.reg.key,
+            call,
+            inv,
+            method="idempotency_key",
+            expected_tool=self.reg,
+            scene=inv.conversation.scene,
+            conversation_id=inv.conversation.conversation_id,
+        )
 
     async def prepare(self, call, inv):
         if self.image_reader:
@@ -518,7 +535,7 @@ class Agent:
         kernel.config = config
         kernel.permissions = lambda actor, tool: (
             tool == WATCH.name
-            or self.reason(actor, tool)
+            or self.reason(actor, tool, check_admission=False)
             not in {"permission", "disabled", "start_failed", "migrating", "model_no_tools"}
         )
         kernel.quota = lambda actor, tool: (
@@ -564,27 +581,16 @@ class Agent:
         from .routing import error
 
         if method == "generate" and self.host._offline_tools:
-            # Context assembly and route selection can span a worker exit.
-            request = args[0]
-            active = {(r.plugin_id, r.key) for r in self.host.registrations(self.cid, "tool")}
-            missing = {
-                key
-                for key, (pid, _) in self.declarations().items()
-                if pid in self.host._offline_tools and (pid, key) not in active
-            }
-            tools = tuple(spec for spec in request.tools if spec.name not in missing)
-            names = {spec.name for spec in tools}
-            allowed = request.callable_tools
-            if allowed is not None:
-                allowed = tuple(name for name in allowed if name in names)
-            if tools != request.tools or allowed != request.callable_tools:
-                args = (
-                    request.model_copy(update={"tools": tools, "callable_tools": allowed}),
-                    *args[1:],
-                )
+            selection = target.selection if isinstance(target, ReplyCall) else None
+            args = (restrict_offline_tools(self, args[0], selection), *args[1:])
 
         if method == "generate" and isinstance(target, ReplyCall):
+            target.sent_request = args[0]
             target.sent_tools = args[0].tools
+            if target.selection and target.selection.denied:
+                target.execution_tools = tuple(
+                    spec for spec in target.execution_tools if spec.name != target.selection.name
+                )
             # Image tools also validate and audit against the original, frozen
             # manifest. Never look up a reloaded declaration after generation.
             target.image_schemas = {
@@ -797,12 +803,19 @@ class Agent:
                 reg.declaration, self.host.runtimes[self.cid, reg.plugin_id].granted_permissions
             )
             for reg in self.host.registrations(self.cid, "tool")
-            if reg.key in selected and reg.plugin_id == selected[reg.key][0]
+            if reg.key in selected
+            and reg.plugin_id == selected[reg.key][0]
+            and not (self.host._tool_closing and reg.plugin_id == self.host._update_target)
         ]
+        if pid := self.host._update_target:
+            if self.host.tool_maintenance(self.cid, pid):
+                for name, (plugin, declaration) in selected.items():
+                    if plugin == pid and not any(spec.name == name for spec in specs):
+                        specs.append(plugin_tool(declaration, ()))
         specs.extend(self.core_tools(dialogue=dialogue))
         return sorted(specs, key=lambda spec: spec.name)
 
-    def reason(self, actor, tool, conversation=None):
+    def reason(self, actor, tool, conversation=None, *, check_admission=True):
         item = self.declarations().get(tool)
         if not item:
             return "disabled"
@@ -813,13 +826,17 @@ class Agent:
             return "permission"
         if conversation is not None and not self.scope_allows(actor, tool, conversation):
             return "permission"
+        target = pid == getattr(self.host, "_update_target", None)
+        if check_admission and target and self.host._tool_closing:
+            return "disabled"
+        paused = target and self.host.tool_maintenance(self.cid, pid)
         reg = next((r for r in self.host.registrations(self.cid, "tool") if r.key == tool), None)
-        if reg is None:
+        if reg is None and not paused:
             state = self.host.plugin_reason(self.cid, pid, selected_only=True)
             return state if state in {"start_failed", "migrating"} else "disabled"
         if actor.role != "owner" and declaration.get("heavy") and self.protection.active:
             return "protection_mode"
-        return None
+        return "maintenance" if check_admission and paused else None
 
     def scope_allows(self, actor, tool, conversation):
         scope = (
@@ -892,7 +909,9 @@ class Agent:
             )
         ]
 
-    async def tools(self, conversation, actor, proactive=False, *, proactive_tools=False):
+    async def tools(
+        self, conversation, actor, proactive=False, *, proactive_tools=False, selection=None
+    ):
         if proactive and not proactive_tools:
             return [], "主动开口时暂不使用能力"
         limits = self.config.get("proactive", {}).get("tools", {})
@@ -906,15 +925,22 @@ class Agent:
         selected = self.visible_declarations(
             not proactive and (actor is None or actor.role != "owner")
         )
+        if selection and (
+            selection.name not in selected or proactive and selection.name not in limits
+        ):
+            selection.denied = selection.denied or "permission"
         for name, (pid, declaration) in selected.items():
             if proactive and name not in limits:
                 continue
             reason = self.reason(actor, name, conversation)
-            if proactive and not reason:
+            if proactive and reason in (None, "maintenance"):
                 if declaration.get("heavy") and self.protection.active:
                     reason = "protection_mode"
                 elif counts.get(name, 0) >= limits[name]["daily"]:
                     reason = "proactive_limit"
+            if selection is not None and name == selection.name:
+                selection.denied = selection.denied or reason
+                reason = reason or selection.check()
             detail = REASONS[reason] if reason else declaration["description"]
             if reason == "protection_mode" and self.protection.snapshot:
                 resets = [
@@ -1825,6 +1851,7 @@ class Agent:
         while True:
             route = ReplyCall(
                 execution_tools=tuple(specs),
+                selection=snapshot.selection if snapshot else None,
                 plugin=self.config["model"]["plugin"],
                 start=cursor.index,
                 retry_delay=next(delays, None),
@@ -1891,12 +1918,18 @@ class Agent:
                     scene=conversation.scene,
                     conversation_id=conversation.conversation_id,
                 )
+                # A preceding call in this batch may span a pause and reopening.
+                # Check a returned request now as well as at its turn to execute.
+                if route.selection and any(
+                    c.tool == route.selection.name for c in result.tool_calls
+                ):
+                    route.selection.check()
                 return result
             finally:
                 duration_ms = round((self.clock.monotonic() - started) * 1000)
                 if snapshot is not None and not isinstance(conversation, FeedScene):
                     self.prefix_trace.record(
-                        request,
+                        route.sent_request or request,
                         conversation,
                         snapshot,
                         result,
@@ -2103,10 +2136,15 @@ class Agent:
         materials,
         catch_up=None,
     ):
-        specs, states = await self.tools(
-            conversation, actor, proactive, proactive_tools=proactive_tools
-        )
         scope_actor = self.proactive_actor(conversation) if proactive else actor
+        selection = (
+            snapshot.selection
+            if snapshot
+            else ToolSelection.bind(self, scope_actor, conversation, proactive)
+        )
+        specs, states = await self.tools(
+            conversation, actor, proactive, proactive_tools=proactive_tools, selection=selection
+        )
         limit = self.config.get("vision", {}).get("max_images", 30)
         if snapshot is None:
             vision = self.config.get("vision", {})
@@ -2146,7 +2184,12 @@ class Agent:
                 **({"use": use} if use is not None else {}),
             )
             snapshot = ReplyContext(
-                context, images, reply_refs, task_history=task_history, proactive=proactive
+                context,
+                images,
+                reply_refs,
+                task_history=task_history,
+                proactive=proactive,
+                selection=selection,
             )
             snapshot.render_images(limit, ())
         else:
@@ -2456,6 +2499,7 @@ class Agent:
                             specs,
                             token,
                             proactive=proactive_tools,
+                            selection=snapshot.selection,
                             images=images,
                             on_accepted=on_accepted,
                             # The snapshot already includes the entire batch, even later calls.
@@ -2745,6 +2789,7 @@ class Agent:
         images=None,
         on_accepted=None,
         prior_adjustment=False,
+        selection=None,
     ):
         declaration = self.declarations().get(call.tool)
         heavy = (
@@ -2763,6 +2808,7 @@ class Agent:
             images=images,
             on_accepted=on_accepted if heavy else None,
             prior_adjustment=prior_adjustment,
+            selection=selection,
         )
         if call.tool == self_config.ADJUST.name:
             # Only the supervisor's configuration history may retain the reason.
@@ -2799,6 +2845,7 @@ class Agent:
         images=None,
         on_accepted=None,
         prior_adjustment=False,
+        selection=None,
     ):
         permission_actor = self.proactive_actor(conversation) if proactive else actor
         if call.tool == self_config.ADJUST.name and (
@@ -2809,6 +2856,13 @@ class Agent:
             or actor.actor_id != self.admission.owner
         ):
             return self_config.failure(call, "not_owner")
+        declared = self.declarations().get(call.tool)
+        target = selection is not None and selection.name == call.tool
+        denied = None
+        if target:
+            denied = selection.check()
+        elif declared and declared[0] == self.host._update_target:
+            denied = "permission"
         if not self.scope_allows(permission_actor, call.tool, conversation):
             return ToolResult(
                 data={},
@@ -2818,8 +2872,10 @@ class Agent:
                 error={"code": "permission", "message": ""},
             )
         spec = next((s for s in specs if s.name == call.tool), None)
-        if spec is None:
-            if call.tool in self.declarations():
+        if spec is None or denied:
+            if denied:
+                reason = denied
+            elif declared:
                 reason = self.reason(permission_actor, call.tool, conversation) or "permission"
             elif call.tool == WATCH.name or any(s.name == call.tool for s in self.core_tools()):
                 reason = "permission"
@@ -2841,7 +2897,6 @@ class Agent:
         arguments = call.model_dump(mode="json")["arguments"]
         errors = Draft202012Validator(schema).iter_errors(arguments)
         invalid = next(errors, None)
-        declared = self.declarations().get(call.tool)
         if invalid is None and declared and declared[1].get("image_input"):
             # A root $ref can share its target with a nested plugin parameter.
             # Keep the plugin's own arguments subject to the unmodified schema.
@@ -2906,7 +2961,11 @@ class Agent:
             and not self.host.is_active(self.cid, declared[0])
         ):
             return ToolFailure().result(call.call_id)
-        reg = next(r for r in self.host.registrations(self.cid, "tool") if r.key == call.tool)
+        reg = (
+            selection.registration
+            if target
+            else next(r for r in self.host.registrations(self.cid, "tool") if r.key == call.tool)
+        )
         writing_feed = isinstance(conversation, FeedScene)
         plugin_conversation = (
             feed_conversation(conversation.channel_id, conversation.scene)
@@ -2969,6 +3028,8 @@ class Agent:
             image_reader=image_reader,
             image_frame=image_frame,
         )
+        if target:
+            capability.selection = selection
 
         if not isinstance(conversation, FeedScene):
             capability.web_allowed = partial(
@@ -2982,7 +3043,7 @@ class Agent:
             )
 
         def recheck():
-            reason = self.reason(permission_actor, call.tool, conversation)
+            reason = self.reason(permission_actor, call.tool, conversation, check_admission=False)
             if reason is None and not any(
                 current is reg for current in self.host.registrations(self.cid, "tool")
             ):
